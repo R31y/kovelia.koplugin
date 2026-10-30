@@ -1,0 +1,12 @@
+{
+  "version": "0.1.0",
+  "contract_commit": "7de140301bf5fdf36ccd9472e024bf5e8ad4161c",
+  "forum_contract_commit": "9c479ae742335830fc4383f1fdb451809a4d56d0",
+  "detail_features": ["bilingual_titles", "bilingual_introductions", "author_search", "statistics", "tags", "comments_read", "comment_replies_read"],
+  "live_forum_verified": ["public_web_comments", "public_wenku_comments"],
+  "implemented": ["two_tabs", "home", "unified_search", "independent_pagination", "native_login", "single_refresh", "favorite_folders", "web_favorites", "wenku_favorites", "web_history", "local_history", "web_epub", "wenku_file", "local_resume", "offline_library", "versioned_downloads", "cover_lru", "page_lru", "chapter_prefetch", "chapter_boundaries"],
+  "live_anonymous_verified": ["web_home", "wenku_home", "web_search", "wenku_search", "web_detail", "wenku_detail", "web_chapter", "official_wenku_epub", "cover_download", "native_web_open", "native_wenku_open", "native_exact_resume"],
+  "real_account_verification": "deferred_by_user",
+  "kindle_hardware_verification": "pending",
+  "disabled": ["website_history_write", "favorite_write", "wenku_website_position", "translation_jobs", "admin_volume_zh"]
+}
