@@ -42,3 +42,5 @@ core 以复制加参数化的方式取自 ESJReader v2（`E:/aigent/esjzone.kopl
 - `esjzone/infra/global_db.lua`、`account_db.lua`：ESJ 专用 schema；Kovelia 在 Stage 3 建新 schema。
 - `esjzone/worker/cover_job.lua`、`chapter_job.lua`：ESJ 专用任务；Kovelia 的任务在 `kovelia/adapters/novelia/tasks/` 中注册。
 - `reader_port`：Stage 4；`ui/*`：Stage 5。
+
+- Stage 3：`worker/posix_ipc.lua` 新增 `PosixIpc.restrictToOwner(path, is_directory)`（chmod 0600/0700），用于会话文件；ESJ 无对应函数。

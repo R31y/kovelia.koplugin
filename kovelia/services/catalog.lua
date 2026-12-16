@@ -1,0 +1,168 @@
+-- Catalog service: lists, rankings, details, favorites, website history and comments, cached per
+-- account (ARCHITECTURE 5.1). A fresh answer replaces the cached one; when the network fails, the
+-- cached answer is returned with meta.stale = true. `max_age` lets a caller accept a recent cached
+-- answer without a request. Web details are normalized into chapters and stable volume groups with
+-- the persisted grouping state of the work (domain/toc.lua).
+local Identity = require("kovelia.domain.identity")
+local Toc = require("kovelia.domain.toc")
+local Errors = require("kovelia.core.domain.errors")
+
+local Catalog = {}
+Catalog.__index = Catalog
+
+-- Seconds a cached answer counts as recent, per cache kind.
+Catalog.MAX_AGE = {list = 600, rank = 7200, detail = 1800, folders = 300, favorites = 300, history = 120,
+    comments = 600, exists = 3600}
+
+-- opts: source (DataSource), session (Session), account (function -> current AccountDB store),
+-- clock, on_web_detail (function(ref, detail) called for every fresh signed-in web detail)
+function Catalog.new(opts)
+    return setmetatable({source = opts.source, session = opts.session, account = opts.account,
+        clock = opts.clock or os.time, on_web_detail = opts.on_web_detail}, Catalog)
+end
+
+-- Stable key over an endpoint and its parameters (sorted keys, nested tables flattened).
+local function canonical(value)
+    if type(value) ~= "table" then return tostring(value) end
+    local keys = {}
+    for k in pairs(value) do keys[#keys + 1] = tostring(k) end
+    table.sort(keys)
+    local parts = {}
+    for _, k in ipairs(keys) do
+        local v = value[k]
+        if v == nil then v = value[tonumber(k)] end
+        parts[#parts + 1] = k .. "=" .. canonical(v)
+    end
+    return "{" .. table.concat(parts, ",") .. "}"
+end
+
+function Catalog.cacheKey(endpoint, params)
+    return endpoint .. ":" .. canonical(params or {})
+end
+
+-- Cache key of the first page of website history, which a confirmed progress write invalidates.
+function Catalog.historyFirstPageKey()
+    return Catalog.cacheKey("history", {page = 0})
+end
+
+-- spec: {endpoint, params, kind, book_key, call = function(done), max_age}
+function Catalog:_fetch(spec, done)
+    local store = self.account()
+    local key = Catalog.cacheKey(spec.endpoint, spec.params)
+    local cached = store and store:getCache(key)
+    local now = self.clock()
+    local max_age = spec.max_age
+    if cached and max_age and now - (cached.fetched_at or 0) <= max_age then
+        return done(cached.value, nil, {cached = true, fetched_at = cached.fetched_at})
+    end
+    local account = store and store:accountKey()
+    self.session:call(spec.call, function(value, err)
+        local current = self.account()
+        if not current or current:accountKey() ~= account then
+            return done(nil, Errors.new("ACCOUNT_CHANGED", "账号已切换，请重新打开"))
+        end
+        if value == nil then
+            if cached and err and (err.code == "NETWORK_OFFLINE" or err.code == "TIMEOUT" or err.code == "SERVER_ERROR"
+                or err.code == "RATE_LIMITED" or err.code == "SUSPENDED") then
+                return done(cached.value, nil, {cached = true, stale = true, fetched_at = cached.fetched_at, error = err})
+            end
+            return done(nil, err)
+        end
+        current:putCache(key, spec.kind, spec.book_key, value, self.clock())
+        done(value, nil, {fetched_at = self.clock()})
+    end)
+end
+
+local function list_call(self, port, method, params)
+    return function(cb) return self.source[port][method](self.source[port], params, cb) end
+end
+
+function Catalog:webList(params, done, opts)
+    self:_fetch({endpoint = "web_list", params = params, kind = "list", max_age = opts and opts.max_age,
+        call = list_call(self, "catalog", "webList", params)}, done)
+end
+
+function Catalog:wenkuList(params, done, opts)
+    self:_fetch({endpoint = "wenku_list", params = params, kind = "list", max_age = opts and opts.max_age,
+        call = list_call(self, "catalog", "wenkuList", params)}, done)
+end
+
+function Catalog:rank(params, done, opts)
+    self:_fetch({endpoint = "rank", params = params, kind = "rank", max_age = opts and opts.max_age,
+        call = list_call(self, "catalog", "rank", params)}, done)
+end
+
+function Catalog:folders(done, opts)
+    if not self.session:isSignedIn() then return done(nil, Errors.new("AUTH_REQUIRED", "请先登录")) end
+    self:_fetch({endpoint = "folders", params = {}, kind = "folders", max_age = opts and opts.max_age,
+        call = list_call(self, "favorites", "folders", {})}, done)
+end
+
+-- params: {kind = web|wenku, folder_id, page, sort, ...}
+function Catalog:favorites(params, done, opts)
+    if not self.session:isSignedIn() then return done(nil, Errors.new("AUTH_REQUIRED", "请先登录")) end
+    self:_fetch({endpoint = "favorites", params = params, kind = "favorites", max_age = opts and opts.max_age,
+        call = list_call(self, "favorites", "list", params)}, done)
+end
+
+function Catalog:history(params, done, opts)
+    if not self.session:isSignedIn() then return done(nil, Errors.new("AUTH_REQUIRED", "请先登录")) end
+    self:_fetch({endpoint = "history", params = {page = params.page or 0}, kind = "history",
+        max_age = opts and opts.max_age, call = list_call(self, "progress", "history", params)}, done)
+end
+
+function Catalog:comments(params, done, opts)
+    self:_fetch({endpoint = "comments", params = params, kind = "comments", max_age = opts and opts.max_age,
+        call = list_call(self, "comments", "list", params)}, done)
+end
+
+local function book_ref(params)
+    return Identity.book(params.kind, params.provider_id, params.novel_id)
+end
+
+-- Normalizes the catalog with the work's persisted grouping state and stores the new state.
+function Catalog:_withToc(ref, detail)
+    local store = self.account()
+    local state = store and store:getTocState(ref.key)
+    local toc = Toc.normalize(detail.toc, state)
+    if store then store:putTocState(ref.key, toc.state) end
+    return toc
+end
+
+-- done({detail, toc}, err, meta). opts.max_age accepts a recent cached detail.
+function Catalog:webDetail(params, done, opts)
+    local ok, ref = pcall(book_ref, {kind = "web", provider_id = params.provider_id, novel_id = params.novel_id})
+    if not ok then return done(nil, Errors.new("INVALID_REQUEST", "作品标识无效")) end
+    local p = {provider_id = params.provider_id, novel_id = params.novel_id}
+    self:_fetch({endpoint = "web_detail", params = p, kind = "detail", book_key = ref.key,
+        max_age = opts and opts.max_age, call = list_call(self, "catalog", "webDetail", p)},
+        function(detail, err, meta)
+            if not detail then return done(nil, err) end
+            local toc = self:_withToc(ref, detail)
+            if not meta.cached and self.on_web_detail and self.session:isSignedIn() then
+                self.on_web_detail(ref, detail)
+            end
+            done({ref = ref, detail = detail, toc = toc}, nil, meta)
+        end)
+end
+
+function Catalog:wenkuDetail(params, done, opts)
+    local ok, ref = pcall(book_ref, {kind = "wenku", novel_id = params.novel_id})
+    if not ok then return done(nil, Errors.new("INVALID_REQUEST", "作品标识无效")) end
+    local p = {novel_id = params.novel_id}
+    self:_fetch({endpoint = "wenku_detail", params = p, kind = "detail", book_key = ref.key,
+        max_age = opts and opts.max_age, call = list_call(self, "catalog", "wenkuDetail", p)},
+        function(detail, err, meta)
+            if not detail then return done(nil, err) end
+            done({ref = ref, detail = detail}, nil, meta)
+        end)
+end
+
+-- Fresh detail without a cache answer, for sync read-backs; the result is stored like any other.
+function Catalog:freshDetail(ref, done)
+    local params = {provider_id = ref.provider_id, novel_id = ref.novel_id}
+    if ref.kind == "web" then return self:webDetail(params, done) end
+    return self:wenkuDetail(params, done)
+end
+
+return Catalog

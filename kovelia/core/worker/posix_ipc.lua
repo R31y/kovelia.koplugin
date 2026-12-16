@@ -110,6 +110,13 @@ function PosixIpc.getpid()
     return 0
 end
 
+-- Restrict an existing path to its owner (files 0600, directories 0700). Kovelia: session files.
+function PosixIpc.restrictToOwner(path, is_directory)
+    if not available then return false, "UNAVAILABLE" end
+    if C.chmod(path, is_directory and 448 or 384) == 0 then return true end
+    return false, "CHMOD_ERRNO_" .. tostring(ffi.errno())
+end
+
 -- Create a brand-new private owner-only (0700) directory exclusively.
 -- Returns true ONLY when mkdir created a fresh directory (never accepts EEXIST or chmods an existing dir).
 function PosixIpc.mkdirPrivateExclusive(path)

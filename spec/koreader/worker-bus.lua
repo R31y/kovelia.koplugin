@@ -142,7 +142,7 @@ scenario = function()
     local before = server_stats()
     local reused = 0
     for i = 1, 5 do
-        local r = assert(await("api", {origin = "api", path = "/api/item/" .. i}))
+        local r = assert(await("raw_api", {origin = "api", path = "/api/item/" .. i}))
         assert(r.status == 200 and r.body == "ok:/api/item/" .. i)
         if r.reused then reused = reused + 1 end
     end
@@ -151,50 +151,50 @@ scenario = function()
     assert(reused == 4, "reused " .. reused)
     assert(after.auth["/api/item/5"] == "Bearer token-A")
     results.p5_controlled = {requests = 5, connections = after.connections - before.connections, reuse_rate = reused / 4}
-    local gz = assert(await("api", {origin = "api", path = "/api/gzip"}))
+    local gz = assert(await("raw_api", {origin = "api", path = "/api/gzip"}))
     assert(gz.decoded_bytes > gz.wire_bytes * 5 and #gz.body == gz.decoded_bytes)
     results.p5_gzip = {wire = gz.wire_bytes, decoded = gz.decoded_bytes}
-    local bigjson = assert(await("api", {origin = "api", path = "/api/big-json"}, nil, function(_, _, info)
+    local bigjson = assert(await("raw_api", {origin = "api", path = "/api/big-json"}, nil, function(_, _, info)
         local f = assert(io.open(info.job_dir .. "/result.json", "rb")); local staged = f:read("*a"); f:close()
         assert(not staged:find(TOKEN_A, 1, true), "the token never reaches a staged result")
     end))
     assert(#bigjson.body > 100000 and rapidjson.decode(bigjson.body).toc[3000].chapterId == "2999")
-    local closing = assert(await("api", {origin = "api", path = "/api/close"}))
-    local reopened = assert(await("api", {origin = "api", path = "/api/item/6"}))
+    local closing = assert(await("raw_api", {origin = "api", path = "/api/close"}))
+    local reopened = assert(await("raw_api", {origin = "api", path = "/api/item/6"}))
     assert(closing.body == "closing" and reopened.reused == false, "Connection: close is honoured")
-    local anon = assert(await("api", {origin = "api", path = "/api/item/7", anonymous = true}))
+    local anon = assert(await("raw_api", {origin = "api", path = "/api/item/7", anonymous = true}))
     assert(anon.status == 200 and server_stats().auth["/api/item/7"] == "", "anonymous request carries no token")
     print(string.format("PASS transport: 5 requests / 1 connection, gzip %d -> %d bytes, Bearer only when credentialed",
         gz.wire_bytes, gz.decoded_bytes))
 
     -- 4. Errors: 404 plain text, cross-origin redirect, write redirect, 429 scope.
-    local _, e404 = await("api", {origin = "api", path = "/api/missing"})
+    local _, e404 = await("raw_api", {origin = "api", path = "/api/missing"})
     assert(e404.code == "NOT_FOUND" and e404.status == 404 and e404.body == "未找到小说")
-    local _, ex = await("api", {origin = "api", path = "/api/xredirect"})
+    local _, ex = await("raw_api", {origin = "api", path = "/api/xredirect"})
     assert(ex.code == "REDIRECT_REJECTED")
-    local _, ew = await("api", {origin = "api", path = "/api/write-redirect", method = "PUT", body = "12"})
+    local _, ew = await("raw_api", {origin = "api", path = "/api/write-redirect", method = "PUT", body = "12"})
     assert(ew.code == "WRITE_UNCERTAIN")
     for _, e in ipairs({e404, ex, ew}) do
         assert(not rapidjson.encode(e):find(TOKEN_A, 1, true), "the token never reaches an error")
     end
-    local _, er = await("api", {origin = "api", path = "/api/rate"})
+    local _, er = await("raw_api", {origin = "api", path = "/api/rate"})
     assert(er.code == "RATE_LIMITED" and er.rate_scope == "auth:api")
     assert(bus:rateLimitUntil("auth:api"), "bus keeps the credentialed limit")
     local requests = server_stats().requests
-    local _, er2 = await("api", {origin = "api", path = "/api/item/8"})
+    local _, er2 = await("raw_api", {origin = "api", path = "/api/item/8"})
     assert(er2.code == "RATE_LIMITED" and server_stats().requests == requests, "limited scope is not contacted")
-    assert((await("api", {origin = "api", path = "/api/item/8", anonymous = true})).status == 200, "anonymous scope is separate")
+    assert((await("raw_api", {origin = "api", path = "/api/item/8", anonymous = true})).status == 200, "anonymous scope is separate")
     print("PASS transport: 404 text, cross-origin and write redirects rejected, 429 scoped to auth:api")
 
     -- 5. Account change drops credentialed limits and the token; the auth host keeps its own cookies.
     bus:onSessionChanged(nil, {token = "token-B"})
     assert(bus:rateLimitUntil("auth:api") == nil)
-    assert((await("api", {origin = "api", path = "/api/item/9"})).status == 200)
+    assert((await("raw_api", {origin = "api", path = "/api/item/9"})).status == 200)
     assert(server_stats().auth["/api/item/9"] == "Bearer token-B")
-    local refreshed = assert(await("auth", {path = "/api/v1/auth/refresh"}))
+    local refreshed = assert(await("raw_auth", {path = "/api/v1/auth/refresh"}))
     assert(refreshed.cookies[1].name == "refresh" and server_stats().auth["/api/v1/auth/refresh"] == "", "no Bearer to the auth host")
-    assert((await("auth", {path = "/api/v1/auth/cookie"})).body == "refresh=r2", "renewed cookie replayed to the auth host")
-    assert((await("api", {origin = "api", path = "/api/item/10"})).status == 200)
+    assert((await("raw_auth", {path = "/api/v1/auth/cookie"})).body == "refresh=r2", "renewed cookie replayed to the auth host")
+    assert((await("raw_api", {origin = "api", path = "/api/item/10"})).status == 200)
     print("PASS session: account change clears token and credentialed limits; cookies stay on the auth host")
 
     -- 6. Wenku transport: 302 out of /api/ drops Bearer, redirect body never reaches the file.
@@ -215,7 +215,7 @@ scenario = function()
     local idle_samples = {}
     for i = 1, 5 do
         local t = Telemetry.monotonicNow()
-        assert((await("api", {origin = "api", path = "/api/item/idle" .. i})).status == 200)
+        assert((await("raw_api", {origin = "api", path = "/api/item/idle" .. i})).status == 200)
         idle_samples[i] = (Telemetry.monotonicNow() - t) * 1000
     end
     table.sort(idle_samples)
@@ -226,7 +226,7 @@ scenario = function()
     local busy_samples = {}
     for i = 1, 5 do
         local t = Telemetry.monotonicNow()
-        assert((await("api", {origin = "api", path = "/api/item/busy" .. i})).status == 200)
+        assert((await("raw_api", {origin = "api", path = "/api/item/busy" .. i})).status == 200)
         busy_samples[i] = (Telemetry.monotonicNow() - t) * 1000
     end
     table.sort(busy_samples)
@@ -345,7 +345,7 @@ scenario = function()
     assert(not lane_cb)
     local order = {}
     bus:submit("slow_fg", {seconds = 1}, nil, function() order[#order + 1] = "slow" end)
-    bus:submit("api", {origin = "api", path = "/api/item/serial"}, nil, function() order[#order + 1] = "api" end)
+    bus:submit("raw_api", {origin = "api", path = "/api/item/serial"}, nil, function() order[#order + 1] = "api" end)
     wait_until(function() return #order == 2 end, 10, "foreground serialization")
     assert(order[1] == "slow" and order[2] == "api", "foreground slot runs one request at a time")
 
@@ -370,10 +370,10 @@ scenario = function()
     end
     lifecycle(function() bus:onSessionChanged(nil, {token = "token-C"}) end, "ACCOUNT_CHANGED")
     lifecycle(function() bus:onNetworkDisconnected() end, "NETWORK_OFFLINE")
-    local _, offline = await("api", {origin = "api", path = "/api/item/12"})
+    local _, offline = await("raw_api", {origin = "api", path = "/api/item/12"})
     assert(offline.code == "NETWORK_OFFLINE")
     bus:onNetworkConnected()
-    assert((await("api", {origin = "api", path = "/api/item/12"})).status == 200)
+    assert((await("raw_api", {origin = "api", path = "/api/item/12"})).status == 200)
     lifecycle(function() bus:onSuspend() end, "SUSPENDED")
     bus:onResume()
     print("PASS lifecycle: cancel, account change, network loss, suspend (0 polls while suspended)")

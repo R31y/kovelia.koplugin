@@ -1,6 +1,8 @@
 -- Fixture tasks for the Stage 2 worker tests: scheduler, staging, cancellation and crash recovery
 -- without any network. `specs` gives lanes to the parent bus; `register` adds them to a registry.
 local Telemetry = require("kovelia.core.infra.telemetry")
+local Transport = require("kovelia.adapters.novelia.tasks.transport")
+local Trust = require("kovelia.adapters.novelia.trust")
 
 local Fixtures = {}
 
@@ -13,6 +15,9 @@ Fixtures.specs = {
     crash = {lane = "interactive"},
     token_probe = {lane = "interactive", credentials = true},
     no_token_probe = {lane = "interactive", credentials = false},
+    -- Raw-path transport (production `api`/`auth` take endpoint IDs only).
+    raw_api = {lane = "interactive", slot = "foreground", credentials = true},
+    raw_auth = {lane = "interactive", slot = "foreground", credentials = true, exclusive = true},
 }
 
 local function wait(ctx, payload)
@@ -38,6 +43,11 @@ local RUN = {
         if not path then return nil, e end
         return {path = path}
     end,
+    raw_api = function(ctx, payload) return Transport.api(ctx, payload) end,
+    raw_auth = function(ctx, payload)
+        payload.origin = Trust.AUTH
+        return Transport.api(ctx, payload)
+    end,
     slow = wait,
     slow_fg = wait,
     crash = function(ctx)
@@ -57,7 +67,7 @@ local RUN = {
 function Fixtures.register(registry)
     for op, spec in pairs(Fixtures.specs) do
         registry:register(op, {lane = spec.lane, slot = spec.slot, credentials = spec.credentials or false,
-            run = RUN[op]})
+            exclusive = spec.exclusive, run = RUN[op]})
     end
 end
 

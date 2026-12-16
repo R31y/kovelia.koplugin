@@ -1,0 +1,325 @@
+-- Website sync (ARCHITECTURE 6.1-6.3): reading progress and favorites written back through the
+-- outbox of the current account.
+--
+-- Progress: before an intent is sent, the account-wide `paused` switch is read once per network
+-- session (a paused account accepts writes and drops them), then the latest signed-in detail decides:
+--   1. site == intent             -> confirmed, baseline = intent
+--   2. site == baseline or empty  -> PUT; on 2xx baseline = intent
+--   3. anything else              -> conflict, shown to the user, never overwritten
+-- Favorites: only the final folder of a work is kept; PUT moves, DELETE removes. A request whose outcome
+-- is unknown is read back before it is sent again.
+-- Errors: 401 renews once (Session:call), then waits for sign-in; 429 and 5xx back off (Retry-After or
+-- 1, 2, 4 ... minutes, at most 60); other 4xx fail for good. At most one one-shot timer exists, set to
+-- the earliest retry_wait; none when nothing waits. Wi-Fi is never turned on.
+local DataSource = require("kovelia.ports.data_source")
+local Catalog = require("kovelia.services.catalog")
+local Errors = require("kovelia.core.domain.errors")
+
+local Sync = {}
+Sync.__index = Sync
+
+Sync.MAX_BACKOFF = 3600
+
+local TRANSIENT = {NETWORK_OFFLINE = true, TIMEOUT = true, SUSPENDED = true, CANCELLED = true,
+    WORKER_RESTARTED = true, WORKER_FAILED = true, WORKER_NOT_RUNNING = true, IPC_BACKPRESSURE = true,
+    STORAGE_BUSY = true, HTTP_PROTOCOL_ERROR = true}
+local BACKOFF = {SERVER_ERROR = true, RATE_LIMITED = true, AUTH_REQUIRED = true, CHALLENGE_REQUIRED = true}
+
+-- opts: source (DataSource), session, catalog, account (function -> AccountDB store), clock,
+-- scheduler {schedule(seconds, fn) -> handle, cancel(handle)}, is_offline (function -> bool)
+function Sync.new(opts)
+    return setmetatable({source = opts.source, session = opts.session, catalog = opts.catalog,
+        account = opts.account, clock = opts.clock or os.time, scheduler = opts.scheduler,
+        is_offline = opts.is_offline, paused = nil, running = false, again = false, timer = nil}, Sync)
+end
+
+function Sync:canWriteProgress()
+    return self.session:isSignedIn() and DataSource.canWrite(self.source, "progress_write")
+end
+
+function Sync:canWriteFavorites()
+    return self.session:isSignedIn() and DataSource.canWrite(self.source, "favorite_write")
+end
+
+-- A new network session or account: `paused` is read again before the next progress write.
+function Sync:resetNetworkSession()
+    self.paused = nil
+    self.folders = nil
+end
+
+local function backoff(attempts)
+    return math.min(Sync.MAX_BACKOFF, 60 * 2 ^ math.max(0, (attempts or 1) - 1))
+end
+
+-- Outcome of a failed request for an intent that was in flight.
+function Sync:_failure(intent, err, wrote)
+    err = err or Errors.new("NETWORK_OFFLINE", "网络请求失败", true)
+    local now = self.clock()
+    local brief = {code = err.code, message = err.message}
+    if wrote and err.uncertain then return {state = "uncertain", error = brief} end
+    if TRANSIENT[err.code] then
+        -- Nothing reached the site (or only a read failed): the intent keeps its previous standing.
+        return {state = intent.state == "uncertain" and "uncertain" or "pending", error = brief, stop = true}
+    end
+    if BACKOFF[err.code] then
+        local delay = err.retry_after_s or backoff(intent.attempts)
+        return {state = "retry_wait", retry_at = now + math.min(delay, Sync.MAX_BACKOFF), error = brief}
+    end
+    return {state = "failed", error = brief}
+end
+
+-- Local reading (Stage 4's reading service calls this when a chapter is entered and shown).
+-- ref: Identity.book; returns {intent_id}. Wenku reading, prefetch and downloads never write back.
+function Sync:recordReading(ref, chapter_id, position, title)
+    local store = self.account()
+    if not store then return nil, Errors.new("ACCOUNT_CHANGED", "账号已切换") end
+    local intent
+    if ref.kind == "web" and chapter_id and self:canWriteProgress() then
+        intent = {provider_id = ref.provider_id, novel_id = ref.novel_id, chapter_id = chapter_id}
+    end
+    local res, e = store:recordProgress({book_key = ref.key, kind = ref.kind, provider_id = ref.provider_id,
+        novel_id = ref.novel_id, title = title, chapter_id = chapter_id, position = position}, intent)
+    if not res then return nil, e end
+    if intent then self:flush() end
+    return res
+end
+
+-- folder_id nil removes the work from favorites. Only the final folder is kept per work.
+function Sync:setFavorite(ref, folder_id)
+    if not self:canWriteFavorites() then
+        return nil, Errors.new("CAPABILITY_UNVERIFIED", "收藏写入尚未验证，暂不可用")
+    end
+    local store = self.account()
+    if not store then return nil, Errors.new("ACCOUNT_CHANGED", "账号已切换") end
+    local id, e = store:enqueueIntent("favorite", ref.key, {kind = ref.kind, provider_id = ref.provider_id,
+        novel_id = ref.novel_id, folder_id = folder_id})
+    if not id then return nil, e end
+    self:flush()
+    return id
+end
+
+-- The folder a work is shown in: a waiting intent's target wins over the site's answer.
+function Sync:pendingFavorite(ref)
+    local store = self.account()
+    local intent = store and store:getIntent("favorite", ref.key)
+    if not intent or intent.state == "failed" then return nil end
+    return {folder_id = intent.payload.folder_id, state = intent.state}
+end
+
+-- Conflict check on every fresh signed-in web detail while no progress intent waits for the work.
+-- A work never read here only adopts the site's chapter as its baseline.
+function Sync:observeDetail(ref, detail)
+    local store = self.account()
+    if not store or not self.session:isSignedIn() then return end
+    local pending = store:getIntent("progress", ref.key)
+    if pending and pending.state ~= "failed" then return end
+    local site = detail.last_read_chapter_id
+    if not site then return end
+    local state = store:getSyncState(ref.key)
+    local baseline = state and state.baseline_chapter
+    if site == baseline then return end
+    local progress = store:getProgress(ref.key)
+    local local_chapter = progress and progress.chapter_id
+    if not local_chapter or site == local_chapter then
+        store:setBaseline(ref.key, site)
+        return
+    end
+    store:setConflict(ref.key, site, local_chapter)
+end
+
+-- "Use this device": the site value the user saw becomes the baseline, so rule 2 sends the intent;
+-- if the site moved again meanwhile, the conflict comes back.
+function Sync:resolveUseLocal(ref)
+    local store = self.account()
+    local state = store and store:getSyncState(ref.key)
+    local progress = store and store:getProgress(ref.key)
+    if not (state and state.conflict and progress and progress.chapter_id) then
+        return nil, Errors.new("NO_CONFLICT", "没有需要处理的进度差异")
+    end
+    if not self:canWriteProgress() then return nil, Errors.new("CAPABILITY_UNVERIFIED", "进度写入尚未验证，暂不可用") end
+    local ok, e = store:setBaseline(ref.key, state.conflict.site_chapter)
+    if not ok then return nil, e end
+    local id, ie = store:enqueueIntent("progress", ref.key, {provider_id = ref.provider_id, novel_id = ref.novel_id,
+        chapter_id = progress.chapter_id})
+    if not id then return nil, ie end
+    self:flush()
+    return id
+end
+
+-- "Use the website": the waiting intent is dropped and the caller opens the site's chapter.
+function Sync:resolveUseSite(ref)
+    local store = self.account()
+    local state = store and store:getSyncState(ref.key)
+    if not (state and state.conflict) then return nil, Errors.new("NO_CONFLICT", "没有需要处理的进度差异") end
+    local site = state.conflict.site_chapter
+    local ok, e = store:dropIntent("progress", ref.key)
+    if not ok then return nil, e end
+    ok, e = store:setBaseline(ref.key, site)
+    if not ok then return nil, e end
+    return site
+end
+
+function Sync:conflict(ref)
+    local store = self.account()
+    local state = store and store:getSyncState(ref.key)
+    return state and state.conflict or nil
+end
+
+-- Replays every due intent of the current account, one at a time. A second call while running
+-- schedules one more pass.
+function Sync:flush(done)
+    if self.running then
+        self.again = true
+        if done then self.after = self.after or {}; self.after[#self.after + 1] = done end
+        return
+    end
+    if not self.session:isSignedIn() or self.session:isExpired() or (self.is_offline and self.is_offline()) then
+        self:_armTimer()
+        if done then done() end
+        return
+    end
+    local store = self.account()
+    if not store then if done then done() end return end
+    self.running, self.again = true, false
+    local account = store:accountKey()
+    local intents = store:dueIntents(self.clock()) or {}
+    local i = 0
+    local function finish()
+        self.running = false
+        self:_armTimer()
+        local after = self.after
+        self.after = nil
+        if done then done() end
+        for _, fn in ipairs(after or {}) do fn() end
+        if self.again then self.again = false; self:flush() end
+    end
+    local function step()
+        local current = self.account()
+        if not current or current:accountKey() ~= account then return finish() end
+        i = i + 1
+        local intent = intents[i]
+        if not intent then return finish() end
+        local run = intent.kind == "progress" and self._replayProgress or self._replayFavorite
+        run(self, current, intent, function(stop)
+            if stop then return finish() end
+            step()
+        end)
+    end
+    step()
+end
+
+-- Settles intent with `outcome`; next(stop) continues the pass unless the outcome says to stop.
+local function settle(store, intent, outcome, side, next)
+    store:settleIntent(intent.kind, intent.target, intent.intent_id, outcome, side)
+    next(outcome.stop == true)
+end
+
+function Sync:_readPaused(done)
+    if self.paused ~= nil then return done(self.paused) end
+    self.session:call(function(cb) return self.source.progress:paused({}, cb) end, function(v, e)
+        if v == nil then return done(nil, e) end
+        self.paused = v.paused == true
+        done(self.paused)
+    end)
+end
+
+function Sync:_replayProgress(store, intent, next)
+    if not self:canWriteProgress() then return next(false) end
+    self:_readPaused(function(paused, pe)
+        if paused == nil then
+            -- Unknown `paused`: nothing is sent; the intent waits for the next pass.
+            local f = self:_failure(intent, pe, false)
+            if f.state == "failed" then f = {state = "retry_wait", retry_at = self.clock() + backoff(intent.attempts + 1), error = f.error} end
+            if f.stop then return next(true) end
+            return settle(store, intent, f, nil, next)
+        end
+        if paused then
+            return settle(store, intent, {state = "paused_skip"}, nil, next)
+        end
+        if not store:markInFlight(intent.kind, intent.target, intent.intent_id) then return next(false) end
+        local p = intent.payload
+        local ref_key = intent.target
+        self.catalog:freshDetail({kind = "web", provider_id = p.provider_id, novel_id = p.novel_id, key = ref_key},
+            function(book, err, meta)
+                if not book or (meta and meta.cached) then
+                    return settle(store, intent, self:_failure(intent, err or (meta and meta.error), false), nil, next)
+                end
+                local site = book.detail.last_read_chapter_id
+                local state = store:getSyncState(ref_key)
+                local baseline = state and state.baseline_chapter
+                if site == p.chapter_id then
+                    return settle(store, intent, {state = "done"}, {baseline = {book_key = ref_key, chapter = site}}, next)
+                end
+                if site ~= nil and site ~= baseline then
+                    return settle(store, intent, {state = "conflict"},
+                        {conflict = {book_key = ref_key, site_chapter = site, local_chapter = p.chapter_id}}, next)
+                end
+                self.session:call(function(cb) return self.source.progress:write(p, cb) end, function(ok, we)
+                    if not ok then return settle(store, intent, self:_failure(intent, we, true), nil, next) end
+                    settle(store, intent, {state = "done"}, {baseline = {book_key = ref_key, chapter = p.chapter_id},
+                        invalidate = {keys = {Catalog.historyFirstPageKey()}, book_key = ref_key}}, next)
+                end)
+            end)
+    end)
+end
+
+function Sync:_readFolders(done)
+    if self.folders then return done(self.folders) end
+    self.session:call(function(cb) return self.source.favorites:folders({}, cb) end, function(v, e)
+        if not v then return done(nil, e) end
+        self.folders = v
+        done(v)
+    end)
+end
+
+function Sync:_replayFavorite(store, intent, next)
+    if not self:canWriteFavorites() then return next(false) end
+    local p = intent.payload
+    local function send()
+        self.session:call(function(cb) return self.source.favorites:set(p, cb) end, function(ok, we)
+            if not ok then return settle(store, intent, self:_failure(intent, we, true), nil, next) end
+            settle(store, intent, {state = "done"}, {invalidate = {kinds = {"favorites"}, book_key = intent.target}}, next)
+        end)
+    end
+    local function check_folder()
+        if p.folder_id == nil then return send() end
+        -- Folder ids are the site's, read fresh once per network session; never assumed.
+        self:_readFolders(function(folders, fe)
+            if not folders then return settle(store, intent, self:_failure(intent, fe, false), nil, next) end
+            for _, f in ipairs(folders[p.kind] or {}) do
+                if f.id == p.folder_id then return send() end
+            end
+            settle(store, intent, {state = "failed", error = {code = "FOLDER_MISSING", message = "收藏夹已不存在"}}, nil, next)
+        end)
+    end
+    if not store:markInFlight(intent.kind, intent.target, intent.intent_id) then return next(false) end
+    if intent.state ~= "uncertain" then return check_folder() end
+    self.catalog:freshDetail({kind = p.kind, provider_id = p.provider_id, novel_id = p.novel_id, key = intent.target},
+        function(book, err, meta)
+            if not book or (meta and meta.cached) then
+                return settle(store, intent, self:_failure(intent, err or (meta and meta.error), false), nil, next)
+            end
+            if book.detail.favored == p.folder_id then
+                return settle(store, intent, {state = "done"}, {invalidate = {kinds = {"favorites"}}}, next)
+            end
+            check_folder()
+        end)
+end
+
+-- One one-shot timer at the earliest retry_wait; none when nothing waits.
+function Sync:_armTimer()
+    if self.timer then self.scheduler.cancel(self.timer); self.timer = nil end
+    local store = self.account()
+    local at = store and store:nextRetryAt()
+    if not at or not self.session:isSignedIn() then return end
+    self.timer = self.scheduler.schedule(math.max(1, at - self.clock()), function()
+        self.timer = nil
+        self:flush()
+    end)
+end
+
+function Sync:stop()
+    if self.timer then self.scheduler.cancel(self.timer); self.timer = nil end
+end
+
+return Sync
