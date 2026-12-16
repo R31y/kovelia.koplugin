@@ -1,7 +1,7 @@
 require("setupkoenv")
 local profile=assert(arg[1])
 assert(os.getenv("KO_HOME")==profile,"KO_HOME must match the isolated profile")
-local marker=assert(io.open(profile.."/.novelia-dev-profile","rb"),"Not an owned Novelia profile")
+local marker=assert(io.open(profile.."/.kovelia-dev-profile","rb"),"Not an owned Kovelia profile")
 marker:close()
 local settings=require("luasettings"):open(profile.."/settings.reader.lua")
 settings:saveSetting("extra_plugin_paths",{profile.."/plugins"})

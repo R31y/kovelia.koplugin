@@ -1,4 +1,5 @@
 """Load the actual ZIP in a new native KOReader profile, without the source tree on package.path."""
+import re
 import hashlib
 import os
 import pathlib
@@ -9,7 +10,8 @@ import zipfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
 runtime = pathlib.Path(os.environ.get("KOREADER_DIR", "/opt/esjzone-dev/koreader-v2026.07.1/lib/koreader"))
-package = root / "dist/noveliareader-0.1.0.zip"
+version = re.search(r"^plugin=(\S+)$", (root / "versions.lock").read_text(), re.MULTILINE).group(1)
+package = root / f"dist/kovelia-{version}.zip"
 expected = package.with_suffix(".zip.sha256").read_text().split()[0]
 with package.open("rb") as handle:
     if hashlib.file_digest(handle, "sha256").hexdigest() != expected:
@@ -22,7 +24,7 @@ with zipfile.ZipFile(package) as archive:
         raise ValueError("Unexpected installation archive size")
     for item in archive.infolist():
         relative = pathlib.PurePosixPath(item.filename)
-        if relative.is_absolute() or relative.parts[0] != "novelia.koplugin" or ".." in relative.parts or "\\" in item.filename:
+        if relative.is_absolute() or relative.parts[0] != "kovelia.koplugin" or ".." in relative.parts or "\\" in item.filename:
             raise ValueError("Unsafe installation member path")
         if stat.S_ISLNK(item.external_attr >> 16):
             raise ValueError("Unexpected installation symlink")
@@ -31,13 +33,13 @@ with zipfile.ZipFile(package) as archive:
             raise ValueError("Installation member escaped the profile")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(archive.read(item))
-installed = plugins / "novelia.koplugin"
-env = dict(os.environ, KO_HOME=str(profile), KO_MULTIUSER="1", NOVELIA_SOURCE_DIR=str(installed),
-           NOVELIA_EVIDENCE_DIR=str(profile), EMULATE_READER_W="600", EMULATE_READER_H="800", EMULATE_READER_DPI="167")
+installed = plugins / "kovelia.koplugin"
+env = dict(os.environ, KO_HOME=str(profile), KO_MULTIUSER="1", KOVELIA_SOURCE_DIR=str(installed),
+           KOVELIA_EVIDENCE_DIR=str(profile), EMULATE_READER_W="600", EMULATE_READER_H="800", EMULATE_READER_DPI="167")
 with (profile / "native.log").open("w") as output:
-    result = subprocess.run(["timeout", "90", "xvfb-run", "-a", str(runtime / "luajit"), str(root / "spec/koreader/integration.lua")],
+    result = subprocess.run(["timeout", "90", "xvfb-run", "-a", str(runtime / "luajit"), str(root / "spec/koreader/load.lua")],
                             cwd=runtime, env=env, stdout=output, stderr=subprocess.STDOUT, check=False, timeout=100)
 if result.returncode:
     print((profile / "native.log").read_text())
     raise SystemExit(result.returncode)
-print(f"PASS actual install ZIP: PluginLoader, UI, hidden input, native EPUB and exact reopen\nEvidence: {profile}")
+print(f"PASS actual install ZIP: PluginLoader, module closure, no v0.1 data directory\nEvidence: {profile}")

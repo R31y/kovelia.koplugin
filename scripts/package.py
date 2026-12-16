@@ -5,24 +5,24 @@ import re
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-STATIC_FILES = (
-    "main.lua", "_meta.lua", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "versions.lock",
-    "docs/capabilities.json", "docs/validation.md", "docs/development.md",
-)
+PLUGIN_DIR = "kovelia.koplugin"
+STATIC_FILES = ("main.lua", "_meta.lua", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "versions.lock")
+# Runtime resources besides Lua: icons are drawn by the UI layer and must ship with the code.
+RESOURCE_GLOBS = ("kovelia/**/*.lua", "kovelia/**/*.svg")
 
 
 def package():
-    version = re.search(r"^plugin=(\d+\.\d+\.\d+)$", (ROOT / "versions.lock").read_text(), re.MULTILINE).group(1)
+    version = re.search(r"^plugin=(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)$", (ROOT / "versions.lock").read_text(), re.MULTILINE).group(1)
     destination = ROOT / "dist"
     destination.mkdir(exist_ok=True)
-    target = destination / f"noveliareader-{version}.zip"
-    paths = [ROOT / name for name in STATIC_FILES] + sorted((ROOT / "novelia").rglob("*.lua"))
+    target = destination / f"kovelia-{version}.zip"
+    paths = [ROOT / name for name in STATIC_FILES] + sorted({p for g in RESOURCE_GLOBS for p in ROOT.glob(g)})
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for path in paths:
             if path.is_symlink() or not path.resolve().is_relative_to(ROOT):
                 raise ValueError("Unexpected package symlink or external file")
             relative = path.relative_to(ROOT).as_posix()
-            info = zipfile.ZipInfo("novelia.koplugin/" + relative, date_time=(2026, 10, 28, 0, 0, 0))
+            info = zipfile.ZipInfo(PLUGIN_DIR + "/" + relative, date_time=(2026, 10, 28, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.create_system = 3
             info.external_attr = 0o100644 << 16

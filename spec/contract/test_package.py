@@ -5,7 +5,8 @@ import unittest
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-PACKAGE = ROOT / "dist" / "noveliareader-0.1.0.zip"
+VERSION = re.search(r"^plugin=(\S+)$", (ROOT / "versions.lock").read_text(), re.MULTILINE).group(1)
+PACKAGE = ROOT / "dist" / f"kovelia-{VERSION}.zip"
 
 
 class InstalledPackageContract(unittest.TestCase):
@@ -18,16 +19,17 @@ class InstalledPackageContract(unittest.TestCase):
         with zipfile.ZipFile(PACKAGE) as archive:
             names = archive.namelist()
             self.assertGreater(len(names), 20)
+            self.assertFalse(any(n.startswith("kovelia.koplugin/novelia/") for n in names))
             self.assertEqual(archive.testzip(), None)
             for name in names:
                 path = pathlib.PurePosixPath(name)
-                self.assertEqual(path.parts[0], "novelia.koplugin")
+                self.assertEqual(path.parts[0], "kovelia.koplugin")
                 self.assertNotIn("..", path.parts)
                 self.assertFalse(path.is_absolute())
                 self.assertFalse(any(part in {".work", ".git", "scripts", "spec", "accounts", "staging"} for part in path.parts))
                 self.assertNotIn(path.suffix, {".epub", ".txt", ".py", ".png", ".part"})
-            for required in ("main.lua", "_meta.lua", "LICENSE", "README.md", "docs/validation.md"):
-                self.assertIn("novelia.koplugin/" + required, names)
+            for required in ("main.lua", "_meta.lua", "LICENSE", "README.md", "kovelia/core/config.lua"):
+                self.assertIn("kovelia.koplugin/" + required, names)
 
     def test_install_contains_no_embedded_sessions_or_fake_production_data(self):
         with zipfile.ZipFile(PACKAGE) as archive:
@@ -37,6 +39,7 @@ class InstalledPackageContract(unittest.TestCase):
                 if name.endswith(".lua"):
                     self.assertNotIn("synthetic-password", content)
                     self.assertNotIn('require("esjzone.', content)
+                    self.assertNotIn('require("novelia.', content)
                     self.assertNotIn("www.esjzone.cc", content)
 
 

@@ -1,5 +1,8 @@
 local root = assert(arg[1], "repository root required")
+-- Inside the KOReader runtime directory, load its environment so native libraries resolve.
+local in_koreader = pcall(require, "setupkoenv")
 package.path = root .. "/?.lua;" .. package.path
+if in_koreader and not pcall(require, "lfs") then package.loaded.lfs = require("libs/libkoreader-lfs") end
 local lfs = require("lfs")
 local files = {}
 local function scan(path)

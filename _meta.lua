@@ -1,5 +1,5 @@
 return {
-    fullname = "NoveliaReader",
-    description = "浏览 Novelia 网络小说与文库，使用 KOReader 原生阅读器阅读和继续阅读。",
-    version = "0.1.0",
+    fullname = "Kovelia",
+    description = "在 KOReader 中浏览和阅读轻小说机翻网（Novelia）的网络小说与文库。",
+    version = "2.0.0-dev",
 }
