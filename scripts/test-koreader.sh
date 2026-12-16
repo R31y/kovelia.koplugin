@@ -15,4 +15,4 @@ export EMULATE_READER_W=${EMULATE_READER_W:-600} EMULATE_READER_H=${EMULATE_READ
 cd "$runtime"
 test "$(cat git-rev)" = v2026.07.1
 printf 'Isolated KOReader profile: %s\n' "$profile"
-timeout 90 xvfb-run -a ./luajit "$repo/spec/koreader/$suite.lua" 2>&1 | tee "$profile/native.log"
+timeout ${KOVELIA_SUITE_TIMEOUT:-90} xvfb-run -a ./luajit "$repo/spec/koreader/$suite.lua" 2>&1 | tee "$profile/native.log"

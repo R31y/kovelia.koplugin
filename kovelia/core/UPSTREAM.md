@@ -26,6 +26,13 @@ core 以复制加参数化的方式取自 ESJReader v2（`E:/aigent/esjzone.kopl
 | `infra/store.lua` | `esjzone/infra/store.lua` | 无 |
 | `infra/epub_writer.lua` | `esjzone/infra/epub.lua` | `language` 与 `source_url` 由调用方传入并校验；`dc:language`、`xml:lang` 按 profile 填写；标识 `urn:kovelia:`，锚点 `kvl-chapter-N`；去掉 ESJ 专用样式，加入对照阅读用的 `p.kvl-ja`、`p.kvl-alt` |
 | `worker/posix_ipc.lua` | `esjzone/worker/posix_ipc.lua` | `kvl_sighandler_t`；`signal` 经符号重定向。Stage 1 只用到进程身份部分，其余在 Stage 2 接入 Worker |
+| `infra/http11.lua` | `esjzone/infra/http11.lua` | 文案改为简体；带 sink 时只有 200/206 的正文进入 sink，重定向与错误正文另行缓冲并限制在 64 KiB；响应体每读 256 KiB 经 `on_wait` 让出一次并检查取消 |
+| `infra/http.lua` | `esjzone/infra/http.lua` | 重写为与站点无关的多源客户端：命名源声明 `bearer`/`cookie`/`none`；Bearer 只发往前缀内路径，离开后整条链不再携带；整条重定向链共用一个单调截止时间；按请求设定超时、上限与 sink；429 按作用域（`auth:`/`anon:` + 源名）记录单调时间；去掉 `socket.http` 阻塞分支与 ESJ 的 HTML 挑战与站点文案；`fetchAsset` 保留公网地址校验与连接地址锁定 |
+| `infra/cookiejar.lua` | `esjzone/infra/cookiejar.lua` | 允许的 Cookie 域改为构造参数；127.0.0.1 仅在测试模式下允许 |
+| `worker/protocol.lua` | `esjzone/worker/protocol.lua` | 新增 `STAGE_THRESHOLD`（48 KiB）与 `MAX_STAGED_RESULT_BYTES` |
+| `worker/registry.lua` | 新增 | 任务注册表：lane、槽位、是否取用凭据、是否独占 |
+| `worker/entry.lua` | `esjzone/worker/entry.lua` | 任务由启动参数中的 bootstrap 模块注册，不再按操作名写死；会话凭据为 token 加 Cookie，只交给声明使用凭据的任务；只有声明独占的任务串行执行；暂存文件写入 `e<epoch>/<job_id>/`；编码后超过 48 KiB 的结果整体写成 `result.json` 暂存；限流表按作用域共享；ping 返回 Worker 的 poll 唤醒次数；空闲时 poll 一次睡到空闲截止 |
+| `worker/bus.lua` | `esjzone/worker/bus.lua` | 暂存目录 `kovelia-bus-*/e<epoch>/<job_id>/`，回调结束即删除 job 目录，Worker 退出后在回调批次之间删除整个 epoch 目录；大结果在结算时校验 SHA-256 并解码；封面限流换成按作用域的通用限流（带凭据的作用域随切号清除）；会话凭据改为 token 加 Cookie（`ensureSession`、`updateCredentials`）；有前台任务提交时，若已挂起的后台轮询定时器更晚则改挂前台节奏的定时器（ESJ 原实现会让前台任务等待最长 1 秒） |
 | `domain/errors.lua`、`domain/util.lua`、`domain/rendition.lua` | 同名 | 无 |
 | `domain/packaging.lua` | `esjzone/domain/packaging.lua` | 删除按 ESJ 目录结构分卷的 `volumes`、`matchDownloadedVolumes`、`resolveVolumeTargets`；分卷由 `kovelia/domain/toc.lua` 负责。保留设备预算、`slice`、`choosePublication` |
 
@@ -33,4 +40,5 @@ core 以复制加参数化的方式取自 ESJReader v2（`E:/aigent/esjzone.kopl
 
 - `esjzone/koreader/worker.lua`：每个任务 fork 一次，Kovelia 的后台任务一律走 WorkerBus（ARCHITECTURE 1）。
 - `esjzone/infra/global_db.lua`、`account_db.lua`：ESJ 专用 schema；Kovelia 在 Stage 3 建新 schema。
-- `bus`、`protocol`、`entry`、`http11`、`http`、`cookiejar`：Stage 2；`reader_port`：Stage 4；`ui/*`：Stage 5。
+- `esjzone/worker/cover_job.lua`、`chapter_job.lua`：ESJ 专用任务；Kovelia 的任务在 `kovelia/adapters/novelia/tasks/` 中注册。
+- `reader_port`：Stage 4；`ui/*`：Stage 5。

@@ -58,6 +58,16 @@ if esj_dir then
 end
 local native_checked = esj_dir ~= nil
 
+-- Record Dispatcher registrations: the registry is global, so the two plugins' keys must not collide.
+local Dispatcher = require("dispatcher")
+local registered_actions = {}
+local real_register = Dispatcher.registerAction
+Dispatcher.registerAction = function(d, name, value)
+    assert(registered_actions[name] == nil, "Dispatcher action registered twice: " .. name)
+    registered_actions[name] = value
+    return real_register(d, name, value)
+end
+
 local loaded = {}
 for _, item in ipairs(Loader:loadPlugins()) do loaded[item.name] = item end
 local found = assert(loaded.kovelia, "PluginLoader did not load kovelia")
@@ -70,6 +80,39 @@ assert(ok and registered == plugin, "plugin did not register its menu")
 local items = {}
 plugin:addToMainMenu(items)
 assert(items.kovelia and items.kovelia.text == "Kovelia", "menu entry missing")
+
+assert(registered_actions.kovelia_open and registered_actions.kovelia_open.event == "KoveliaOpen", "Dispatcher action missing")
+if esj_dir then
+    loaded.esjzone:onDispatcherRegisterActions()
+    assert(registered_actions.esjzone_open and registered_actions.esjzone_open.event ~= registered_actions.kovelia_open.event,
+        "ESJReader actions must coexist with distinct events")
+end
+
+-- Each plugin's worker starts from its own plugin directory and answers a ping (real fork -> exec IPC).
+local socket = require("socket")
+local function bus_ping(Bus, plugin_root, extra)
+    local opts = {plugin_root = plugin_root, staging_dir = evidence .. "/staging", idle_timeout_s = 5}
+    for k, v in pairs(extra or {}) do opts[k] = v end
+    local bus = Bus.new(opts)
+    local done, value, err
+    assert(bus:submit("ping", {}, nil, function(v, e) done, value, err = true, v, e end))
+    for _ = 1, 400 do
+        if done then break end
+        bus:_pollOnce()
+        socket.sleep(0.01)
+    end
+    assert(done and value and value.pong, "worker ping failed: " .. tostring(err and err.code))
+    bus:shutdown()
+    return value
+end
+lfs.mkdir(evidence .. "/staging")
+local function kovelia_ping() return bus_ping(require("kovelia.core.worker.bus"), found.path) end
+local function esj_ping()
+    if loaded.esjzone then bus_ping(require("esjzone.worker.bus"), loaded.esjzone.path, {config = {test_mode = true}}) end
+end
+local kvl_pong
+if order == "esj-first" then esj_ping(); kvl_pong = kovelia_ping() else kvl_pong = kovelia_ping(); esj_ping() end
+assert(kvl_pong.rss_kb and kvl_pong.rss_kb > 0)
 
 -- Module closure: every Lua file under kovelia/ loads, and resolves to a file inside the plugin directory.
 local modules = {}
@@ -84,17 +127,24 @@ local function walk(dir, prefix)
 end
 walk(found.path .. "/kovelia", "kovelia.")
 table.sort(modules)
+-- The worker entry is an exec'd script, not a module: it is only compiled here.
+local SCRIPTS = {["kovelia.core.worker.entry"] = true}
 for _, name in ipairs(modules) do
     local resolved = package.searchpath(name, package.path)
     assert(resolved and resolved:sub(1, #found.path + 1) == found.path .. "/", name .. " resolves outside the plugin: " .. tostring(resolved))
-    local ok_mod, mod = pcall(require, name)
-    assert(ok_mod, name .. ": " .. tostring(mod))
-    assert(type(mod) == "table", name .. " must return a table")
+    if SCRIPTS[name] then
+        assert(loadfile(resolved), name .. " does not compile")
+    else
+        local ok_mod, mod = pcall(require, name)
+        assert(ok_mod, name .. ": " .. tostring(mod))
+        assert(type(mod) == "table" or (name == "kovelia.worker_bootstrap" and type(mod) == "function"),
+            name .. " must return a table")
+    end
 end
 
 -- Without ESJReader the native smoke test runs on the modules just loaded from the plugin path.
 if not native_checked then exercise("kovelia.core.", "Kovelia") end
 assert(not lfs.attributes(DataStorage:getDataDir() .. "/novelia"), "v0.1 data directory was created")
-print(string.format("PASS kovelia load: %d modules from %s, order=%s, esjreader=%s", #modules, found.path, order,
-    esj_dir and "loaded-and-checked" or "absent"))
+print(string.format("PASS kovelia load: %d modules from %s, order=%s, esjreader=%s, worker rss=%d KiB, dispatcher ok",
+    #modules, found.path, order, esj_dir and "loaded-and-checked" or "absent", kvl_pong.rss_kb))
 os.exit(0)
