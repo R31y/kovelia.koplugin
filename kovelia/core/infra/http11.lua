@@ -357,6 +357,7 @@ local function read_more(entry, deadline, clock, select_fn, is_cancelled, on_wai
                 local ok, yerr = on_wait(nil, false, false, clock())
                 if not ok then return nil, yerr or {code = "CANCELLED", message = "请求已取消", retryable = false} end
                 if is_cancelled and is_cancelled() then return fail("CANCELLED", "请求已取消") end
+                if deadline - clock() <= 0 then return fail("TIMEOUT", "等待网站响应超时，请稍后重试", true) end
             end
             return #got
         end

@@ -656,6 +656,12 @@ return function(t)
         local r3 = assert(Http11.request{url = "https://n.novelia.cc/files-temp/x", keep_alive = false, max_bytes = 1048576,
             socket_mod = env3.socket_mod, ssl_mod = env3.ssl_mod, sink = function(c) got[#got + 1] = c; return true end})
         t.eq(r3.body, ""); t.eq(table.concat(got), body)
+        local part = string.rep("p", 5000)
+        local env4 = make_mock_env({{raw = "HTTP/1.1 206 Partial Content\r\nContent-Length: " .. #part .. "\r\n\r\n" .. part}})
+        local got4 = {}
+        local r4 = assert(Http11.request{url = "https://n.novelia.cc/files-temp/x", keep_alive = false,
+            socket_mod = env4.socket_mod, ssl_mod = env4.ssl_mod, sink = function(c) got4[#got4 + 1] = c; return true end})
+        t.eq(r4.status, 206); t.eq(table.concat(got4), part, "206 bodies stream into the sink")
     end)
 
     t.test("Http11 yields to the worker loop every 256 KiB of a long body and stops when cancelled", function()
@@ -676,6 +682,13 @@ return function(t)
             is_cancelled = function() return cancelled end,
             on_wait = function(sock) if sock == nil then cancelled = true end; return true end}
         t.eq(e.code, "CANCELLED", "cancellation is noticed at the first yield")
+        -- The deadline passes while yielded: the request fails instead of completing late.
+        local env3 = make_mock_env({{chunks = chunks}})
+        local _, late = Http11.request{url = "https://n.novelia.cc/files-temp/x", keep_alive = false, max_bytes = 2 * size,
+            socket_mod = env3.socket_mod, ssl_mod = env3.ssl_mod, clock = env3.clock, timeout = 10,
+            sink = function() return true end,
+            on_wait = function(sock) if sock == nil then env3.advance(11) end; return true end}
+        t.eq(late.code, "TIMEOUT", "deadline re-checked after a yield")
     end)
 
     t.test("Http11 pool: a socket idle past its TTL is closed and never reused", function()

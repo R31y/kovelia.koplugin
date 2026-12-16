@@ -74,8 +74,11 @@ local found = assert(loaded.kovelia, "PluginLoader did not load kovelia")
 assert(found.path:match("kovelia%.koplugin$"), "unexpected plugin directory " .. tostring(found.path))
 if esj_dir then assert(loaded.esjzone, "ESJReader was installed but PluginLoader did not load it") end
 
+-- Dispatcher registration follows KVL_ORDER too: the other plugin registers first when esj-first.
+if esj_dir and order == "esj-first" then loaded.esjzone:onDispatcherRegisterActions() end
 local registered
 local ok, plugin = Loader:createPluginInstance(found, {ui = {menu = {registerToMainMenu = function(_, p) registered = p end}}})
+if esj_dir and order ~= "esj-first" then loaded.esjzone:onDispatcherRegisterActions() end
 assert(ok and registered == plugin, "plugin did not register its menu")
 local items = {}
 plugin:addToMainMenu(items)
@@ -83,7 +86,6 @@ assert(items.kovelia and items.kovelia.text == "Kovelia", "menu entry missing")
 
 assert(registered_actions.kovelia_open and registered_actions.kovelia_open.event == "KoveliaOpen", "Dispatcher action missing")
 if esj_dir then
-    loaded.esjzone:onDispatcherRegisterActions()
     assert(registered_actions.esjzone_open and registered_actions.esjzone_open.event ~= registered_actions.kovelia_open.event,
         "ESJReader actions must coexist with distinct events")
 end

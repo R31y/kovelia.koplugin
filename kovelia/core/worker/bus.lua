@@ -58,12 +58,16 @@ function Bus.new(opts)
         _staging_dir = nil,
         _owns_staging_dir = false,
         _staging_attempt = 0,
-        _retired_epochs = {}, -- epoch -> true: worker gone, directory removed once no callback runs
+        -- Directories of gone workers (and roots of shut-down buses), removed once no callback runs.
+        _retired_dirs = {},
         _delivering = 0,
         _idle_timeout_s = tonumber(opts.idle_timeout_s) or 60,
         _rss_recycle_kb = tonumber(opts.rss_recycle_kb) or (48 * 1024),
         -- Worker composition root and its options (JSON-encoded onto the exec command line).
         _bootstrap_module = opts.bootstrap_module or (Config.namespace .. ".worker_bootstrap"),
+        -- op -> lane, from the same task declarations the worker registers; the lane decides
+        -- polling cadence and cancelLane on this side and dispatch priority on the worker side.
+        _task_lanes = opts.task_lanes or {},
         _worker_options = opts.worker_options or {},
         _max_in_flight = tonumber(opts.max_in_flight) or DEFAULT_MAX_IN_FLIGHT,
         _schedule = opts.schedule or function(delay, fn) ui_manager():scheduleIn(delay, fn) end,
@@ -170,20 +174,12 @@ function Bus:_removeJobDir(epoch, job_id)
 end
 
 -- Runs only between callback batches: a callback may still be reading files of a retired epoch.
+-- Runs only between callback batches: a callback may still be reading files of a retired worker.
 function Bus:_sweepRetired()
     if self._delivering > 0 then return end
-    for epoch in pairs(self._retired_epochs) do
-        if epoch ~= self._epoch or not self:isRunning() then
-            local dir = self:epochDir(epoch)
-            if dir then rm_tree(dir, 2) end
-            self._retired_epochs[epoch] = nil
-        end
-    end
-    if self._remove_staging_pending then
-        self._remove_staging_pending = false
-        if self._owns_staging_dir and self._staging_dir then rm_tree(self._staging_dir, 3) end
-        self._owns_staging_dir = false
-        self._staging_dir = nil
+    for dir, depth in pairs(self._retired_dirs) do
+        rm_tree(dir, depth)
+        self._retired_dirs[dir] = nil
     end
 end
 
@@ -238,6 +234,8 @@ function Bus:_schedulePoll(reset_backoff)
     end
     self._poll_timer = function()
         self._poll_timer = nil
+        -- Counts executed timer callbacks only (P7); synchronous probes are not timers.
+        Telemetry.count("bus_timer_callbacks")
         self:_pollOnce()
     end
     self._poll_due = now + delay
@@ -304,9 +302,15 @@ function Bus:_teardownDetached(fail_code, fail_msg, retryable, kill_child, remov
     self._writer = nil
     self._cancelled_acks = {}
     self:_reapZombies()
-    -- The epoch directory goes once the callbacks of this batch have run (see _sweepRetired).
-    self._retired_epochs[self._epoch] = true
-    if remove_staging_dir then self._remove_staging_pending = true end
+    -- Directories go once the callbacks of this batch have run (see _sweepRetired). A removed root is
+    -- detached at once, so a submit from one of those callbacks creates a fresh root.
+    local epoch_dir = self:epochDir(self._epoch)
+    if epoch_dir then self._retired_dirs[epoch_dir] = 2 end
+    if remove_staging_dir and self._owns_staging_dir and self._staging_dir then
+        self._retired_dirs[self._staging_dir] = 3
+        self._owns_staging_dir = false
+        self._staging_dir = nil
+    end
 
     local pending = self._jobs
     self._jobs = {}
@@ -566,7 +570,7 @@ function Bus:submit(op, payload, opts, on_done, on_progress)
 
     self._job_seq = self._job_seq + 1
     local job_id = "j-" .. tostring(self._epoch) .. "-" .. tostring(self._job_seq)
-    local lane = opts.lane or "interactive"
+    local lane = self._task_lanes[op] or opts.lane or "interactive"
     local req_payload = {}
     for k, v in pairs(payload or {}) do req_payload[k] = v end
     req_payload.lane = lane

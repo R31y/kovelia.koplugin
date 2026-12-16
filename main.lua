@@ -19,6 +19,7 @@ function Kovelia.bus()
         local Device = require("device")
         local scribe = Device.screen and Device.screen:getWidth() * Device.screen:getHeight() > 1600 * 2200
         shared_bus = WorkerBus.new{
+            task_lanes = require("kovelia.adapters.novelia.tasks.specs").lanes(),
             staging_dir = DataStorage:getDataDir() .. "/cache/" .. Config.data_dir .. "-staging",
             worker_options = {cover_slots = scribe and 3 or 2},
             -- Loopback servers are allowed only for explicit development runs.

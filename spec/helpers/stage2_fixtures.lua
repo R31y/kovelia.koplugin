@@ -1,0 +1,64 @@
+-- Fixture tasks for the Stage 2 worker tests: scheduler, staging, cancellation and crash recovery
+-- without any network. `specs` gives lanes to the parent bus; `register` adds them to a registry.
+local Telemetry = require("kovelia.core.infra.telemetry")
+
+local Fixtures = {}
+
+Fixtures.specs = {
+    echo = {lane = "interactive"},
+    big = {lane = "interactive"},
+    stage_file = {lane = "interactive"},
+    slow = {lane = "background", slot = "background"},
+    slow_fg = {lane = "interactive", slot = "foreground"},
+    crash = {lane = "interactive"},
+    token_probe = {lane = "interactive", credentials = true},
+    no_token_probe = {lane = "interactive", credentials = false},
+}
+
+local function wait(ctx, payload)
+    assert(ctx.stage("partial.bin", "partial"))
+    local deadline = Telemetry.monotonicNow() + (tonumber(payload.seconds) or 3600)
+    while Telemetry.monotonicNow() < deadline do
+        local ok, e = ctx.yield(Telemetry.monotonicNow() + 0.2)
+        if not ok then return nil, e end
+    end
+    return {done = true}
+end
+
+local RUN = {
+    echo = function(_, payload) return {echo = payload.value} end,
+    -- A result well over the 48 KiB frame threshold: travels as staged JSON.
+    big = function(_, payload)
+        local items = {}
+        for i = 1, tonumber(payload.count) or 4000 do items[i] = {id = i, title = "第 " .. i .. " 话 合成标题"} end
+        return {items = items}
+    end,
+    stage_file = function(ctx, payload)
+        local path, e = ctx.stage("payload.bin", string.rep("k", tonumber(payload.bytes) or 1024))
+        if not path then return nil, e end
+        return {path = path}
+    end,
+    slow = wait,
+    slow_fg = wait,
+    crash = function(ctx)
+        assert(ctx.stage("orphan.bin", "orphan"))
+        os.exit(3)
+    end,
+    token_probe = function(ctx)
+        local s = ctx.session()
+        return {has_token = s ~= nil and s.token ~= nil, token_len = s and s.token and #s.token or 0}
+    end,
+    no_token_probe = function(ctx)
+        local probe = ctx.http{origins = {}}
+        return {session_visible = ctx.session() ~= nil, http_token = probe.token ~= nil}
+    end,
+}
+
+function Fixtures.register(registry)
+    for op, spec in pairs(Fixtures.specs) do
+        registry:register(op, {lane = spec.lane, slot = spec.slot, credentials = spec.credentials or false,
+            run = RUN[op]})
+    end
+end
+
+return Fixtures

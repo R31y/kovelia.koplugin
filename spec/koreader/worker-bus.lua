@@ -20,6 +20,10 @@ local rapidjson = require("rapidjson")
 local Bus = require("kovelia.core.worker.bus")
 local Telemetry = require("kovelia.core.infra.telemetry")
 local Hash = require("kovelia.core.infra.hash")
+local Specs = require("kovelia.adapters.novelia.tasks.specs")
+local Fixtures = require("spec.helpers.stage2_fixtures")
+local LANES = Specs.lanes(Fixtures.specs)
+local TOKEN_A = "token-A"
 
 Telemetry.setEnabled(true)
 local results = {}
@@ -50,7 +54,22 @@ end
 local staging = evidence .. "/staging"
 lfs.mkdir(staging)
 local function exists(path) return path and lfs.attributes(path) ~= nil end
-local function polls() return Telemetry.snapshot().counters.ipc_polls or 0 end
+-- P7 counters: timer callbacks the bus actually executed, and the worker's voluntary context switches
+-- (each poll() wake-up of the worker is one), read from /proc so measuring costs the worker nothing.
+local function timer_callbacks() return Telemetry.snapshot().counters.bus_timer_callbacks or 0 end
+-- Exited, or a zombie awaiting the reap that the bus does on its next use (no timer runs while idle).
+local function worker_gone(pid)
+    local f = io.open("/proc/" .. pid .. "/status", "rb")
+    if not f then return true end
+    local text = f:read("*a"); f:close()
+    return text:match("State:%s*Z") ~= nil
+end
+local function worker_switches(pid)
+    local f = io.open("/proc/" .. pid .. "/status", "rb")
+    if not f then return nil end
+    local text = f:read("*a"); f:close()
+    return tonumber(text:match("voluntary_ctxt_switches:%s*(%d+)"))
+end
 
 -- Test driver: the scenario runs in a coroutine; waits hand control back to UIManager so only the
 -- bus's own timers poll the worker.
@@ -85,9 +104,9 @@ scenario = function()
     local orphan = assert(io.open(stale .. "/e1/j-1-1/x.bin", "wb")); orphan:write("x"); orphan:close()
 
     bus = Bus.new{plugin_root = root, staging_dir = staging, idle_timeout_s = 3, rss_recycle_kb = 64 * 1024,
-        bootstrap_module = "spec.helpers.stage2_bootstrap",
+        bootstrap_module = "spec.helpers.stage2_bootstrap", task_lanes = LANES,
         worker_options = {test_origin = "http://127.0.0.1:" .. port, cover_slots = 2},
-        config = {test_mode = true, token = "token-A"}}
+        config = {test_mode = true, token = TOKEN_A}}
 
     -- 1. Clean exec, P6 idle memory.
     local pong = assert(await("ping", {}))
@@ -119,7 +138,8 @@ scenario = function()
     assert(unknown.code == "UNKNOWN_OP")
     local tp = assert(await("token_probe", {}))
     assert(tp.has_token and tp.token_len == 7)
-    assert((await("no_token_probe", {})).session_visible == false, "tasks without credentials never see the session")
+    local nt = assert(await("no_token_probe", {}))
+    assert(nt.session_visible == false and nt.http_token == false, "tasks without credentials never see the session")
     print("PASS worker: registry, staged result " .. #big.items .. " items, job dirs removed after callbacks")
 
     -- 3. P5 controlled: keep-alive reuse, gzip, Bearer only under /api/.
@@ -138,7 +158,10 @@ scenario = function()
     local gz = assert(await("api", {origin = "api", path = "/api/gzip"}))
     assert(gz.decoded_bytes > gz.wire_bytes * 5 and #gz.body == gz.decoded_bytes)
     results.p5_gzip = {wire = gz.wire_bytes, decoded = gz.decoded_bytes}
-    local bigjson = assert(await("api", {origin = "api", path = "/api/big-json"}))
+    local bigjson = assert(await("api", {origin = "api", path = "/api/big-json"}, nil, function(_, _, info)
+        local f = assert(io.open(info.job_dir .. "/result.json", "rb")); local staged = f:read("*a"); f:close()
+        assert(not staged:find(TOKEN_A, 1, true), "the token never reaches a staged result")
+    end))
     assert(#bigjson.body > 100000 and rapidjson.decode(bigjson.body).toc[3000].chapterId == "2999")
     local closing = assert(await("api", {origin = "api", path = "/api/close"}))
     local reopened = assert(await("api", {origin = "api", path = "/api/item/6"}))
@@ -155,6 +178,9 @@ scenario = function()
     assert(ex.code == "REDIRECT_REJECTED")
     local _, ew = await("api", {origin = "api", path = "/api/write-redirect", method = "PUT", body = "12"})
     assert(ew.code == "WRITE_UNCERTAIN")
+    for _, e in ipairs({e404, ex, ew}) do
+        assert(not rapidjson.encode(e):find(TOKEN_A, 1, true), "the token never reaches an error")
+    end
     local _, er = await("api", {origin = "api", path = "/api/rate"})
     assert(er.code == "RATE_LIMITED" and er.rate_scope == "auth:api")
     assert(bus:rateLimitUntil("auth:api"), "bus keeps the credentialed limit")
@@ -177,7 +203,7 @@ scenario = function()
 
     -- 6. Wenku transport: 302 out of /api/ drops Bearer, redirect body never reaches the file.
     local expect = server_stats()
-    local vol = assert(await("wenku_volume", {path = "/api/wenku/volume"}, {lane = "background"}, function(v)
+    local vol = assert(await("wenku_volume", {path = "/api/wenku/volume"}, nil, function(v)
         assert(lfs.attributes(v.path, "size") == 4 * 1024 * 1024)
         local f = assert(io.open(v.path, "rb")); local h = Hash.newSha256()
         while true do local c = f:read(262144); if not c then break end; h:update(c) end
@@ -199,7 +225,7 @@ scenario = function()
     table.sort(idle_samples)
     local idle_ms = idle_samples[3]
     local slow_done, slow_value
-    bus:submit("wenku_volume", {path = "/api/wenku/slow"}, {lane = "background"}, function(v) slow_done, slow_value = true, v end)
+    bus:submit("wenku_volume", {path = "/api/wenku/slow"}, nil, function(v) slow_done, slow_value = true, v end)
     sleep(0.3)
     local busy_samples = {}
     for i = 1, 5 do
@@ -217,39 +243,89 @@ scenario = function()
     results.e7_foreground_during_download_ms = fg_ms
     print(string.format("PASS wenku transport: 4 MiB streamed + SHA-256, Bearer stripped, timeout; foreground median %.0f ms during download vs %.0f ms idle", fg_ms, idle_ms))
 
-    -- 7. P7: timer rates (bus polls are the only bus timers) and worker wake-ups.
-    local function rate(op, lane, seconds)
-        local id = bus:submit(op, {seconds = seconds + 5}, {lane = lane})
-        local p0, t0 = polls(), Telemetry.monotonicNow()
-        sleep(seconds)
-        local hz = (polls() - p0) / (Telemetry.monotonicNow() - t0)
-        bus:cancel(id)
-        return hz
+    -- 7. P7 per BENCHMARK 1.1: parent timer callbacks and worker wake-ups, four scenarios.
+    local function window(start, seconds, finished)
+        local pid = assert(await("ping", {})).pid
+        local cb0, sw0, t0 = timer_callbacks(), worker_switches(pid), Telemetry.monotonicNow()
+        if start then start() end
+        if finished then wait_until(finished, seconds + 15, "P7 scenario") else sleep(seconds) end
+        local dt = Telemetry.monotonicNow() - t0
+        local sw1 = worker_switches(pid)
+        return {seconds = dt, parent_hz = (timer_callbacks() - cb0) / dt, parent_callbacks = timer_callbacks() - cb0,
+            worker_wakeups = sw1 and sw0 and (sw1 - sw0) or nil}
     end
-    results.p7_background_hz = rate("slow", "background", 4)
-    wait_until(function() return not bus:hasActiveTimer() end, 5, "timer stops after cancel ack")
-    local before_idle = assert(await("ping", {}))
-    local p0 = polls()
-    sleep(2)
-    results.p7_idle_parent_polls_2s = polls() - p0
-    results.p7_idle_has_timer = bus:hasActiveTimer()
-    local after_idle = assert(await("ping", {}))
-    results.p7_idle_worker_wakeups_2s = after_idle.poll_wakeups - before_idle.poll_wakeups - 1
-    assert(results.p7_background_hz <= 2, "background polling " .. results.p7_background_hz .. " Hz")
-    assert(results.p7_idle_parent_polls_2s == 0 and results.p7_idle_has_timer == false, "no timer while idle")
-    -- Foreground: an interactive request that takes a while (server stalls 3 s).
     local fg_done = false
-    local q0, s0 = polls(), Telemetry.monotonicNow()
-    bus:submit("api", {origin = "api", path = "/api/stall", timeout = 10}, nil, function() fg_done = true end)
-    wait_until(function() return fg_done end, 10, "stall")
-    results.p7_foreground_hz = (polls() - q0) / (Telemetry.monotonicNow() - s0)
-    assert(results.p7_foreground_hz >= 2 and results.p7_foreground_hz <= 10, "foreground polling " .. results.p7_foreground_hz .. " Hz")
-    print(string.format("PASS P7: foreground %.1f Hz, background %.1f Hz, idle 0 parent polls / %d worker wake-ups in 2 s",
-        results.p7_foreground_hz, results.p7_background_hz, results.p7_idle_worker_wakeups_2s))
+    results.p7_foreground = window(function()
+        bus:submit("slow_fg", {seconds = 4}, nil, function() fg_done = true end)
+    end, 4, function() return fg_done end)
+    local bg_done = false
+    results.p7_background_download = window(function()
+        bus:submit("wenku_volume", {path = "/api/wenku/trickle"}, nil, function(v, e) bg_done = true; assert(v, e and e.code) end)
+    end, 6, function() return bg_done end)
+    assert(results.p7_foreground.parent_hz >= 2 and results.p7_foreground.parent_hz <= 10, "foreground " .. results.p7_foreground.parent_hz)
+    assert(results.p7_background_download.parent_hz <= 2, "background " .. results.p7_background_download.parent_hz)
+    -- Suspend during a download: no parent timer and an idle worker until resume.
+    local susp_err
+    bus:submit("wenku_volume", {path = "/api/wenku/trickle"}, nil, function(_, e) susp_err = e end)
+    sleep(0.5)
+    results.p7_suspended = window(function() bus:onSuspend() end, 3)
+    assert(susp_err and susp_err.code == "SUSPENDED")
+    assert(results.p7_suspended.parent_callbacks == 0 and not bus:hasActiveTimer(), "no polling while suspended")
+    bus:onResume()
+    -- Idle: a production-like worker (60 s idle exit) and no work for KOVELIA_P7_IDLE_SECONDS.
+    local idle_seconds = tonumber(os.getenv("KOVELIA_P7_IDLE_SECONDS")) or 10
+    local idle_bus = Bus.new{plugin_root = root, staging_dir = staging, idle_timeout_s = 60,
+        bootstrap_module = "spec.helpers.stage2_bootstrap", task_lanes = LANES,
+        worker_options = {test_origin = "http://127.0.0.1:" .. port}, config = {test_mode = true}}
+    local main_bus = bus
+    -- The main bus may still be collecting the suspend-cancelled acknowledgement; counters are global.
+    wait_until(function() return not main_bus:hasActiveTimer() end, 10, "main bus settles")
+    bus = idle_bus
+    local idle_pid = assert(await("ping", {})).pid
+    wait_until(function() return not bus:hasActiveTimer() end, 5, "idle bus settles")
+    local cb0, t0 = timer_callbacks(), Telemetry.monotonicNow()
+    local sw0 = worker_switches(idle_pid)
+    local window_end = math.min(idle_seconds, 50)
+    sleep(window_end)
+    local sw1 = worker_switches(idle_pid)
+    sleep(idle_seconds - window_end)
+    results.p7_idle = {seconds = Telemetry.monotonicNow() - t0, parent_callbacks = timer_callbacks() - cb0,
+        worker_wakeups_first_50s = sw1 and sw0 and (sw1 - sw0) or nil,
+        worker_exited = worker_gone(idle_pid)}
+    assert(results.p7_idle.parent_callbacks == 0 and not bus:hasActiveTimer() and not main_bus:hasActiveTimer(),
+        string.format("no timer while idle: %d callbacks, idle bus timer %s, main bus timer %s",
+            results.p7_idle.parent_callbacks, tostring(bus:hasActiveTimer()), tostring(main_bus:hasActiveTimer())))
+    assert((results.p7_idle.worker_wakeups_first_50s or 0) <= 2, "idle worker wake-ups " .. tostring(results.p7_idle.worker_wakeups_first_50s))
+    if idle_seconds > 65 then assert(results.p7_idle.worker_exited, "idle worker exits after 60 s") end
+    -- The next use reaps the exited worker and starts a new one.
+    local revived = assert(await("ping", {}))
+    assert(revived.pid ~= idle_pid and (idle_seconds <= 65 or worker_switches(idle_pid) == nil), "exited worker reaped on next use")
+    idle_bus:shutdown()
+    bus = main_bus
+    print(string.format("PASS P7: foreground %.1f Hz, background download %.1f Hz (worker %s wake-ups / %.0f s), "
+        .. "suspended 0 callbacks, idle %.0f s: 0 callbacks, worker %s wake-ups",
+        results.p7_foreground.parent_hz, results.p7_background_download.parent_hz,
+        tostring(results.p7_background_download.worker_wakeups), results.p7_background_download.seconds,
+        results.p7_idle.seconds, tostring(results.p7_idle.worker_wakeups_first_50s)))
+
+    -- 7b. Lanes agree on both sides: a wenku download submitted without a lane is cancelled by
+    -- cancelLane("background"); the foreground slot runs one interactive request at a time.
+    local lane_cb = false
+    local vid = bus:submit("wenku_volume", {path = "/api/wenku/trickle"}, nil, function() lane_cb = true end)
+    sleep(0.3)
+    local vdir = bus:jobDir(bus:epoch(), vid)
+    assert(bus:cancelLane("background") == 1, "the download is on the background lane")
+    wait_until(function() return not exists(vdir) end, 5, "cancelled download staging removed")
+    assert(not lane_cb)
+    local order = {}
+    bus:submit("slow_fg", {seconds = 1}, nil, function() order[#order + 1] = "slow" end)
+    bus:submit("api", {origin = "api", path = "/api/item/serial"}, nil, function() order[#order + 1] = "api" end)
+    wait_until(function() return #order == 2 end, 10, "foreground serialization")
+    assert(order[1] == "slow" and order[2] == "api", "foreground slot runs one request at a time")
 
     -- 8. Cancellation removes the job directory when the ack arrives.
     local cancelled_called = false
-    local cid = bus:submit("slow", {seconds = 30}, {lane = "background"}, function() cancelled_called = true end)
+    local cid = bus:submit("slow", {seconds = 30}, nil, function() cancelled_called = true end)
     sleep(0.5)
     local cdir = bus:jobDir(bus:epoch(), cid)
     assert(exists(cdir .. "/partial.bin"))
@@ -260,7 +336,7 @@ scenario = function()
     -- 9. Account change, network loss and suspend fail in-flight work with lifecycle errors.
     local function lifecycle(trigger, code)
         local got
-        bus:submit("slow", {seconds = 30}, {lane = "background"}, function(_, e) got = e end)
+        bus:submit("slow", {seconds = 30}, nil, function(_, e) got = e end)
         sleep(0.3)
         trigger()
         wait_until(function() return got ~= nil end, 5, code)
@@ -273,9 +349,6 @@ scenario = function()
     bus:onNetworkConnected()
     assert((await("api", {origin = "api", path = "/api/item/12"})).status == 200)
     lifecycle(function() bus:onSuspend() end, "SUSPENDED")
-    local p1 = polls()
-    sleep(1)
-    assert(polls() == p1 and not bus:hasActiveTimer(), "no polling while suspended")
     bus:onResume()
     print("PASS lifecycle: cancel, account change, network loss, suspend (0 polls while suspended)")
 
@@ -291,13 +364,24 @@ scenario = function()
     -- 11. Idle exit: the worker leaves after idle_timeout_s; the next request starts a new one.
     local pid = fresh.pid
     sleep(4)
-    assert(not exists("/proc/" .. pid .. "/cmdline") or io.open("/proc/" .. pid .. "/cmdline"):read("*a") == "", "worker exited when idle")
+    assert(worker_gone(pid), "worker exited when idle")
     local again = assert(await("ping", {}))
     assert(again.pid ~= pid)
-    local dir = bus:stagingDir()
+    -- Re-entrant shutdown + submit from a callback: the new worker gets a fresh root that survives the batch.
+    local old_root = bus:stagingDir()
+    local echoed
+    assert(await("echo", {value = 1}, nil, function()
+        bus:shutdown()
+        bus:submit("echo", {value = 2}, nil, function(v) echoed = v end)
+    end))
+    local new_root = bus:stagingDir()
+    assert(new_root and new_root ~= old_root and not exists(old_root), "old root removed, new root separate")
+    assert(exists(bus:epochDir(bus:epoch())), "the new worker's staging survives the callback batch")
+    wait_until(function() return echoed ~= nil end, 10, "echo after re-entrant shutdown")
+    assert(echoed.echo == 2)
     bus:shutdown()
-    assert(not exists(dir), "shutdown removes the bus staging directory")
-    print("PASS idle exit and shutdown")
+    assert(not exists(new_root), "shutdown removes the bus staging directory")
+    print("PASS idle exit, re-entrant shutdown and shutdown")
 end
 
 local co = coroutine.create(scenario)

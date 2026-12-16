@@ -127,6 +127,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
                 time.sleep(0.15)
             return
+        if path == "/api/wenku/trickle":
+            return self.reply(302, b"", {"Location": "/files-temp/trickle.bin"})
+        if path == "/files-temp/trickle.bin":
+            body = VOLUME[:24 * 131072]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            for i in range(0, len(body), 131072):
+                self.wfile.write(body[i:i + 131072])
+                self.wfile.flush()
+                time.sleep(0.25)
+            return
         if path == "/api/stall":
             time.sleep(3)
             return self.reply(200, b"late")
