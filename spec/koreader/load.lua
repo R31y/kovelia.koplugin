@@ -56,6 +56,7 @@ if esj_dir then
     exercise("esjzone.", "ESJ"); exercise("kovelia.core.", "Kovelia")
     package.path = saved
 end
+local native_checked = esj_dir ~= nil
 
 local loaded = {}
 for _, item in ipairs(Loader:loadPlugins()) do loaded[item.name] = item end
@@ -91,6 +92,8 @@ for _, name in ipairs(modules) do
     assert(type(mod) == "table", name .. " must return a table")
 end
 
+-- Without ESJReader the native smoke test runs on the modules just loaded from the plugin path.
+if not native_checked then exercise("kovelia.core.", "Kovelia") end
 assert(not lfs.attributes(DataStorage:getDataDir() .. "/novelia"), "v0.1 data directory was created")
 print(string.format("PASS kovelia load: %d modules from %s, order=%s, esjreader=%s", #modules, found.path, order,
     esj_dir and "loaded-and-checked" or "absent"))

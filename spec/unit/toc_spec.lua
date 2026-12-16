@@ -109,8 +109,14 @@ return function(t)
         t.eq(second.volumes[1].key, k1)
         local third = Toc.normalize({heading("同名"), chapter("a")}, second.state)
         t.ok(third.volumes[1].key ~= k1, "zero overlap must get a fresh key")
-        local fourth = Toc.normalize({heading("同名"), chapter("b")}, third.state)
-        t.ok(fourth.volumes[1].key ~= k1 and fourth.volumes[1].key ~= third.volumes[1].key, "retired keys stay retired")
+        -- Retire k1 completely (no live volume holds it), then rebuild the exact seed that produced it.
+        local other = Toc.normalize({heading("别卷"), chapter("z")}, second.state)
+        t.ok(other.volumes[1].key ~= k1)
+        local retired = false
+        for _, key in ipairs(other.state.retired) do if key == k1 then retired = true end end
+        t.ok(retired, "k1 must be recorded as retired")
+        local fourth = Toc.normalize({heading("同名"), chapter("a")}, other.state)
+        t.ok(fourth.volumes[1].key ~= k1, "a retired key is never generated again")
     end)
 
     t.test("Prepending to a one-chapter catalog keeps one anchor per volume", function()
