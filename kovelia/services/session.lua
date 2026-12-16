@@ -34,6 +34,11 @@ function Session:accountKey()
 end
 
 function Session:isSignedIn() return self.state ~= nil end
+-- While a new sign-in is verified the worker already holds the new token but the partition is still
+-- the old one; no request may run in that window.
+function Session:isVerifying() return self.verifying == true end
+-- Whether the session file could be restricted to its owner (not possible on FAT storage).
+function Session:fileProtected() return self.file_protected end
 function Session:isExpired() return self.state ~= nil and self.state.expired == true end
 function Session:username() return self.state and self.state.username end
 
@@ -55,8 +60,13 @@ function Session:_persist(state)
     local ok, e = self.secrets:put("session", state)
     if not ok then return nil, e end
     local path = self.secrets:path("session")
-    PosixIpc.restrictToOwner(path)
+    local protected = PosixIpc.restrictToOwner(path)
     PosixIpc.restrictToOwner(path .. ".bak")
+    -- Kindle user storage is FAT and cannot express owner-only modes: sign-in proceeds there and the
+    -- outcome is reported instead of failing.
+    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not ok_lfs then lfs = require("lfs") end
+    self.file_protected = protected == true and lfs.attributes(path, "permissions") == "rw-------"
     return true
 end
 
@@ -75,6 +85,7 @@ end
 -- the new token succeeds.
 function Session:login(username, password, done)
     self.generation = self.generation + 1
+    self.verifying = false
     local gen = self.generation
     self:_failWaiters(Errors.new("ACCOUNT_CHANGED", "账号已切换"))
     self.source.session:login({username = username, password = password}, function(auth, err)
@@ -85,10 +96,12 @@ function Session:login(username, password, done)
         local previous = self.state
         self.generation = self.generation + 1
         local verify_gen = self.generation
+        self.verifying = true
         self.bus:ensureSession(Identity.account(candidate.uid), verify_gen,
             {token = candidate.token, cookies = candidate.cookies})
         self.source.favorites:folders({}, function(folders, ve)
             if verify_gen ~= self.generation then return done(nil, Errors.new("ACCOUNT_CHANGED", "登录已被新的操作取代")) end
+            self.verifying = false
             if not folders then
                 self.state = previous
                 self.generation = self.generation + 1
@@ -111,6 +124,7 @@ end
 
 function Session:logout()
     self.generation = self.generation + 1
+    self.verifying = false
     self.state = nil
     self:_failWaiters(Errors.new("AUTH_REQUIRED", "已退出账号"))
     local ok, e = self.secrets:remove("session")
@@ -167,6 +181,7 @@ function Session:call(fn, done)
         if gen ~= self.generation then return done(nil, Errors.new("ACCOUNT_CHANGED", "账号已切换")) end
         done(v, e)
     end
+    if self.verifying then return done(nil, Errors.new("ACCOUNT_CHANGED", "正在登录，请稍候")) end
     if self.state and self.state.expired then
         return done(nil, Errors.new("AUTH_REQUIRED", "登录已过期，请重新登录"))
     end

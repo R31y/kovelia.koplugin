@@ -197,21 +197,16 @@ return function(t)
         t.eq(Models.claims("not-a-token", function() end), nil)
     end)
 
-    t.test("DataSource port: required methods and verified writes", function()
-        local ds = {}
-        function ds.sourceId() return "x" end
-        local caps = {progress_write = "unverified", favorite_write = "unverified"}
-        function ds.capabilities() return caps end
-        for port, methods in pairs(DataSource.REQUIRED) do
-            ds[port] = {}
-            for _, m in ipairs(methods) do ds[port][m] = function() end end
-        end
-        DataSource.validate(ds)
-        t.eq(DataSource.canWrite(ds, "progress_write"), false)
-        caps.progress_write = "verified"
-        t.ok(not pcall(DataSource.validate, ds))
-        ds.progress.write = function() end
-        DataSource.validate(ds)
-        t.ok(DataSource.canWrite(ds, "progress_write"))
+    t.test("DataSource port: the Novelia source satisfies it; writes stay unavailable until verified", function()
+        local Bus = require("kovelia.core.worker.bus")
+        local Source = require("kovelia.adapters.novelia.data_source")
+        local bus = Bus.new{plugin_root = root, staging_dir = (os.getenv("KOVELIA_TEST_TMP") or "/tmp") .. "/port-bus"}
+        local plain = DataSource.validate(Source.new{bus = bus})
+        t.eq(plain:sourceId(), "novelia")
+        t.eq(DataSource.canWrite(plain, "progress_write"), false); t.eq(DataSource.canWrite(plain, "favorite_write"), false)
+        local verified = DataSource.validate(Source.new{bus = bus, capabilities = {progress_write = "verified"}})
+        t.ok(DataSource.canWrite(verified, "progress_write")); t.eq(DataSource.canWrite(verified, "favorite_write"), false)
+        t.ok(not pcall(DataSource.canWrite, plain, "unknown_write"))
+        bus:shutdown()
     end)
 end

@@ -97,7 +97,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def fault(self, method, path):
         for f in state["faults"]:
-            if f["times"] > 0 and (f.get("method") in (None, method)) and path.startswith(f["prefix"]):
+            if f["kind"] != "delay" and f["times"] > 0 and (f.get("method") in (None, method)) and path.startswith(f["prefix"]):
                 f["times"] -= 1
                 return f
         return None
@@ -109,6 +109,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length else b""
         if path.startswith("/__ctl"):
             return self.control(method, path, body)
+        with lock:
+            delay = None
+            for f in state["faults"]:
+                if f["kind"] == "delay" and f["times"] > 0 and f.get("method") in (None, method) and path.startswith(f["prefix"]):
+                    f["times"] -= 1
+                    delay = f["seconds"]
+                    break
+        if delay:
+            time.sleep(delay)
         with lock:
             name, sent_bearer = self.user_name()
             state["log"].append({"method": method, "path": path, "query": parsed.query, "user": name,
@@ -138,10 +147,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 state.update(users=fresh_users(), tokens={}, refresh={}, faults=[], log=[], ttl=7200)
             elif op == "clear_log":
                 state["log"] = []
-            elif op in ("status", "drop"):
+            elif op in ("status", "drop", "delay"):
                 state["faults"].append({"kind": op, "method": c.get("method"), "prefix": c["prefix"],
                                         "times": c.get("times", 1), "status": c.get("status"),
-                                        "retry_after": c.get("retry_after"), "body": c.get("body", "故障注入")})
+                                        "retry_after": c.get("retry_after"), "body": c.get("body", "故障注入"),
+                                        "seconds": c.get("seconds")})
             elif op == "expire_tokens":
                 state["tokens"] = {}
             elif op == "revoke_refresh":
@@ -151,6 +161,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     state["users"][c["user"]]["history"].pop(c["key"], None)
                 else:
                     state["users"][c["user"]]["history"][c["key"]] = c["chapter"]
+            elif op == "set_favorite":
+                favs = state["users"][c["user"]]["fav_" + c["kind"]]
+                if c.get("folder") is None:
+                    favs.pop(c["key"], None)
+                else:
+                    favs[c["key"]] = c["folder"]
             elif op == "set_paused":
                 state["users"][c["user"]]["paused"] = bool(c["value"])
             elif op == "ttl":

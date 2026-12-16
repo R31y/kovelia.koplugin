@@ -173,12 +173,14 @@ local scenario = function()
 
     -- 2. Sign-in: a wrong password changes nothing; the session file is owner-only; verified by a read.
     local _, bad = call(function(cb) app.session:login("alice", "nope", cb) end)
-    assert(bad and bad.message == "用户名或密码错误" and app.session:accountKey() == "guest")
+    -- Answers of the authentication host are not shown (they may echo the submitted credentials).
+    assert(bad and bad.code == "AUTH_REQUIRED" and bad.message ~= "用户名或密码错误" and app.session:accountKey() == "guest")
     assert(call(function(cb) app.session:login("alice", "pw-a", cb) end))
     local alice_key = app.session:accountKey()
     assert(alice_key == Identity.account("u-alice") and account():accountKey() == alice_key)
     local perms = lfs.attributes(data_dir .. "/session/session.json", "permissions")
     assert(perms == "rw-------", "session file permissions " .. tostring(perms))
+    assert(app.session:fileProtected() == true)
     assert(lfs.attributes(data_dir .. "/session", "permissions") == "rwx------")
     local sf = assert(io.open(data_dir .. "/session/session.json", "rb")); local stext = sf:read("*a"); sf:close()
     assert(not stext:find("pw-a", 1, true), "password never stored")
@@ -189,6 +191,15 @@ local scenario = function()
     assert(created.text:match("^f%d+$"))
     assert(call(function(cb) source.favorites:renameFolder({kind = "web", folder_id = created.text, title = "改名"}, cb) end))
     assert(call(function(cb) source.favorites:deleteFolder({kind = "web", folder_id = created.text}, cb) end))
+    local wf = assert(call(function(cb) source.favorites:createFolder({kind = "wenku", title = "文库夹"}, cb) end))
+    assert(call(function(cb) source.favorites:renameFolder({kind = "wenku", folder_id = wf.text, title = "文库夹2"}, cb) end))
+    local wenku_titles = {}
+    for _, f in ipairs(server().users.alice.folders_wenku) do wenku_titles[f.id] = f.title end
+    assert(wenku_titles[wf.text] == "文库夹2", "wenku folder renamed")
+    assert(call(function(cb) source.favorites:deleteFolder({kind = "wenku", folder_id = wf.text}, cb) end))
+    assert(#server().users.alice.folders_wenku == 1, "wenku folder deleted")
+    local _, undeletable = call(function(cb) source.favorites:deleteFolder({kind = "web", folder_id = "default"}, cb) end)
+    assert(undeletable.code == "INVALID_REQUEST")
     local _, toolong = call(function(cb) source.favorites:createFolder({kind = "web", title = string.rep("长", 21)}, cb) end)
     assert(toolong.code == "INVALID_REQUEST")
     assert(#assert(call(function(cb) C:favorites({kind = "web", folder_id = "all"}, cb) end)).items == 0)
@@ -230,7 +241,18 @@ local scenario = function()
     settled()
     assert(#requests("PUT", "/api/user/read-history/hameln/100") == put_count, "read back, not resent")
     assert(#account():listOutbox() == 0 and account():getSyncState(HAMELN.key).baseline_chapter == "4")
-    print("PASS progress: raw text PUT, baseline + history page invalidated, offline replay, uncertain read back without resend")
+    -- A newer chapter read while the pre-read of the older one runs: the older write is not sent.
+    ctl{op = "clear_log"}
+    ctl{op = "delay", method = "GET", prefix = "/api/novel/hameln/100", seconds = 1}
+    assert(S:recordReading(HAMELN, "1"))
+    wait_until(function() return #requests("GET", "/api/novel/hameln/100") > 0 end, 10, "pre-read started")
+    assert(S:recordReading(HAMELN, "2"))
+    settled()
+    local bodies = {}
+    for _, r in ipairs(requests("PUT", "/api/user/read-history/hameln/100")) do bodies[#bodies + 1] = r.body end
+    assert(table.concat(bodies, ",") == "2", "superseded intent not written: " .. table.concat(bodies, ","))
+    assert(server().users.alice.history["hameln/100"] == "2" and #account():listOutbox() == 0)
+    print("PASS progress: raw text PUT, baseline + history page invalidated, offline replay, uncertain read back without resend, superseded intent not written")
 
     -- 3d. Conflict with an intent: another device moved the site; nothing is overwritten.
     ctl{op = "set_history", user = "alice", key = "hameln/100", chapter = "1"}
@@ -248,6 +270,12 @@ local scenario = function()
     assert(seen.detail.last_read_chapter_id == "2")
     cf = assert(S:conflict(HAMELN), "conflict detected without an intent")
     assert(cf.site_chapter == "2" and cf.local_chapter == "5")
+    ctl{op = "set_history", user = "alice", key = "hameln/100", chapter = nil}
+    assert(call(function(cb) C:webDetail({provider_id = "hameln", novel_id = "100"}, cb) end))
+    assert(S:conflict(HAMELN) == nil, "a cleared site record clears the conflict")
+    ctl{op = "set_history", user = "alice", key = "hameln/100", chapter = "2"}
+    assert(call(function(cb) C:webDetail({provider_id = "hameln", novel_id = "100"}, cb) end))
+    assert(S:conflict(HAMELN) ~= nil)
     assert(S:resolveUseSite(HAMELN) == "2" and S:conflict(HAMELN) == nil)
     assert(account():getSyncState(HAMELN.key).baseline_chapter == "2")
     -- A work never read here adopts the site's chapter silently.
@@ -272,19 +300,29 @@ local scenario = function()
     ctl{op = "expire_tokens"}
     assert(call(function(cb) C:folders(cb) end), "renewed after 401")
     assert(app.session.state.token ~= old_token and #requests("POST", "/api/v1/auth/refresh") == 1)
-    -- Renewal refused: the intent waits for a new sign-in, which releases it at once.
+    -- Renewal refused (paused already known, so the detail read meets the 401): the intent waits for a
+    -- new sign-in, which releases it at once; an expired session arms no timer.
+    assert(call(function(cb) S:_readPaused(cb) end) == false, "paused known for this network session")
     ctl{op = "expire_tokens"}; ctl{op = "revoke_refresh", user = "alice"}
-    app:onNetworkConnected()
     assert(S:recordReading(HAMELN, "4"))
     settled()
     local waiting = account():getIntent("progress", HAMELN.key)
     assert(waiting.state == "retry_wait" and waiting.last_error:find("AUTH_REQUIRED", 1, true) and app.session:isExpired())
-    assert(timer_count() == 1, "one retry timer")
+    assert(timer_count() == 0, "no timer while the session is expired")
     assert(call(function(cb) app.session:login("alice", "pw-a", cb) end))
     settled()
     assert(server().users.alice.history["hameln/100"] == "4" and #account():listOutbox() == 0, "released by sign-in")
     assert(timer_count() == 0, "no timer when nothing waits")
-    print("PASS 401: renewal + retry; refused renewal waits (one timer) and a new sign-in sends it")
+    -- An unreadable `paused` leaves a progress intent pending and unsent.
+    ctl{op = "status", method = "GET", prefix = "/api/user/read-history/paused", status = 503}
+    app:onNetworkConnected()
+    put_count = #requests("PUT", "/api/user/read-history/hameln/100")
+    assert(S:recordReading(HAMELN, "3"))
+    pass_done()
+    assert(account():getIntent("progress", HAMELN.key).state == "pending" and #requests("PUT", "/api/user/read-history/hameln/100") == put_count)
+    settled()
+    assert(server().users.alice.history["hameln/100"] == "3" and #account():listOutbox() == 0)
+    print("PASS 401: renewal + retry; refused renewal waits without a timer and a new sign-in sends it; unreadable paused keeps the intent")
 
     -- 3h. 429 with Retry-After: one timer at the retry time, then sent.
     ctl{op = "status", method = "PUT", prefix = "/api/user/read-history/hameln", status = 429, retry_after = 2}
@@ -310,10 +348,17 @@ local scenario = function()
 
     -- 3i. Favorites: moved across folders, only the final folder counts; uncertain read back; removal.
     assert(call(function(cb) C:favorites({kind = "web", folder_id = "all"}, cb) end))
+    ctl{op = "clear_log"}
     assert(S:setFavorite(HAMELN, "default"))
     assert(S:setFavorite(HAMELN, "fb"))
     assert(S:pendingFavorite(HAMELN).folder_id == "fb")
     settled()
+    local favs = {}
+    for _, r in ipairs(server().log) do
+        if r.path:find("^/api/user/favored%-web/") and r.method ~= "GET" then favs[#favs + 1] = r.method .. " " .. r.path end
+    end
+    -- The first click may already be on the wire; the last request is always the final folder.
+    assert(#favs >= 1 and #favs <= 2 and favs[#favs] == "PUT /api/user/favored-web/fb/hameln/100", table.concat(favs, "; "))
     assert(server().users.alice.fav_web["hameln/100"] == "fb" and #account():listOutbox() == 0, "final folder wins")
     assert(account():getCache(Catalog.cacheKey("favorites", {kind = "web", folder_id = "all"})) == nil, "favorites invalidated")
     ctl{op = "drop", method = "PUT", prefix = "/api/user/favored-wenku"}
@@ -324,6 +369,15 @@ local scenario = function()
     settled()
     assert(#requests("PUT", "/api/user/favored-wenku/default/" .. WENKU_ID) == fput and #account():listOutbox() == 0)
     assert(server().users.alice.fav_wenku[WENKU_ID] == "default")
+    -- A read-back that fails with 503 keeps the read-back requirement through retry_wait.
+    ctl{op = "drop", method = "DELETE", prefix = "/api/user/favored-wenku"}
+    assert(S:setFavorite(WENKU, nil))
+    pass_done()
+    ctl{op = "status", method = "GET", prefix = "/api/wenku/" .. WENKU_ID, status = 503}
+    settled()
+    local rb = account():getIntent("favorite", WENKU.key)
+    assert(rb.state == "retry_wait" and rb.readback == true, "read-back kept: " .. tostring(rb.state))
+    assert(account():dropIntent("favorite", WENKU.key)); app.sync:_armTimer()
     assert(S:setFavorite(HAMELN, nil))
     settled()
     assert(server().users.alice.fav_web["hameln/100"] == nil)
@@ -346,8 +400,22 @@ local scenario = function()
     assert(app.session:accountKey() == "guest" and alice_store.retired, "previous account handle retired")
     local offline_guest, _, meta = call(function(cb) C:webDetail({provider_id = "hameln", novel_id = "100"}, cb) end)
     assert(offline_guest and meta.stale and offline_guest.detail.last_read_chapter_id == nil, "signed out offline: guest cache only")
-    bus:onNetworkConnected(); app:onNetworkConnected()
-    assert(call(function(cb) app.session:login("bob", "pw-b", cb) end))
+    bus:onNetworkConnected()
+    -- While B's sign-in is verified the worker holds B's token but the partition is A's: nothing runs.
+    ctl{op = "delay", method = "GET", prefix = "/api/user/favored", seconds = 1.5}
+    ctl{op = "clear_log"}
+    local login_done, login_ok = false, nil
+    app.session:login("bob", "pw-b", function(ok) login_done, login_ok = true, ok end)
+    wait_until(function() return app.session:isVerifying() end, 10, "verification window")
+    local _, blocked = call(function(cb) C:webList({}, cb) end)
+    assert(blocked and blocked.code == "ACCOUNT_CHANGED", "no request while verifying")
+    app.sync:flush()
+    assert(not app.sync.running)
+    wait_until(function() return login_done end, 15, "bob signed in")
+    assert(login_ok)
+    for _, r in ipairs(server().log) do
+        assert(r.method == "GET" or r.path:find("^/api/v1/auth/"), "no write during or after B's sign-in: " .. r.method .. " " .. r.path)
+    end
     assert(account():getCache(Catalog.cacheKey("web_detail", {provider_id = "hameln", novel_id = "100"})) == nil, "B has no A cache")
     assert(#app.search:history("web") == 0, "search history belongs to the account partition")
     local bob_detail = assert(call(function(cb) C:webDetail({provider_id = "hameln", novel_id = "100"}, cb) end))
@@ -358,7 +426,27 @@ local scenario = function()
     assert(call(function(cb) app.session:login("alice", "pw-a", cb) end))
     settled()
     assert(server().users.alice.history["hameln/100"] == "2", "A's intent sent after A signs in again")
-    print("PASS isolation: guest, A, B and signed-out offline see only their partition; A's intent waits for A")
+    -- Switching from A straight to B: A's waiting write is not sent with B's token during verification.
+    bus:onNetworkDisconnected()
+    assert(S:setFavorite(HAMELN, "fb"))
+    bus:onNetworkConnected()
+    ctl{op = "delay", method = "GET", prefix = "/api/user/favored", seconds = 1.5}
+    ctl{op = "clear_log"}
+    local switched = false
+    app.session:login("bob", "pw-b", function(ok) switched = ok end)
+    wait_until(function() return app.session:isVerifying() end, 10, "verification window A -> B")
+    app.sync:flush(); app:onResume()
+    assert(not app.sync.running, "no sync pass while verifying")
+    wait_until(function() return switched end, 15, "A -> B")
+    settled()
+    for _, r in ipairs(server().log) do
+        assert(r.method == "GET" or r.path:find("^/api/v1/auth/"), "A's write never sent around the switch: " .. r.method .. " " .. r.path)
+    end
+    assert(server().users.bob.fav_web["hameln/100"] == nil and server().users.alice.fav_web["hameln/100"] == nil)
+    assert(call(function(cb) app.session:login("alice", "pw-a", cb) end))
+    settled()
+    assert(server().users.alice.fav_web["hameln/100"] == "fb", "A's write sent once A is back")
+    print("PASS isolation: guest, A, B and signed-out offline see only their partition; A's intents wait for A, also across a direct A -> B switch")
 
     results.requests = #server().log
     results.worker_epoch = bus:epoch()

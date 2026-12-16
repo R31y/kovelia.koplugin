@@ -22,9 +22,11 @@ end
 
 local function server_error(err, route)
     local out = {code = err.code, message = err.message, retryable = err.retryable == true, status = err.status}
-    -- Upstream reasons are plain Chinese text ("小说不存在", "收藏夹最多只能创建20个").
+    -- Upstream reasons are plain Chinese text ("小说不存在", "收藏夹最多只能创建20个"). Answers of the
+    -- authentication host are not shown: they may echo the submitted credentials.
     local reason = type(err.body) == "string" and err.body:match("^%s*(.-)%s*$") or ""
-    if reason ~= "" and #reason <= 200 and not reason:find("<", 1, true) and err.status and err.status < 500 then
+    if route.origin ~= Trust.AUTH and reason ~= "" and #reason <= 200 and not reason:find("<", 1, true)
+        and err.status and err.status < 500 then
         out.message = reason
     end
     if err.code == "RATE_LIMITED" and type(err.retry_until) == "number" then

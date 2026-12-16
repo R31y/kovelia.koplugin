@@ -6,7 +6,8 @@
 -- Outbox (ARCHITECTURE 6.1): one row per (kind, target) holding the latest intent. A newer intent
 -- replaces the payload and takes a higher intent_id; `sent_intent` remembers a request still in flight,
 -- so a receipt settles the row only when it answers the current intent, and nothing is sent for a
--- target while an older request is outstanding.
+-- target while an older request is outstanding. `readback` marks a write whose outcome is unknown: the
+-- next attempt reads the site first, whatever state the row passes through until then.
 local Schema = require("kovelia.services.storage.schema")
 local JsonFast = require("kovelia.core.infra.json_fast")
 local Config = require("kovelia.core.config")
@@ -66,6 +67,7 @@ CREATE TABLE sync_outbox (
     attempts    INTEGER NOT NULL DEFAULT 0,
     retry_at    INTEGER,
     sent_intent INTEGER,
+    readback    INTEGER NOT NULL DEFAULT 0,
     last_error  TEXT,
     created_at  INTEGER NOT NULL,
     updated_at  INTEGER NOT NULL,
@@ -222,7 +224,8 @@ local function enqueue(self, d, kind, target, payload)
             retry_at, sent_intent, last_error, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, 'pending', 0, NULL, NULL, NULL, ?, ?)
         ON CONFLICT(kind, target) DO UPDATE SET intent_id = excluded.intent_id, payload = excluded.payload,
-            state = 'pending', attempts = 0, retry_at = NULL, last_error = NULL, updated_at = excluded.updated_at;]],
+            state = 'pending', attempts = 0, retry_at = NULL, readback = 0, last_error = NULL,
+            updated_at = excluded.updated_at;]],
         kind, target, self.account_key, id, encode(payload), now, now)
     if not ok then return nil, we end
     return id
@@ -253,13 +256,13 @@ end
 
 -- Outbox ---------------------------------------------------------------------------------------
 
-local OUTBOX_COLS = "kind, target, account_key, intent_id, payload, state, attempts, retry_at, sent_intent, last_error, created_at, updated_at"
+local OUTBOX_COLS = "kind, target, account_key, intent_id, payload, state, attempts, retry_at, sent_intent, last_error, created_at, updated_at, readback"
 
 local function intent_row(row)
     if not row then return nil end
     return {kind = row[1], target = row[2], account_key = row[3], intent_id = row[4], payload = decode(row[5]),
         state = row[6], attempts = row[7], retry_at = row[8], sent_intent = row[9], last_error = row[10],
-        created_at = row[11], updated_at = row[12]}
+        created_at = row[11], updated_at = row[12], readback = row[13] == 1}
 end
 
 local function intent_rows(rows)
@@ -338,9 +341,10 @@ end
 -- Settles the receipt of a request for intent_id. The in-flight marker is cleared when it belongs to
 -- this request; the state changes only if intent_id is still the row's current intent, so an old
 -- receipt never settles a newer intent. outcome: {state = done|paused_skip|retry_wait|uncertain|
--- failed|conflict|pending, retry_at, error}; done and paused_skip delete the row. side: effects
--- committed in the same transaction when the outcome applies ({baseline}, {conflict}, {invalidate}).
--- Returns "applied" or "stale".
+-- failed|conflict|pending, retry_at, error, readback}; done and paused_skip delete the row. side:
+-- effects committed in the same transaction when the outcome applies ({baseline}, {conflict},
+-- {invalidate}); side.always holds effects that hold even for a stale receipt (a confirmed write
+-- changed the site whichever intent is current). Returns "applied" or "stale".
 function AccountDB:settleIntent(kind, target, intent_id, outcome, side)
     return self.db:transaction(function(d)
         local ok, e = d:run([[UPDATE sync_outbox SET sent_intent = NULL
@@ -349,18 +353,30 @@ function AccountDB:settleIntent(kind, target, intent_id, outcome, side)
         local row, re = d:queryOne("SELECT intent_id, account_key FROM sync_outbox WHERE kind = ? AND target = ?;",
             {kind, target})
         if re then return nil, re end
-        if not row or row[1] ~= intent_id or row[2] ~= self.account_key then return "stale" end
+        if not row or row[1] ~= intent_id or row[2] ~= self.account_key then
+            if side and side.always then
+                local ok_a, ea = apply_side_effects(self, d, side.always)
+                if not ok_a then return nil, ea end
+            end
+            return "stale"
+        end
         if outcome.state == "done" or outcome.state == "paused_skip" then
             ok, e = d:run("DELETE FROM sync_outbox WHERE kind = ? AND target = ? AND intent_id = ?;", kind, target, intent_id)
         else
             assert(AccountDB.STATES[outcome.state], "unknown outbox state " .. tostring(outcome.state))
-            ok, e = d:run([[UPDATE sync_outbox SET state = ?, retry_at = ?, last_error = ?, updated_at = ?
+            ok, e = d:run([[UPDATE sync_outbox SET state = ?, retry_at = ?, last_error = ?, updated_at = ?,
+                    readback = MAX(readback, ?)
                 WHERE kind = ? AND target = ? AND intent_id = ?;]], outcome.state, outcome.retry_at,
-                outcome.error and encode(outcome.error) or nil, self.clock(), kind, target, intent_id)
+                outcome.error and encode(outcome.error) or nil, self.clock(), outcome.readback and 1 or 0,
+                kind, target, intent_id)
         end
         if not ok then return nil, e end
         local se_ok, se = apply_side_effects(self, d, side)
         if not se_ok then return nil, se end
+        if side and side.always then
+            se_ok, se = apply_side_effects(self, d, side.always)
+            if not se_ok then return nil, se end
+        end
         return "applied"
     end)
 end

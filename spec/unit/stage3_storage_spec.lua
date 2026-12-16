@@ -144,7 +144,11 @@ pcall(ffi.cdef, "int kill(int pid, int sig);")
 local PosixIpc = require("kovelia.core.worker.posix_ipc")
 local AccountDB = require("kovelia.services.storage.account_db")
 local db = assert(AccountDB.open(path, {account_key = "acct-k"}))
-local function die() io.stdout:flush(); ffi.C.kill(PosixIpc.getpid(), 9) end
+local function die()
+    local marker = assert(io.open(path .. ".killed", "wb")); marker:write(mode); marker:close()
+    ffi.C.kill(PosixIpc.getpid(), 9)
+    os.exit(0)
+end
 if mode == "inside" then
     db.db:transaction(function()
         for i = 1, 50 do
@@ -163,8 +167,14 @@ end
 ]])
         f:close()
         local luajit = lfs.attributes("./luajit") and "./luajit" or "luajit"
+        -- The child must die by SIGKILL at the marked point: the shell reports 128 + 9.
         local function run(path, mode)
-            os.execute(string.format("%s %q %q %q %q >/dev/null 2>&1", luajit, child, root, path, mode))
+            local status_file = path .. ".status"
+            os.execute(string.format("sh -c '%s \"$@\" >/dev/null 2>&1; echo $? > %s' sh %q %q %q %q", luajit, status_file,
+                child, root, path, mode))
+            local sf = assert(io.open(status_file, "rb")); local status = sf:read("*a"):match("%d+"); sf:close()
+            t.eq(status, "137")
+            local mf = assert(io.open(path .. ".killed", "rb"), "child reached the kill point"); t.eq(mf:read("*a"), mode); mf:close()
         end
         local inside = tmp .. "/kill-inside/account.sqlite3"
         assert(AccountDB.open(inside, {account_key = "acct-k"})):close()

@@ -18,7 +18,13 @@ local Trust = require("kovelia.adapters.novelia.trust")
 
 local web_arg, wenku_id, folder_a, folder_b, wenku_folder = arg[2], arg[3], arg[4], arg[5], arg[6]
 local out_path = os.getenv("KOVELIA_PROBE_OUT") or (root .. "/docs/capabilities.json")
+-- Only a loopback server may replace the site; the shortcuts that skip prompts exist only for it.
 local test_origin = os.getenv("KOVELIA_PROBE_ORIGIN")
+if test_origin and not test_origin:match("^http://127%.0%.0%.1:%d+$") then
+    io.stderr:write("KOVELIA_PROBE_ORIGIN must be http://127.0.0.1:<port>\n")
+    os.exit(2)
+end
+local function test_env(name) return test_origin and os.getenv(name) or nil end
 local provider, novel = (web_arg or ""):match("^([%w]+)/(.+)$")
 if not (provider and wenku_id and folder_a and folder_b) then
     io.stderr:write("usage: write-probe.sh <provider/novel> <wenku id> <web folder A> <web folder B> [wenku folder]\n")
@@ -48,7 +54,7 @@ end
 
 local function req(origin, endpoint, params)
     local v, e = Api.run(ctx, {endpoint = endpoint, params = params or {}}, origin)
-    if v == nil then error({step = endpoint, code = e and e.code, message = e and e.message}, 0) end
+    if v == nil then error({step = endpoint, code = e and e.code, status = e and e.status}, 0) end
     return v
 end
 local function api(endpoint, params) return req(Trust.API, endpoint, params) end
@@ -58,9 +64,9 @@ local wenku = {kind = "wenku", novel_id = wenku_id}
 local function web_detail() return api("web_detail", web) end
 local function wenku_detail() return api("wenku_detail", wenku) end
 
-local username = os.getenv("KOVELIA_PROBE_USER") or prompt("Novelia 用户名：")
+local username = test_env("KOVELIA_PROBE_USER") or prompt("Novelia 用户名：")
 local auth = req(Trust.AUTH, "auth_login", {username = username,
-    password = os.getenv("KOVELIA_PROBE_PASSWORD") or prompt("密码（不显示）：", true)})
+    password = test_env("KOVELIA_PROBE_PASSWORD") or prompt("密码（不显示）：", true)})
 session.token, session.cookies = auth.token, auth.cookies or {}
 
 -- 1. State before any write.
@@ -92,7 +98,7 @@ say("  文库 %s：收藏移入 %s → 取消", wenku_id, wenku_folder)
 say("  账号级「暂停记录」会打开约数十秒，期间该账号在所有设备上的阅读都不会写入网站历史。")
 say("  结束或出错时恢复：paused=%s，网站历史=%s，收藏=%s / %s", tostring(original.paused), tostring(original.history),
     tostring(original.web_favored), tostring(original.wenku_favored))
-if os.getenv("KOVELIA_PROBE_YES") ~= "1" and prompt("输入 yes 继续：") ~= "yes" then
+if test_env("KOVELIA_PROBE_YES") ~= "1" and prompt("输入 yes 继续：") ~= "yes" then
     say("已取消，未执行任何写入。")
     os.exit(4)
 end
@@ -100,8 +106,9 @@ end
 local steps = {}
 local function step(name, fn)
     local ok, e = pcall(fn)
-    steps[#steps + 1] = {step = name, ok = ok, error = not ok and (type(e) == "table" and e or {message = tostring(e)}) or nil}
+    steps[#steps + 1] = {step = name, ok = ok, error = not ok and (type(e) == "table" and e or {code = "SCRIPT_ERROR"}) or nil}
     say("%s %s", ok and "PASS" or "FAIL", name)
+    if not ok then say("  %s", tostring(type(e) == "table" and (e.message or e.code) or e)) end
     if not ok then error(e, 0) end
 end
 local function expect(cond, message) if not cond then error({message = message}, 0) end end
@@ -111,7 +118,7 @@ local function restore()
     local failed = {}
     local function try(name, fn)
         local ok, e = pcall(fn)
-        if not ok then failed[#failed + 1] = name .. "：" .. tostring(type(e) == "table" and e.message or e) end
+        if not ok then failed[#failed + 1] = name .. "：" .. tostring(type(e) == "table" and (e.message or e.code) or e) end
     end
     try("paused", function()
         api("paused_set", {paused = original.paused})
@@ -192,7 +199,7 @@ local report = {
     steps = steps,
     restored = #unrestored == 0,
     unrestored = unrestored,
-    error = not ok_run and (type(run_err) == "table" and run_err or {message = tostring(run_err)}) or nil,
+    error = not ok_run and (type(run_err) == "table" and run_err or {code = "SCRIPT_ERROR"}) or nil,
 }
 local f = assert(io.open(out_path, "wb"))
 f:write(assert(JsonFast.encode(report)))

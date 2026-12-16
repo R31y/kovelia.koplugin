@@ -211,7 +211,7 @@ end
 function R.folder_create(p)
     local base, e = folder_kind(p); if not base then return nil, e end
     local title, te = folder_title(p); if not title then return nil, te end
-    return {origin = API, method = "POST", path = base, headers = JSON_BODY, json_body = {title = title}, decode = "text"}
+    return {origin = API, method = "POST", path = base, headers = JSON_BODY, json_body = {title = title}, decode = "text", write = true}
 end
 
 function R.folder_rename(p)
@@ -219,14 +219,14 @@ function R.folder_rename(p)
     if not Identity.validId(p.folder_id) then return invalid("缺少收藏夹标识") end
     local title, te = folder_title(p); if not title then return nil, te end
     return {origin = API, method = "PUT", path = base .. "/" .. seg(p.folder_id), headers = JSON_BODY,
-        json_body = {title = title}, decode = "none"}
+        json_body = {title = title}, decode = "none", write = true}
 end
 
 function R.folder_delete(p)
     local base, e = folder_kind(p); if not base then return nil, e end
     if not Identity.validId(p.folder_id) then return invalid("缺少收藏夹标识") end
     if p.folder_id == "default" then return invalid("不可以删除默认收藏夹") end
-    return {origin = API, method = "DELETE", path = base .. "/" .. seg(p.folder_id), decode = "none"}
+    return {origin = API, method = "DELETE", path = base .. "/" .. seg(p.folder_id), decode = "none", write = true}
 end
 
 -- `sort` is required upstream (update | create); folder "all" lists every favorite.
