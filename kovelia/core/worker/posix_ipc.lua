@@ -73,8 +73,9 @@ end
 function PosixIpc.ignoreSigpipe()
     if not available then return false end
     local sig_ign = ffi.cast("kvl_sighandler_t", 1)
-    pcall(C.kvl_signal, SIGPIPE, sig_ign)
-    return true
+    local ok, previous = pcall(C.kvl_signal, SIGPIPE, sig_ign)
+    -- SIG_ERR is (sighandler_t)-1.
+    return ok and tonumber(ffi.cast("intptr_t", previous)) ~= -1
 end
 
 function PosixIpc.setNonBlocking(fd)

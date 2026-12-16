@@ -16,13 +16,22 @@ local function scan(path)
 end
 scan(root .. "/spec/unit")
 table.sort(files)
-local passed, failed = 0, 0
+local passed, failed, skipped = 0, 0, 0
+-- KOVELIA_REQUIRE_NATIVE=1 (set by test-unit.sh) turns a skip for a missing native library into a failure.
+local require_native = os.getenv("KOVELIA_REQUIRE_NATIVE") == "1"
+local SKIP = {}
 local t = {}
+-- native: the skip is caused by a missing runtime library rather than an optional external sample.
+function t.skip(reason, native) error(setmetatable({reason = reason, native = native}, SKIP), 0) end
 function t.eq(actual, expected) assert(actual == expected, "expected " .. tostring(expected) .. ", got " .. tostring(actual)) end
 function t.ok(value, message) assert(value, message or "expected truthy value") end
 function t.test(name, fn)
     local ok, err = pcall(fn)
     if ok then passed = passed + 1; print("PASS " .. name)
+    elseif getmetatable(err) == SKIP and not (err.native and require_native) then
+        skipped = skipped + 1; print("SKIP " .. name .. ": " .. err.reason)
+    elseif getmetatable(err) == SKIP then
+        failed = failed + 1; io.stderr:write("FAIL " .. name .. ": native backend required: " .. err.reason .. "\n")
     else failed = failed + 1; io.stderr:write("FAIL " .. name .. ": " .. tostring(err) .. "\n") end
 end
 -- Unit suites cannot accidentally open a real socket.
@@ -36,5 +45,5 @@ for _, file in ipairs(files) do
         if not ran then failed = failed + 1; io.stderr:write(file .. ": " .. tostring(err) .. "\n") end
     else failed = failed + 1; io.stderr:write(file .. ": suite must return function(t)\n") end
 end
-print(string.format("%d passed, %d failed (%d suites)", passed, failed, #files))
+print(string.format("%d passed, %d failed, %d skipped (%d suites)", passed, failed, skipped, #files))
 os.exit(failed == 0 and #files > 0 and 0 or 1)

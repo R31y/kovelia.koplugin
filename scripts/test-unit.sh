@@ -3,6 +3,7 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 runtime=${KOREADER_DIR:-/opt/esjzone-dev/koreader-v2026.07.1/lib/koreader}
+export KOVELIA_REQUIRE_NATIVE=${KOVELIA_REQUIRE_NATIVE:-1}
 export KOVELIA_TEST_TMP=${KOVELIA_TEST_TMP:-/tmp/kovelia-unit}
 mkdir -p "$KOVELIA_TEST_TMP"
 cd "$runtime"

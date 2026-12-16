@@ -102,4 +102,60 @@ return function(t)
         t.eq(#Toc.normalize({}).volumes, 0)
         t.eq(#Toc.normalize(nil, {version = 99}).chapters, 0)
     end)
+    t.test("A volume with no shared chapters never resurrects a retired key", function()
+        local first = Toc.normalize({heading("同名"), chapter("a"), chapter("b")})
+        local k1 = first.volumes[1].key
+        local second = Toc.normalize({heading("同名"), chapter("b")}, first.state)
+        t.eq(second.volumes[1].key, k1)
+        local third = Toc.normalize({heading("同名"), chapter("a")}, second.state)
+        t.ok(third.volumes[1].key ~= k1, "zero overlap must get a fresh key")
+        local fourth = Toc.normalize({heading("同名"), chapter("b")}, third.state)
+        t.ok(fourth.volumes[1].key ~= k1 and fourth.volumes[1].key ~= third.volumes[1].key, "retired keys stay retired")
+    end)
+
+    t.test("Prepending to a one-chapter catalog keeps one anchor per volume", function()
+        local first = Toc.normalize({chapter("c")})
+        local key = first.volumes[1].key
+        local raw = range(1, 100, "n")
+        raw[#raw + 1] = chapter("c")
+        local second = Toc.normalize(raw, first.state)
+        t.eq(#second.volumes, 1); t.eq(second.volumes[1].key, key); t.eq(#second.volumes[1].chapter_ids, 101)
+        table.insert(raw, 1, chapter("m1"))
+        local third = Toc.normalize(raw, second.state)
+        t.eq(#third.volumes, 1); t.eq(third.volumes[1].key, key)
+        for _, c in ipairs(range(1, 5, "t")) do raw[#raw + 1] = c end
+        local fourth = Toc.normalize(raw, third.state)
+        t.eq(#fourth.volumes, 2); t.eq(fourth.volumes[1].key, key)
+        t.eq(fourth.state.volumes[1].anchor, "c"); t.eq(fourth.state.volumes[2].anchor, "t1")
+        local anchors = {}
+        for _, v in ipairs(fourth.state.volumes) do
+            t.ok(not anchors[v.anchor], "duplicate anchor"); anchors[v.anchor] = true
+            local inside = false
+            for _, id in ipairs(v.chapter_ids) do if id == v.anchor then inside = true end end
+            t.ok(inside, "anchor outside its volume")
+        end
+    end)
+
+    t.test("Deleting a middle virtual volume merges nothing else and keeps the other keys", function()
+        local first = Toc.normalize(range(1, 300))
+        local old = keys(first)
+        local raw = {}
+        for i = 1, 300 do if i <= 100 or i > 200 then raw[#raw + 1] = chapter("c" .. i) end end
+        local second = Toc.normalize(raw, first.state)
+        t.eq(table.concat(keys(second), ","), old[1] .. "," .. old[3])
+        t.eq(members(second, 2):sub(1, 9), "c201,c202")
+    end)
+
+    t.test("Switching from headed back to heading-less keeps keys by overlap", function()
+        local raw = {heading("一")}
+        for i = 1, 100 do raw[#raw + 1] = chapter("c" .. i) end
+        raw[#raw + 1] = heading("二")
+        for i = 101, 130 do raw[#raw + 1] = chapter("c" .. i) end
+        local headed = Toc.normalize(raw)
+        local plain = Toc.normalize(range(1, 130), headed.state)
+        t.eq(plain.state.mode, "anchored")
+        t.eq(table.concat(keys(plain), ","), table.concat(keys(headed), ","))
+        local again = Toc.normalize(range(1, 130), plain.state)
+        t.eq(table.concat(keys(again), ","), table.concat(keys(headed), ","))
+    end)
 end

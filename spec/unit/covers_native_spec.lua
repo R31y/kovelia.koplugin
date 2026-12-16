@@ -38,7 +38,8 @@ return function(t)
     -- A real Novelia (Amazon) cover goes through probe -> gray downscale -> BB8+ZSTD -> decode.
     t.test("A real wenku JPEG cover round-trips through BB8+ZSTD at grid size", function()
         local sample = os.getenv("KOVELIA_COVER_SAMPLE")
-        if not sample or not ZstdBB.available() then return end
+        if not ZstdBB.available() then t.skip("libzstd unavailable", true) end
+        if not sample then t.skip("KOVELIA_COVER_SAMPLE not set") end
         local f = assert(io.open(sample, "rb")); local bytes = f:read("*a"); f:close()
         local packed = assert(CoverCodec.encode(bytes, "image/jpeg"))
         t.ok(packed.w <= CoverCodec.MAX_W and packed.h <= CoverCodec.MAX_H)

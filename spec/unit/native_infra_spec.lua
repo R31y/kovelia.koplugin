@@ -5,6 +5,11 @@ local Codec = require("kovelia.core.infra.codec")
 local Epub = require("kovelia.core.infra.epub_writer")
 
 return function(t)
+    t.test("Native backends are the ones the gate measures (libcrypto, rapidjson)", function()
+        if Hash.backend().sha256 ~= "libcrypto" then t.skip("SHA-256 backend is " .. tostring(Hash.backend().sha256), true) end
+        if JsonFast.backend() ~= "rapidjson" then t.skip("JSON backend is " .. JsonFast.backend(), true) end
+    end)
+
     t.test("Hash.sha256 matches NIST vectors and pure-Lua fallback byte-for-byte", function()
         local vectors = {
             {"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
@@ -34,7 +39,7 @@ return function(t)
     end)
 
     t.test("Zlib streaming gzip/deflate enforces caps, integrity, and anti-zip-bomb", function()
-        if not Zlib.available() then return end
+        if not Zlib.available() then t.skip("libz unavailable", true) end
         local sz = Zlib.zstreamSize()
         t.ok(sz == 56 or sz == 112, "unexpected z_stream ABI size: " .. tostring(sz))
 

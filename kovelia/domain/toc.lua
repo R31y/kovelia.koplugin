@@ -54,6 +54,7 @@ end
 
 -- Greedy best-overlap matching; every previous key is inherited by at most one new group.
 local function inherit_keys(groups, previous)
+    previous = previous or {}
     local member = {}
     for p, volume in ipairs(previous or {}) do
         for _, id in ipairs(volume.chapter_ids or {}) do member[id] = p end
@@ -82,6 +83,7 @@ local function inherit_keys(groups, previous)
     return used
 end
 
+-- `used` holds every key ever recorded for this work, so a fresh key never resurrects a retired one.
 local function fresh_key(prefix, seed, used)
     local key = prefix .. Hash.sha256(seed):sub(1, 16)
     local candidate, n = key, 1
@@ -131,12 +133,19 @@ local function regroup_by_anchor(ids, previous)
     return anchors
 end
 
+-- Only chapters after the tail's own anchor are split off, so every anchor stays inside its
+-- volume and new anchors always follow existing ones (chapters prepended before the first anchor
+-- may leave that volume above 100 chapters rather than move its anchor).
 local function split_tail(groups, used)
     local tail = groups[#groups]
     if not tail or #tail.ids <= Toc.VIRTUAL_SIZE then return end
+    local anchor_at = 1
+    for i, id in ipairs(tail.ids) do if id == tail.anchor then anchor_at = i; break end end
+    local keep = math.max(Toc.VIRTUAL_SIZE, anchor_at)
+    if #tail.ids <= keep then return end
     local rest = {}
-    for i = Toc.VIRTUAL_SIZE + 1, #tail.ids do rest[#rest + 1] = tail.ids[i] end
-    for i = #tail.ids, Toc.VIRTUAL_SIZE + 1, -1 do tail.ids[i] = nil end
+    for i = keep + 1, #tail.ids do rest[#rest + 1] = tail.ids[i] end
+    for i = #tail.ids, keep + 1, -1 do tail.ids[i] = nil end
     for _, group in ipairs(chunk(rest, Toc.VIRTUAL_SIZE)) do
         group.anchor = group.ids[1]
         group.key = fresh_key("a:", group.anchor, used)
@@ -152,9 +161,11 @@ function Toc.normalize(raw, state)
     local ids = {}
     for i, c in ipairs(chapters) do ids[i] = c.id end
     local used = {}
+    for _, volume in ipairs(previous) do used[volume.key] = true end
+    for _, key in ipairs(type(state) == "table" and state.version == Toc.STATE_VERSION and state.retired or {}) do used[key] = true end
     if headed then
         number_duplicates(groups)
-        used = inherit_keys(groups, previous)
+        inherit_keys(groups, previous)
         for _, group in ipairs(groups) do
             group.key = group.key or fresh_key("v:", group.title .. "\0" .. group.ids[1], used)
         end
@@ -162,10 +173,9 @@ function Toc.normalize(raw, state)
         local anchored = state and state.mode == "anchored" and regroup_by_anchor(ids, previous)
         if anchored then
             groups = anchored
-            for _, group in ipairs(groups) do used[group.key] = true end
         else
             groups = chunk(ids, Toc.VIRTUAL_SIZE)
-            used = inherit_keys(groups, previous)
+            inherit_keys(groups, previous)
             for _, group in ipairs(groups) do
                 group.anchor = group.ids[1]
                 group.key = group.key or fresh_key("a:", group.anchor, used)
@@ -176,14 +186,18 @@ function Toc.normalize(raw, state)
 
     local by_id = {}
     for _, c in ipairs(chapters) do by_id[c.id] = c end
-    local volumes, persisted, updated_at = {}, {}, nil
+    local volumes, persisted, updated_at, live = {}, {}, nil, {}
     for _, group in ipairs(groups) do
         local first, last = by_id[group.ids[1]].ordinal, by_id[group.ids[#group.ids]].ordinal
         for _, id in ipairs(group.ids) do by_id[id].volume_key = group.key end
         volumes[#volumes + 1] = {key = group.key, title = group.title or ("第 " .. first .. "～" .. last .. " 话"),
             chapter_ids = group.ids, first_ordinal = first, last_ordinal = last, virtual = not headed}
         persisted[#persisted + 1] = {key = group.key, anchor = group.anchor, chapter_ids = group.ids}
+        live[group.key] = true
     end
+    local retired = {}
+    for key in pairs(used) do if not live[key] then retired[#retired + 1] = key end end
+    table.sort(retired)
     for _, c in ipairs(chapters) do
         if c.created_at and (not updated_at or c.created_at > updated_at) then updated_at = c.created_at end
     end
@@ -191,7 +205,8 @@ function Toc.normalize(raw, state)
         chapters = chapters,
         volumes = volumes,
         updated_at = updated_at,
-        state = {version = Toc.STATE_VERSION, mode = headed and "headed" or "anchored", volumes = persisted},
+        state = {version = Toc.STATE_VERSION, mode = headed and "headed" or "anchored", volumes = persisted,
+            retired = retired},
     }
 end
 

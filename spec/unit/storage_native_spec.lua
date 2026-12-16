@@ -24,7 +24,7 @@ return function(t)
     end)
 
     t.test("Db: identity and version gates, nested savepoints roll back only their own work", function()
-        if not Db.available() then return end
+        if not Db.available() then t.skip("lua-ljsqlite3 unavailable", true) end
         local path = tmp .. "/account.sqlite3"
         local db = assert(Db.open(path, {application_id = Config.db_account_app_id, expected_version = 1}))
         t.ok(db:isInitiallyEmpty())
