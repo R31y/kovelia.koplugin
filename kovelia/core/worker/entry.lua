@@ -73,6 +73,8 @@ local last_activity = clock_now()
 local shutdown_requested = false
 local shutdown_reason = nil
 local poll_wakeups = 0
+-- Why poll() returned: zero timeout requested, a task fd ready, the parent pipe, or a timeout (diagnostics).
+local wake_reasons = {zero = 0, task_fd = 0, ipc = 0, timeout = 0, other = 0}
 
 local function lifecycle_error(code)
     local messages = {CANCELLED = "操作已取消", SUSPENDED = "设备休眠，已暂停网络操作",
@@ -218,7 +220,8 @@ end
 local function execute_job(task)
     if task.op == "ping" then
         return {pong = true, pid = PosixIpc.getpid(), rss_kb = PosixIpc.readRssKb(), pool = pool:stats(),
-            gen = current_gen, poll_wakeups = poll_wakeups, epoch = worker_epoch}
+            gen = current_gen, poll_wakeups = poll_wakeups, epoch = worker_epoch, wake_reasons = wake_reasons,
+            active = active_count, queued = #pending_queue}
     end
     local value, err = task.spec.run(make_ctx(task), task.payload or {})
     if value == nil then
@@ -457,7 +460,8 @@ while not shutdown_requested do
     local min_wake_ms = has_any_work() and 1000 or math.max(50, math.floor((idle_timeout_s - (now - last_activity)) * 1000))
     for _, task in pairs(active_tasks) do
         if task.wake_at then
-            local rem_ms = math.floor((task.wake_at - now) * 1000)
+            -- Round up: a sub-millisecond remainder rounded down to 0 made poll() spin until wake_at.
+            local rem_ms = math.ceil((task.wake_at - now) * 1000)
             if rem_ms <= 0 then min_wake_ms = 0
             elseif rem_ms < min_wake_ms then min_wake_ms = rem_ms end
         end
@@ -473,9 +477,15 @@ while not shutdown_requested do
         end
     end
 
-    local rc = PosixIpc.poll(poll_list, math.min(min_wake_ms, 60000))
+    local timeout_ms = math.min(min_wake_ms, 60000)
+    local rc = PosixIpc.poll(poll_list, timeout_ms)
     if not rc then break end
     poll_wakeups = poll_wakeups + 1
+    if timeout_ms == 0 then wake_reasons.zero = wake_reasons.zero + 1
+    elseif rc == 0 then wake_reasons.timeout = wake_reasons.timeout + 1
+    elseif poll_list[1].revents ~= 0 then wake_reasons.ipc = wake_reasons.ipc + 1
+    elseif next(task_poll_map) ~= nil then wake_reasons.task_fd = wake_reasons.task_fd + 1
+    else wake_reasons.other = wake_reasons.other + 1 end
 
     local in_rev = poll_list[1].revents
     if bit.band(in_rev, PosixIpc.POLLIN) ~= 0 then

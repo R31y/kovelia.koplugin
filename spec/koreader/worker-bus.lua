@@ -82,17 +82,14 @@ end
 local bus
 local function await(op, payload, opts, inspect)
     local done, value, err = false, nil, nil
-    local inspect_error
+    local inspect_ok, inspect_error = true, nil
     local id = bus:submit(op, payload, opts, function(v, e, info)
-        -- The bus runs callbacks under pcall; record a failed check and raise it outside.
-        if inspect then
-            local ok, ie = pcall(inspect, v, e, info)
-            if not ok then inspect_error = ie end
-        end
+        -- The bus runs callbacks under pcall; record a failed check (any error value) and raise it outside.
+        if inspect then inspect_ok, inspect_error = pcall(inspect, v, e, info) end
         done, value, err = true, v, e
     end)
     wait_until(function() return done end, 15, op)
-    assert(not inspect_error, inspect_error)
+    assert(inspect_ok, "check failed in callback: " .. tostring(inspect_error))
     return value, err, id
 end
 
@@ -252,16 +249,23 @@ scenario = function()
     end
     results.p7_ping_cost_wakeups = ping_cost
     -- `before_read` runs after the measured interval and before the worker counter is read (resume).
+    -- The counters are per worker process: the window is valid only if the same worker (pid and epoch)
+    -- answers before and after it.
     local function window(start, seconds, finished, before_read)
-        local w0 = worker_polls()
+        local p0 = assert(await("ping", {}))
+        local e0, w0 = bus:epoch(), p0.poll_wakeups
         local cb0, t0 = timer_callbacks(), Telemetry.monotonicNow()
         if start then start() end
         if finished then wait_until(finished, seconds + 15, "P7 scenario") else sleep(seconds) end
         local dt = Telemetry.monotonicNow() - t0
         local cbs = timer_callbacks() - cb0
         if before_read then before_read() end
-        local w1 = worker_polls()
-        return {seconds = dt, parent_hz = cbs / dt, parent_callbacks = cbs,
+        local p1 = assert(await("ping", {}))
+        assert(p1.pid == p0.pid and bus:epoch() == e0, "worker replaced inside a P7 window")
+        local w1 = p1.poll_wakeups
+        local reasons = {}
+        for k, v in pairs(p1.wake_reasons or {}) do reasons[k] = v - ((p0.wake_reasons or {})[k] or 0) end
+        return {seconds = dt, parent_hz = cbs / dt, parent_callbacks = cbs, wake_reasons = reasons,
             worker_wakeups = math.max(0, w1 - w0 - ping_cost), worker_hz = math.max(0, w1 - w0 - ping_cost) / dt}
     end
     local fg_done = false
@@ -275,11 +279,19 @@ scenario = function()
     assert(bg_value and bg_value.bytes == 24 * 131072, "background download failed: " .. tostring(bg_err and bg_err.code))
     assert(results.p7_foreground.parent_hz >= 2 and results.p7_foreground.parent_hz <= 10, "foreground " .. results.p7_foreground.parent_hz)
     assert(results.p7_background_download.parent_hz <= 2, "background " .. results.p7_background_download.parent_hz)
+    -- Zero-timeout polls: the download yields once per 256 KiB on purpose (3 MiB -> 12); anything beyond
+    -- that plus a couple of exactly-due deadlines is a busy spin.
+    local allowed = {p7_foreground = 2, p7_background_download = 24 * 131072 / 262144 + 2}
+    for name, limit in pairs(allowed) do
+        local zero = results[name].wake_reasons.zero or 0
+        assert(zero <= limit, name .. ": " .. zero .. " zero-timeout worker polls (busy spin)")
+    end
     -- Suspend during a download: no parent timer until resume; the worker cancels and goes quiet.
     local susp_err
     bus:submit("wenku_volume", {path = "/api/wenku/trickle"}, nil, function(_, e) susp_err = e end)
     sleep(0.5)
-    results.p7_suspended = window(function() bus:onSuspend() end, 3, nil, function() bus:onResume() end)
+    -- 2 s: shorter than the main worker's 3 s idle exit, which counts from the suspend control frame.
+    results.p7_suspended = window(function() bus:onSuspend() end, 2, nil, function() bus:onResume() end)
     assert(susp_err and susp_err.code == "SUSPENDED")
     assert(results.p7_suspended.parent_callbacks == 0, "no polling while suspended")
     -- Idle for KOVELIA_P7_IDLE_SECONDS on a production-like worker (60 s idle exit). The worker's count
