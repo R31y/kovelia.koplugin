@@ -220,7 +220,10 @@ end
 local function execute_job(task)
     if task.op == "ping" then
         return {pong = true, pid = PosixIpc.getpid(), rss_kb = PosixIpc.readRssKb(), pool = pool:stats(),
-            gen = current_gen, poll_wakeups = poll_wakeups, epoch = worker_epoch, wake_reasons = wake_reasons,
+            gen = current_gen, poll_wakeups = poll_wakeups, epoch = worker_epoch,
+            -- A copy: the frame may be encoded later, under IPC backpressure.
+            wake_reasons = {zero = wake_reasons.zero, task_fd = wake_reasons.task_fd, ipc = wake_reasons.ipc,
+                timeout = wake_reasons.timeout, other = wake_reasons.other},
             active = active_count, queued = #pending_queue}
     end
     local value, err = task.spec.run(make_ctx(task), task.payload or {})
@@ -484,8 +487,13 @@ while not shutdown_requested do
     if timeout_ms == 0 then wake_reasons.zero = wake_reasons.zero + 1
     elseif rc == 0 then wake_reasons.timeout = wake_reasons.timeout + 1
     elseif poll_list[1].revents ~= 0 then wake_reasons.ipc = wake_reasons.ipc + 1
-    elseif next(task_poll_map) ~= nil then wake_reasons.task_fd = wake_reasons.task_fd + 1
-    else wake_reasons.other = wake_reasons.other + 1 end
+    else
+        local task_ready = false
+        for idx in pairs(task_poll_map) do
+            if poll_list[idx].revents ~= 0 then task_ready = true; break end
+        end
+        if task_ready then wake_reasons.task_fd = wake_reasons.task_fd + 1 else wake_reasons.other = wake_reasons.other + 1 end
+    end
 
     local in_rev = poll_list[1].revents
     if bit.band(in_rev, PosixIpc.POLLIN) ~= 0 then
