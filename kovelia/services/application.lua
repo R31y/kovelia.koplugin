@@ -1,5 +1,5 @@
 -- Service composition (ARCHITECTURE 1): GlobalDB, the AccountDB of the current account, the
--- session, catalog and sync. The DataSource and the worker bus come from main.lua, the only UI-side
+-- session, catalog, search and sync. The DataSource and the worker bus come from main.lua, the only UI-side
 -- place that may name an adapter. Switching accounts retires the previous AccountDB handle, so a
 -- screen still holding it gets ACCOUNT_CHANGED instead of the other account's data.
 local SqlStore = require("kovelia.core.infra.sql_store")
@@ -11,6 +11,7 @@ local AccountDB = require("kovelia.services.storage.account_db")
 local Session = require("kovelia.services.session")
 local Catalog = require("kovelia.services.catalog")
 local Sync = require("kovelia.services.sync")
+local Search = require("kovelia.services.search")
 
 local Application = {}
 Application.__index = Application
@@ -34,6 +35,7 @@ function Application.new(opts)
         on_web_detail = function(ref, detail) self.sync:observeDetail(ref, detail) end}
     self.sync = Sync.new{source = self.source, session = self.session, catalog = self.catalog, account = current,
         clock = self.clock, scheduler = opts.scheduler, is_offline = opts.is_offline}
+    self.search = Search.new{catalog = self.catalog, account = current}
     self.session:onChange(function() self:_switchAccount() end)
     self:_switchAccount()
     return self
