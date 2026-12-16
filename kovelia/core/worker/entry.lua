@@ -434,12 +434,12 @@ while not shutdown_requested do
     if not has_any_work() and not writer:hasPending() then
         local rss = PosixIpc.readRssKb()
         if rss and rss > rss_recycle_kb then
-            queue_frame({kind = "bye", payload = {reason = "rss_recycle", rss_kb = rss}})
+            queue_frame({kind = "bye", payload = {reason = "rss_recycle", rss_kb = rss, poll_wakeups = poll_wakeups}})
             flush_writer()
             break
         end
         if now - last_activity >= idle_timeout_s then
-            queue_frame({kind = "bye", payload = {reason = "idle"}})
+            queue_frame({kind = "bye", payload = {reason = "idle", poll_wakeups = poll_wakeups}})
             flush_writer()
             break
         end

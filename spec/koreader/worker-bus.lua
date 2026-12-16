@@ -54,8 +54,7 @@ end
 local staging = evidence .. "/staging"
 lfs.mkdir(staging)
 local function exists(path) return path and lfs.attributes(path) ~= nil end
--- P7 counters: timer callbacks the bus actually executed, and the worker's voluntary context switches
--- (each poll() wake-up of the worker is one), read from /proc so measuring costs the worker nothing.
+-- P7: timer callbacks the bus actually executed (synchronous probes are not timers).
 local function timer_callbacks() return Telemetry.snapshot().counters.bus_timer_callbacks or 0 end
 -- Exited, or a zombie awaiting the reap that the bus does on its next use (no timer runs while idle).
 local function worker_gone(pid)
@@ -63,12 +62,6 @@ local function worker_gone(pid)
     if not f then return true end
     local text = f:read("*a"); f:close()
     return text:match("State:%s*Z") ~= nil
-end
-local function worker_switches(pid)
-    local f = io.open("/proc/" .. pid .. "/status", "rb")
-    if not f then return nil end
-    local text = f:read("*a"); f:close()
-    return tonumber(text:match("voluntary_ctxt_switches:%s*(%d+)"))
 end
 
 -- Test driver: the scenario runs in a coroutine; waits hand control back to UIManager so only the
@@ -89,11 +82,17 @@ end
 local bus
 local function await(op, payload, opts, inspect)
     local done, value, err = false, nil, nil
+    local inspect_error
     local id = bus:submit(op, payload, opts, function(v, e, info)
-        if inspect then inspect(v, e, info) end
+        -- The bus runs callbacks under pcall; record a failed check and raise it outside.
+        if inspect then
+            local ok, ie = pcall(inspect, v, e, info)
+            if not ok then inspect_error = ie end
+        end
         done, value, err = true, v, e
     end)
     wait_until(function() return done end, 15, op)
+    assert(not inspect_error, inspect_error)
     return value, err, id
 end
 
@@ -243,36 +242,48 @@ scenario = function()
     results.e7_foreground_during_download_ms = fg_ms
     print(string.format("PASS wenku transport: 4 MiB streamed + SHA-256, Bearer stripped, timeout; foreground median %.0f ms during download vs %.0f ms idle", fg_ms, idle_ms))
 
-    -- 7. P7 per BENCHMARK 1.1: parent timer callbacks and worker wake-ups, four scenarios.
-    local function window(start, seconds, finished)
-        local pid = assert(await("ping", {})).pid
-        local cb0, sw0, t0 = timer_callbacks(), worker_switches(pid), Telemetry.monotonicNow()
+    -- 7. P7 per BENCHMARK 1.1: parent timer callbacks actually executed, and the worker's own poll()
+    -- wake-up counter (entry.lua). Reading the counter takes a ping; its cost is measured and removed.
+    local function worker_polls() return assert(await("ping", {})).poll_wakeups end
+    local ping_cost
+    do
+        local a0 = worker_polls(); local a1 = worker_polls(); local a2 = worker_polls(); local a3 = worker_polls()
+        ping_cost = math.max(a1 - a0, a2 - a1, a3 - a2)
+    end
+    results.p7_ping_cost_wakeups = ping_cost
+    -- `before_read` runs after the measured interval and before the worker counter is read (resume).
+    local function window(start, seconds, finished, before_read)
+        local w0 = worker_polls()
+        local cb0, t0 = timer_callbacks(), Telemetry.monotonicNow()
         if start then start() end
         if finished then wait_until(finished, seconds + 15, "P7 scenario") else sleep(seconds) end
         local dt = Telemetry.monotonicNow() - t0
-        local sw1 = worker_switches(pid)
-        return {seconds = dt, parent_hz = (timer_callbacks() - cb0) / dt, parent_callbacks = timer_callbacks() - cb0,
-            worker_wakeups = sw1 and sw0 and (sw1 - sw0) or nil}
+        local cbs = timer_callbacks() - cb0
+        if before_read then before_read() end
+        local w1 = worker_polls()
+        return {seconds = dt, parent_hz = cbs / dt, parent_callbacks = cbs,
+            worker_wakeups = math.max(0, w1 - w0 - ping_cost), worker_hz = math.max(0, w1 - w0 - ping_cost) / dt}
     end
     local fg_done = false
     results.p7_foreground = window(function()
         bus:submit("slow_fg", {seconds = 4}, nil, function() fg_done = true end)
     end, 4, function() return fg_done end)
-    local bg_done = false
+    local bg_done, bg_value, bg_err = false, nil, nil
     results.p7_background_download = window(function()
-        bus:submit("wenku_volume", {path = "/api/wenku/trickle"}, nil, function(v, e) bg_done = true; assert(v, e and e.code) end)
+        bus:submit("wenku_volume", {path = "/api/wenku/trickle"}, nil, function(v, e) bg_done, bg_value, bg_err = true, v, e end)
     end, 6, function() return bg_done end)
+    assert(bg_value and bg_value.bytes == 24 * 131072, "background download failed: " .. tostring(bg_err and bg_err.code))
     assert(results.p7_foreground.parent_hz >= 2 and results.p7_foreground.parent_hz <= 10, "foreground " .. results.p7_foreground.parent_hz)
     assert(results.p7_background_download.parent_hz <= 2, "background " .. results.p7_background_download.parent_hz)
-    -- Suspend during a download: no parent timer and an idle worker until resume.
+    -- Suspend during a download: no parent timer until resume; the worker cancels and goes quiet.
     local susp_err
     bus:submit("wenku_volume", {path = "/api/wenku/trickle"}, nil, function(_, e) susp_err = e end)
     sleep(0.5)
-    results.p7_suspended = window(function() bus:onSuspend() end, 3)
+    results.p7_suspended = window(function() bus:onSuspend() end, 3, nil, function() bus:onResume() end)
     assert(susp_err and susp_err.code == "SUSPENDED")
-    assert(results.p7_suspended.parent_callbacks == 0 and not bus:hasActiveTimer(), "no polling while suspended")
-    bus:onResume()
-    -- Idle: a production-like worker (60 s idle exit) and no work for KOVELIA_P7_IDLE_SECONDS.
+    assert(results.p7_suspended.parent_callbacks == 0, "no polling while suspended")
+    -- Idle for KOVELIA_P7_IDLE_SECONDS on a production-like worker (60 s idle exit). The worker's count
+    -- until it exits comes from its bye frame, read when the next request reaps it.
     local idle_seconds = tonumber(os.getenv("KOVELIA_P7_IDLE_SECONDS")) or 10
     local idle_bus = Bus.new{plugin_root = root, staging_dir = staging, idle_timeout_s = 60,
         bootstrap_module = "spec.helpers.stage2_bootstrap", task_lanes = LANES,
@@ -281,32 +292,35 @@ scenario = function()
     -- The main bus may still be collecting the suspend-cancelled acknowledgement; counters are global.
     wait_until(function() return not main_bus:hasActiveTimer() end, 10, "main bus settles")
     bus = idle_bus
-    local idle_pid = assert(await("ping", {})).pid
+    local idle_start = assert(await("ping", {}))
     wait_until(function() return not bus:hasActiveTimer() end, 5, "idle bus settles")
     local cb0, t0 = timer_callbacks(), Telemetry.monotonicNow()
-    local sw0 = worker_switches(idle_pid)
-    local window_end = math.min(idle_seconds, 50)
-    sleep(window_end)
-    local sw1 = worker_switches(idle_pid)
-    sleep(idle_seconds - window_end)
-    results.p7_idle = {seconds = Telemetry.monotonicNow() - t0, parent_callbacks = timer_callbacks() - cb0,
-        worker_wakeups_first_50s = sw1 and sw0 and (sw1 - sw0) or nil,
-        worker_exited = worker_gone(idle_pid)}
-    assert(results.p7_idle.parent_callbacks == 0 and not bus:hasActiveTimer() and not main_bus:hasActiveTimer(),
+    sleep(idle_seconds)
+    local idle = {seconds = Telemetry.monotonicNow() - t0, parent_callbacks = timer_callbacks() - cb0}
+    assert(idle.parent_callbacks == 0 and not bus:hasActiveTimer() and not main_bus:hasActiveTimer(),
         string.format("no timer while idle: %d callbacks, idle bus timer %s, main bus timer %s",
-            results.p7_idle.parent_callbacks, tostring(bus:hasActiveTimer()), tostring(main_bus:hasActiveTimer())))
-    assert((results.p7_idle.worker_wakeups_first_50s or 0) <= 2, "idle worker wake-ups " .. tostring(results.p7_idle.worker_wakeups_first_50s))
-    if idle_seconds > 65 then assert(results.p7_idle.worker_exited, "idle worker exits after 60 s") end
-    -- The next use reaps the exited worker and starts a new one.
-    local revived = assert(await("ping", {}))
-    assert(revived.pid ~= idle_pid and (idle_seconds <= 65 or worker_switches(idle_pid) == nil), "exited worker reaped on next use")
+            idle.parent_callbacks, tostring(bus:hasActiveTimer()), tostring(main_bus:hasActiveTimer())))
+    local idle_end = assert(await("ping", {}))
+    if idle_seconds > 65 then
+        local bye = assert(bus:lastBye(), "idle worker sent bye")
+        assert(bye.reason == "idle" and idle_end.pid ~= idle_start.pid, "idle worker exited after 60 s and was replaced")
+        -- Wake-ups from the ping reply until exit, including the wake-up that ended it.
+        idle.worker_wakeups_until_exit = bye.poll_wakeups - idle_start.poll_wakeups
+        idle.worker_exited = true
+        assert(idle.worker_wakeups_until_exit <= ping_cost + 2, "idle worker wake-ups " .. idle.worker_wakeups_until_exit)
+    else
+        assert(idle_end.pid == idle_start.pid, "worker still alive inside its idle timeout")
+        idle.worker_wakeups = math.max(0, idle_end.poll_wakeups - idle_start.poll_wakeups - ping_cost)
+        assert(idle.worker_wakeups <= 1, "idle worker wake-ups " .. idle.worker_wakeups)
+    end
+    results.p7_idle = idle
     idle_bus:shutdown()
     bus = main_bus
-    print(string.format("PASS P7: foreground %.1f Hz, background download %.1f Hz (worker %s wake-ups / %.0f s), "
-        .. "suspended 0 callbacks, idle %.0f s: 0 callbacks, worker %s wake-ups",
-        results.p7_foreground.parent_hz, results.p7_background_download.parent_hz,
-        tostring(results.p7_background_download.worker_wakeups), results.p7_background_download.seconds,
-        results.p7_idle.seconds, tostring(results.p7_idle.worker_wakeups_first_50s)))
+    print(string.format("PASS P7: foreground %.1f Hz (worker %.1f/s), background download %.1f Hz (worker %.1f/s), "
+        .. "suspended 0 callbacks (worker %d in %.0f s), idle %.0f s: 0 callbacks, worker %s wake-ups",
+        results.p7_foreground.parent_hz, results.p7_foreground.worker_hz, results.p7_background_download.parent_hz,
+        results.p7_background_download.worker_hz, results.p7_suspended.worker_wakeups, results.p7_suspended.seconds,
+        idle.seconds, tostring(idle.worker_wakeups_until_exit or idle.worker_wakeups)))
 
     -- 7b. Lanes agree on both sides: a wenku download submitted without a lane is cancelled by
     -- cancelLane("background"); the foreground slot runs one interactive request at a time.
@@ -388,7 +402,11 @@ local co = coroutine.create(scenario)
 local finished, failure = false, nil
 local function tick()
     local ok, e = coroutine.resume(co)
-    if not ok then failure = debug.traceback(co, e) end
+    -- Any error, whatever its value (even nil), is a failure with a readable message.
+    if not ok then
+        local message = type(e) == "table" and ("error " .. tostring(e.code) .. ": " .. tostring(e.message)) or tostring(e)
+        failure = debug.traceback(co, message) or message
+    end
     if not ok or coroutine.status(co) == "dead" then
         finished = true
         UIManager:quit(0)

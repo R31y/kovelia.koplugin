@@ -140,6 +140,11 @@ function Bus:epoch()
     return self._epoch
 end
 
+-- Payload of the last bye frame (reason, poll_wakeups) from a worker that exited on its own.
+function Bus:lastBye()
+    return self._last_bye
+end
+
 function Bus:stagingDir()
     return self._staging_dir
 end
@@ -870,6 +875,7 @@ function Bus:_settleFrame(msg, poll_epoch, out_cbs)
     end
     if msg.kind == "bye" then
         -- Require exact worker epoch match on bye.
+        if msg.epoch == poll_epoch then self._last_bye = msg.payload end
         return msg.epoch == poll_epoch
     end
     if msg.epoch ~= nil and msg.epoch ~= poll_epoch then

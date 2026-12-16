@@ -563,7 +563,8 @@ return function(t)
             bus._pid, bus._read_fd, bus._write_fd = 99999, 10, 11
             bus._reader, bus._writer = Protocol.newReader(), Protocol.newWriter()
             bus._epoch = 3
-            local deadline = Telemetry.monotonicNow() + 600
+            -- Whole seconds: the deadline crosses a JSON frame, which keeps limited float precision.
+            local deadline = math.floor(Telemetry.monotonicNow()) + 600
             local frame = assert(Protocol.encodeFrame({v = 1, kind = "res", epoch = 3, gen = 0, job_id = "j-3-1",
                 payload = {ok = false, error = {code = "RATE_LIMITED", retry_until = deadline, rate_scope = "anon:asset:img"}}}))
             local reads = {frame}
