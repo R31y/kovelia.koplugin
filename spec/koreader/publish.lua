@@ -152,7 +152,7 @@ local scenario = function()
     -- Every worker that exits reports its peak (VmHWM) in its bye; all of them count for P6.
     local byes = {}
     rawset(bus, "_settleFrame", function(self, msg, ...)
-        if msg.kind == "bye" then byes[#byes + 1] = msg.payload end
+        if msg.kind == "bye" then byes[#byes + 1] = {epoch = msg.epoch, payload = msg.payload} end
         return Bus._settleFrame(self, msg, ...)
     end)
     local pong
@@ -273,19 +273,36 @@ local scenario = function()
     if p4_sample then
         ctl{op = "volume_file", volume = "p4.epub", path = p4_sample}
         local p = io.popen("sha256sum " .. string.format("%q", p4_sample)); local want = p:read("*a"):match("^(%x+)"); p:close()
-        local v, e, _, total = volume("p4.epub")
+        -- The parent's part: the staged file moved into an account and registered (one transaction).
+        local SqlStore = require("kovelia.core.infra.sql_store")
+        local AccountDB = require("kovelia.services.storage.account_db")
+        local Library = require("kovelia.services.library")
+        local acct_root = staging .. "-p4-account"
+        os.execute("mkdir -p '" .. acct_root .. "'")
+        local acct = SqlStore.new{root = acct_root, methods = AccountDB.STORE_METHODS, generation_methods = AccountDB.GENERATION_METHODS,
+            open = function() return AccountDB.open(acct_root .. "/account.sqlite3", {account_key = "p4"}) end}
+        local commit_s
+        local v, e, total = job("wenku_volume", {novel_id = wid, volume_id = "p4.epub", profile = wzh}, function(r)
+            local c0 = Telemetry.monotonicNow()
+            assert(Library.new{}:commitPublication(acct, {book_key = "wenku:p4", kind = "wenku", family_key = "p4.epub",
+                profile_key = wzh.key, title = "P4", chapters = {}, pinned = true, format = "epub"}, r.path, r.sha256, r.bytes))
+            commit_s = Telemetry.monotonicNow() - c0
+        end)
+        acct:close()
+        os.execute("rm -rf '" .. acct_root .. "'")
         assert(v, "P4 download: " .. tostring(e and e.code))
         assert(v.sha256 == want, "streamed SHA-256 matches")
-        results.p4 = {bytes = v.bytes, download_ms = v.download_s * 1000, verify_ms = v.verify_s * 1000, total_ms = total * 1000,
-            members = v.members}
+        results.p4 = {bytes = v.bytes, download_and_stream_sha256_ms = v.download_s * 1000, verify_ms = v.verify_s * 1000,
+            verify_read_bytes = v.verify_read_bytes, parent_commit_ms = commit_s * 1000, total_ms = total * 1000,
+            members = v.members, expanded_bytes = v.expanded_bytes}
         -- BENCHMARK P4: the check after the download (v0.1: libarchive 22 ms + Lua SHA-256 558 ms on this
-        -- sample, 591 ms) at least 10x faster. SHA-256 runs inside the download stream; the read-back
-        -- pass reads the file once (bytes_read = its size).
+        -- sample, 591 ms) at least 10x faster. SHA-256 runs inside the download stream (it has no time of
+        -- its own); the read-back pass's bytes are measured in the worker (rchar).
         results.p4.v01_after_download_ms = 591
-        results.p4.bytes_read_after_download = v.bytes
+        assert(v.verify_read_bytes and v.verify_read_bytes > 0, "read-back bytes measured")
         assert(v.verify_s * 1000 * 10 <= 591, string.format("P4 after-download check %.1f ms", v.verify_s * 1000))
-        print(string.format("PASS P4: %.2f MiB, download+SHA-256 %.0f ms, read-back verify %.0f ms", v.bytes / 1048576,
-            v.download_s * 1000, v.verify_s * 1000))
+        print(string.format("PASS P4: %.2f MiB, download+SHA-256 %.0f ms, read-back verify %.0f ms (%.1f MiB read), parent commit %.1f ms",
+            v.bytes / 1048576, v.download_s * 1000, v.verify_s * 1000, v.verify_read_bytes / 1048576, commit_s * 1000))
     end
 
     -- P6: the worker settles back after the heavy tasks; a ping in between shows the state between tasks.
@@ -303,8 +320,15 @@ local scenario = function()
     assert(heap_back <= 2048, "heap back within 2 MiB of idle: +" .. heap_back .. " KiB")
     -- Peak over every worker of the run: the ones that exited (their bye) and the one alive now.
     local peak = assert(results.worker_final.hwm_kib, "peak of the live worker")
+    -- Every worker of the run is accounted for: each earlier epoch by its bye, the live one by /proc.
+    local live_epoch = rawget(bus, "_epoch")
+    local by_epoch = {}
+    for _, b in ipairs(byes) do by_epoch[b.epoch] = b.payload end
+    for e = 1, live_epoch - 1 do assert(by_epoch[e], "worker epoch " .. e .. " left no bye with its peak") end
+    results.worker_epochs = live_epoch
     results.worker_byes = {}
-    for i, b in ipairs(byes) do
+    for i, entry in ipairs(byes) do
+        local b = entry.payload
         assert(b.hwm_kb, "bye " .. i .. " (" .. tostring(b.reason) .. ") reports its peak")
         peak = math.max(peak, b.hwm_kb)
         results.worker_byes[i] = {reason = b.reason, hwm_kib = b.hwm_kb}

@@ -395,6 +395,115 @@ local scenario = function()
     wait_until(function() return app:account():getJob(pj.job_id).state == "done" end, 60, "same job again")
     results.downloads = {budget_files = 3, oversize_files = 2, partial = "split around the failed chapter, retry of 1 chapter"}
 
+    -- Review r2: production paths of the dialogs, wenku coverage, download lifecycle and sign-in.
+    local Language = require("kovelia.domain.language")
+    local Download = require("kovelia.services.download")
+    local shown = {}
+    local real_show = UIManager.show
+    UIManager.show = function(um, w, ...) shown[#shown + 1] = w; return real_show(um, w, ...) end
+    local function last_dialog()
+        for i = #shown, 1, -1 do if shown[i].buttons then return shown[i] end end
+    end
+    local function press(dialog, text)
+        for _, row in ipairs(dialog.buttons) do
+            for _, b in ipairs(row) do if b.text == text then return b.callback() end end
+        end
+        error("no button " .. text)
+    end
+    local function requests(pattern)
+        local n = 0
+        for _, e in ipairs(server_log()) do if e.path:find(pattern) then n = n + 1 end end
+        return n
+    end
+
+    -- A wenku volume without text in the only selected source: refused before any request.
+    assert(app:setLanguageSettings({mode = "zh", translators = {"gpt"}}))
+    local wenku_before = requests("/files%-temp/wenku/")
+    local _, nv = call(function(cb) app.reading:openWenku(wenku, "第二卷.txt", {}, cb) end, "gpt-only volume")
+    assert(nv and nv.code == "NO_VOLUME_TRANSLATION" and requests("/files%-temp/wenku/") == wenku_before, "no request")
+
+    -- "读日文原文": the dialog button opens the original under its own ja profile; the Chinese profile
+    -- still has no file and reports the missing translation again.
+    assert(app:setLanguageSettings({mode = "zh", translators = {"sakura"}}))
+    reader_open(function()
+        app.reading:openChapter(book, "2", {}, function(pub) ReaderPort.open(pub, {chapter_id = "2", user = true, context = book}) end)
+    end, "chapter 2 for the dialogs")
+    controller():openChapter(book, "untranslated", nil, nil)
+    wait_until(function() return last_dialog() end, 20, "missing-translation dialog")
+    local original = assert(Language.original("web"))
+    reader_open(function() press(last_dialog(), "读日文原文") end, "original")
+    assert(p.publication.profile_key == original.key and p:position().chapter_id == "untranslated", "the ja profile's file")
+    local _, still = call(function(cb) app.reading:openChapter(book, "untranslated", {}, cb) end, "zh again")
+    assert(still and still.code == "NO_CHAPTER_TRANSLATION", "the Chinese profile is not filled with the original")
+    assert(app:languageSettings().mode == "zh", "settings unchanged")
+
+    -- "改用 GPT" retries the missing chapter (not the one on screen) and saves the order with it.
+    shown = {}
+    reader_open(function()
+        app.reading:openChapter(book, "2", {}, function(pub) ReaderPort.open(pub, {chapter_id = "2", user = true, context = book}) end)
+    end, "chapter 2 again")
+    controller():openChapter(book, "partial", nil, nil)
+    wait_until(function() return last_dialog() end, 20, "missing-translation dialog for partial")
+    reader_open(function() press(last_dialog(), "改用 GPT") end, "partial under GPT")
+    assert(p:position().chapter_id == "partial", "the missing chapter opened")
+    assert(app:languageSettings().translators[1] == "gpt", "the new order is saved")
+    UIManager.show = real_show
+    assert(app:setLanguageSettings({mode = "zh", translators = translators}))
+
+    -- A late cancellation: the network drops and comes back while a chapter is in flight; the job
+    -- finishes with no failed chapter.
+    assert(app:account():deleteFragments(book.ref.key, profile.key))
+    ctl{op = "delay", prefix = "/api/novel/hameln/100/chapter/1", seconds = 1, times = 1}
+    local late = assert(app.download:enqueue(book, {kind = "range", title = "断网", chapter_ids = {"1", "2"}}))
+    sleep(0.3)
+    bus:onNetworkDisconnected()
+    bus:onNetworkConnected()
+    app:onNetworkConnected()
+    wait_until(function() return app:account():getJob(late.job_id).state == "done" end, 30, "job after a reconnect")
+    assert(next(app:account():getJob(late.job_id).progress.failed) == nil, "no chapter recorded as failed")
+
+    -- A wenku volume whose download keeps failing while online: three attempts, then failed.
+    local saved_retry = Download.WENKU_RETRY
+    Download.WENKU_RETRY = {0.2, 0.2}
+    ctl{op = "status", prefix = "/files-temp/wenku/", status = 500, times = 10}
+    local before_dl = requests("/files%-temp/wenku/")
+    local wj = assert(app.download:enqueue(wenku, {kind = "wenku", volume_id = "第二卷.txt", title = "失败"}))
+    wait_until(function() return app:account():getJob(wj.job_id).state == "failed" end, 30, "failing wenku job")
+    sleep(0.6)
+    assert(requests("/files%-temp/wenku/") - before_dl == 3, "three attempts: " .. (requests("/files%-temp/wenku/") - before_dl))
+    Download.WENKU_RETRY = saved_retry
+    ctl{op = "reset"}
+
+    -- A sign-in that fails while a download runs: the download continues for the same account.
+    ctl{op = "delay", prefix = "/api/novel/hameln/100/chapter/3", seconds = 1, times = 1}
+    assert(app:account():deleteFragments(book.ref.key, profile.key))
+    local during = assert(app.download:enqueue(book, {kind = "range", title = "登录失败", chapter_ids = {"3", "4"}}))
+    sleep(0.2)
+    local _, wrong = call(function(cb) app.session:login("alice", "nope", cb) end, "wrong password")
+    assert(wrong, "the sign-in failed")
+    wait_until(function() return app:account():getJob(during.job_id).state == "done" end, 30, "download after a failed sign-in")
+
+    -- While a sign-in is verified nothing starts, and a request decided before it never leaves under
+    -- the new credentials.
+    ctl{op = "delay", prefix = "/api/user/favored", seconds = 1.5, times = 1}
+    local gen_before = bus:sessionGeneration()
+    local signed, verifying_seen, refused
+    app.session:login("alice", "pw-a", function(ok) signed = ok end)
+    wait_until(function() return app.session:isVerifying() end, 10, "verifying")
+    verifying_seen = true
+    local _, ve = call(function(cb) app.reading:openWenku(wenku, "第一卷.epub", {}, cb) end, "during verification")
+    assert(ve and ve.code == "ACCOUNT_CHANGED", "no operation starts while a sign-in is verified")
+    bus:submit("ping", {}, {expected_gen = gen_before}, function(_, e) refused = e end)
+    assert(refused and refused.code == "ACCOUNT_CHANGED", "a request of the previous generation is refused")
+    wait_until(function() return signed ~= nil end, 20, "signed in")
+    for _, e in ipairs(server_log()) do
+        assert(not (e.path:find("/files%-temp/wenku/") and e.user == "alice"), "no wenku request under the new account")
+    end
+    assert(verifying_seen and signed)
+    app.session:logout()
+    ctl{op = "reset"}
+    print("PASS reader: dialogs, wenku coverage, late cancel, bounded wenku retries, failed and verifying sign-in")
+
     -- Account isolation (review P0-1, P0-2). A chapter entered as guest, then a sign-in inside the
     -- chapter dwell: nothing of the guest's book is written into alice's account.
     local guest_store = app:account()
@@ -433,7 +542,13 @@ local scenario = function()
     local kept = alice_again:getJob(iso.job_id)
     assert(kept and kept.state ~= "done", "alice's job stays hers, unfinished")
     assert(alice_again:getFragment(book.ref.key, "3", profile.key) == nil, "a result that arrived after the switch was dropped")
+    -- A switch of alice's that was requested in the same tick as a sign-out never happens.
+    local alice_pub = assert(call(function(cb) app.reading:openChapter(book, "1", {}, cb) end, "alice chapter"))
+    local file_before = current_file()
+    ReaderPort.open(alice_pub, {chapter_id = "1", user = true, context = book})
     app.session:logout()
+    sleep(0.5)
+    assert(current_file() == file_before and current_file() ~= alice_pub.path, "no switch to the previous account's file")
     ctl{op = "reset"}
     results.account_isolation = {requests_after_signout = #later}
     print("PASS reader: account switch drops the previous account's reading and download work")

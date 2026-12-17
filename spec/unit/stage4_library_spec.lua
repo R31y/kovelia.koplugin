@@ -156,6 +156,50 @@ return function(t)
         t.ok(lib:fragment(store, "web:hameln:1", "3", "p1") and exists(f3.assets[1].path))
     end)
 
+    t.test("Library: revisions committed in the same second keep commit order (A, B, A again, C keeps A and C)", function()
+        local store = account()
+        local lib = Library.new{}
+        now = 5000
+        local ra = assert(lib:commitPublication(store, meta("same"), staged("sa", "A"), "sha-sa", 1))
+        local rb = assert(lib:commitPublication(store, meta("same"), staged("sb", "B"), "sha-sb", 1))
+        assert(lib:commitPublication(store, meta("same"), staged("sa2", "A"), "sha-sa", 1))
+        local rc = assert(lib:commitPublication(store, meta("same"), staged("sc", "C"), "sha-sc", 1))
+        t.ok(exists(ra.path) and exists(rc.path), "A and C kept")
+        t.ok(not exists(rb.path) and store:getPublication(rb.pub_id) == nil, "B, the oldest by commit, retired")
+    end)
+
+    t.test("Library: fragments of a running operation survive prefetch eviction; a failed query collects nothing", function()
+        local store = account()
+        local active = {}
+        local lib = Library.new{prefetch_budget = 150, active = function() return active end}
+        local function frag(id)
+            return assert(lib:commitFragment(store, "web:hameln:1", {xhtml_path = staged("af" .. id, "<p>" .. id .. "</p>"),
+                xhtml_sha256 = string.rep("a" .. id, 64):sub(1, 64), chapter_id = id, profile_key = "p1",
+                content_revision = "r" .. id, bytes = 9, title = id, complete = true, assets = {}}))
+        end
+        -- Chapter 7 is fetched by a download that has not packed yet.
+        local running = frag("7")
+        active[Library.fragmentKey("web:hameln:1", "7", "p1")] = true
+        local function chapter(id, at)
+            now = at
+            return assert(lib:commitPublication(store, {book_key = "web:hameln:1", kind = "chapter", family_key = id,
+                profile_key = "p1", title = id, chapters = {{chapter_id = id, title = id}}, pinned = false},
+                staged("ap" .. id, string.rep("x", 100)), "sha-ap" .. id, 100))
+        end
+        frag("8"); chapter("8", 6001)
+        chapter("9", 6002)
+        t.ok(exists(running.path) and lib:fragment(store, "web:hameln:1", "7", "p1"), "the running download's fragment stays")
+        -- The operations' set cannot be told: nothing is collected.
+        lib.active = function() return nil end
+        t.eq(lib:collectFragments(store), nil)
+        t.ok(exists(running.path))
+        -- A store that fails every query collects nothing either.
+        lib.active = function() return {} end
+        store:retire()
+        t.eq(lib:collectFragments(store), nil)
+        t.ok(exists(running.path), "a failed query never reads as nothing used")
+    end)
+
     t.test("Library: a downloaded volume is preferred to a single-chapter file for the same chapter", function()
         local store = account()
         local lib = Library.new{}
