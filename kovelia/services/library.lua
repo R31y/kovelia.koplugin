@@ -30,7 +30,7 @@ end
 function Library.new(opts)
     opts = opts or {}
     return setmetatable({lfs = filesystem(), is_protected = opts.is_protected or Library.hasSidecar,
-        prefetch_budget = opts.prefetch_budget or Library.PREFETCH_BUDGET, active = opts.active}, Library)
+        prefetch_budget = opts.prefetch_budget or Library.PREFETCH_BUDGET, active = opts.active, pins = {}}, Library)
 end
 
 local function fkey(book_key, chapter_id, profile_key) return book_key .. "\0" .. chapter_id .. "\0" .. profile_key end
@@ -128,7 +128,7 @@ function Library:_removeUnreferenced(store, paths)
         paths[f.path] = nil
         for _, a in ipairs(f.assets) do paths[a.path] = nil end
     end
-    for path in pairs(paths) do os.remove(path) end
+    for path in pairs(paths) do if not self.pins[path] then os.remove(path) end end
 end
 
 -- A stored fragment whose files are all present, or nil.
@@ -165,55 +165,100 @@ function Library:_retire(store, pub)
     return store:removePublication(pub.pub_id)
 end
 
--- Bytes under the prefetch budget: unpinned publications and the fragments and illustrations that
--- only they contain (each file once). nil when a query fails.
-function Library:prefetchUsage(store)
+-- The prefetch budget's view of the account, from one read of publications and fragments: the total of
+-- unpinned publications and of the fragment files only they use (each file once), and what removing
+-- a publication frees (remove(pub) updates the total). nil when a query fails.
+function Library:_prefetchSnapshot(store)
     local pubs = store:allPublications()
     local fragments = pubs and store:allFragments()
     if not fragments then return nil end
-    local held, loose, total = {}, {}, 0
+    local held, loose_refs, total = {}, {}, 0
     for _, p in ipairs(pubs) do
         local kept = p.pinned or p.archived
         if not kept then total = total + (p.bytes or 0) end
-        for _, c in ipairs(p.chapters) do (kept and held or loose)[fkey(p.book_key, c.chapter_id, p.profile_key)] = true end
-    end
-    local shared = {}
-    for _, f in ipairs(fragments) do
-        local k = fkey(f.book_key, f.chapter_id, f.profile_key)
-        if not loose[k] or held[k] then
-            shared[f.path] = true
-            for _, a in ipairs(f.assets) do shared[a.path] = true end
+        for _, c in ipairs(p.chapters) do
+            local k = fkey(p.book_key, c.chapter_id, p.profile_key)
+            if kept then held[k] = true else loose_refs[k] = (loose_refs[k] or 0) + 1 end
         end
     end
-    local counted = {}
-    local function add(path, bytes)
-        if not counted[path] and not shared[path] then counted[path] = true; total = total + (bytes or 0) end
-    end
+    local by_key, shared, file_refs, file_bytes = {}, {}, {}, {}
     for _, f in ipairs(fragments) do
         local k = fkey(f.book_key, f.chapter_id, f.profile_key)
-        if loose[k] and not held[k] then
-            add(f.path, f.bytes)
-            for _, a in ipairs(f.assets) do add(a.path, a.bytes) end
+        by_key[k] = f
+        local files = {{f.path, f.bytes}}
+        for _, a in ipairs(f.assets) do files[#files + 1] = {a.path, a.bytes} end
+        for _, e in ipairs(files) do
+            if not loose_refs[k] or held[k] then
+                shared[e[1]] = true
+            else
+                file_refs[e[1]] = (file_refs[e[1]] or 0) + 1
+                file_bytes[e[1]] = e[2] or 0
+            end
         end
     end
-    return total
+    for path, bytes in pairs(file_bytes) do if not shared[path] then total = total + bytes end end
+    local snap = {total = total}
+    function snap.remove(pub)
+        snap.total = snap.total - (pub.bytes or 0)
+        for _, c in ipairs(pub.chapters) do
+            local k = fkey(pub.book_key, c.chapter_id, pub.profile_key)
+            loose_refs[k] = (loose_refs[k] or 1) - 1
+            local f = loose_refs[k] == 0 and not held[k] and by_key[k]
+            if f then
+                local files = {f.path}
+                for _, a in ipairs(f.assets) do files[#files + 1] = a.path end
+                for _, path in ipairs(files) do
+                    if file_refs[path] then
+                        file_refs[path] = file_refs[path] - 1
+                        if file_refs[path] == 0 and not shared[path] then snap.total = snap.total - file_bytes[path] end
+                    end
+                end
+            end
+        end
+    end
+    return snap
+end
+
+function Library:prefetchUsage(store)
+    local snap = self:_prefetchSnapshot(store)
+    return snap and snap.total
 end
 
 -- Least recently read unpinned publications go until the budget holds; `keep` (just added) and
--- protected files stay. Fragments left without any publication go with them.
+-- protected files stay. One snapshot, updated per removal; fragments are collected once afterwards.
 function Library:evictPrefetch(store, keep)
-    local usage = self:prefetchUsage(store)
-    if not usage or usage <= self.prefetch_budget then return end
+    local snap = self:_prefetchSnapshot(store)
+    if not snap or snap.total <= self.prefetch_budget then return end
+    local removed = false
     for _, p in ipairs(store:prefetchPublications() or {}) do
-        if usage <= self.prefetch_budget then break end
-        if p.path ~= keep and not self.is_protected(p.path) then
+        if snap.total <= self.prefetch_budget then break end
+        if p.path ~= keep and not self.is_protected(p.path) and store:removePublication(p.pub_id) then
             os.remove(p.path)
-            store:removePublication(p.pub_id)
-            self:collectFragments(store)
-            usage = self:prefetchUsage(store)
-            if not usage then return end
+            snap.remove(p)
+            removed = true
         end
     end
+    if removed then self:collectFragments(store) end
+end
+
+-- Files in use by an operation (a pack manifest written, fragments a download holds): never removed
+-- while pinned. Counted per path; every pin is released with unpinFiles.
+function Library:pinFiles(paths)
+    for _, path in ipairs(paths) do self.pins[path] = (self.pins[path] or 0) + 1 end
+    return paths
+end
+
+function Library:unpinFiles(paths)
+    for _, path in ipairs(paths or {}) do
+        local n = (self.pins[path] or 0) - 1
+        self.pins[path] = n > 0 and n or nil
+    end
+end
+
+function Library.filesOf(fragment)
+    local out = {fragment.path}
+    for _, a in ipairs(fragment.assets or {}) do out[#out + 1] = a.path end
+    return out
 end
 
 -- Removes fragments that no publication of the account contains and no running operation needs, then
@@ -235,7 +280,9 @@ function Library:collectFragments(store)
     if not fragments then return nil end
     local keep_files, drop = {}, {}
     for _, f in ipairs(fragments) do
-        if used[fkey(f.book_key, f.chapter_id, f.profile_key)] then
+        local pinned = self.pins[f.path]
+        for _, a in ipairs(f.assets) do pinned = pinned or self.pins[a.path] end
+        if pinned or used[fkey(f.book_key, f.chapter_id, f.profile_key)] then
             keep_files[f.path] = true
             for _, a in ipairs(f.assets) do keep_files[a.path] = true end
         else

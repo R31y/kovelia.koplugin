@@ -100,12 +100,29 @@ function Controller:book(done)
         if book then self.port.context = book end
         done(book)
     end
-    -- Any cached detail, however old; the network only when the account has none.
-    local opts = {max_age = math.huge}
-    if ref.kind == "wenku" then
-        return self.app.catalog:wenkuDetail({novel_id = ref.novel_id}, keep, opts)
+    -- Any cached detail, however old; without one, the chapter order kept in the account's volume
+    -- state (it outlives the detail cache, which a sync invalidates); the network only when neither exists.
+    local function fetch(opts, next_step)
+        local function got(book)
+            if book or not next_step then return keep(book) end
+            next_step()
+        end
+        if ref.kind == "wenku" then return self.app.catalog:wenkuDetail({novel_id = ref.novel_id}, got, opts) end
+        self.app.catalog:webDetail({provider_id = ref.provider_id, novel_id = ref.novel_id}, got, opts)
     end
-    self.app.catalog:webDetail({provider_id = ref.provider_id, novel_id = ref.novel_id}, keep, opts)
+    fetch({max_age = math.huge, cache_only = true}, function()
+        local store = self.app:account()
+        local state = ref.kind == "web" and store and store:getTocState(pub.book_key)
+        if type(state) == "table" and type(state.volumes) == "table" and #state.volumes > 0 then
+            local chapters = {}
+            for _, v in ipairs(state.volumes) do
+                for _, id in ipairs(v.chapter_ids or {}) do chapters[#chapters + 1] = {id = id} end
+            end
+            return keep({ref = ref, detail = {}, toc = {chapters = chapters}})
+        end
+        if self.app.bus:isNetworkDown() then return keep(nil) end
+        fetch({max_age = math.huge})
+    end)
 end
 
 -- Next (1) or previous (-1) chapter: a jump inside the open file when it holds the catalog neighbour,
@@ -149,7 +166,7 @@ function Controller:_open(op, book, chapter_id, target, opts, on_opened)
     self.app.reading:openChapter(book, chapter_id, opts, function(pub, err)
         if not self:_live(op) then return self:_end(op) end
         self:_end(op)
-        if not pub then return self:_failed(book, chapter_id, target, err) end
+        if not pub then return self:_failed(book, chapter_id, target, err, opts and opts.candidate) end
         if on_opened and on_opened() == false then return end
         ReaderPort.open(pub, {chapter_id = chapter_id, at_end = target and target.at_end, user = true, context = book})
     end)
@@ -172,7 +189,7 @@ function Controller:_retryWith(book, chapter_id, target, candidate)
     if not self:attached() then return end
     local profile, pe = self.app.reading:profile(book, nil, candidate)
     if not profile then return notice(pe and pe.message or "所选译源不可用") end
-    self:_open(self:_begin(), book, chapter_id, target, {profile = profile},
+    self:_open(self:_begin(), book, chapter_id, target, {profile = profile, candidate = candidate},
         function() return self:_commitSettings(candidate, profile) end)
 end
 
@@ -197,11 +214,13 @@ local function with_first(settings, name)
     return {mode = settings.mode, translators = list}
 end
 
-function Controller:_failed(book, chapter_id, target, err)
+-- candidate: the settings the failed open was made with (a language switch in progress), else the
+-- saved ones; another translator changes only their order.
+function Controller:_failed(book, chapter_id, target, err, candidate)
     if not (err and err.code == "NO_CHAPTER_TRANSLATION") then
         return notice((err and err.message) or "章节打开失败，请重试。")
     end
-    local settings = self.app:languageSettings()
+    local settings = candidate or self.app:languageSettings()
     local dialog
     local buttons = {{{text = "读日文原文", callback = function()
         ui_manager():close(dialog)
@@ -252,7 +271,7 @@ function Controller:switchLanguage(settings)
         if profile.key == pub.profile_key then self:_end(op); commit(); return end
         if pub.kind ~= "wenku" then
             if not chapter then self:_end(op); commit(); return end
-            return self:_open(op, book, chapter, nil, {profile = profile}, commit)
+            return self:_open(op, book, chapter, nil, {profile = profile, candidate = candidate}, commit)
         end
         self.app.reading:openWenku(book, volume, {profile = profile, foreground = true}, function(target, err)
             if not self:_live(op) then return self:_end(op) end

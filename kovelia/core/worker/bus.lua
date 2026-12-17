@@ -90,7 +90,7 @@ function Bus.new(opts)
         -- scope -> {t = monotonic seconds, gen = session generation or nil for anonymous scopes}
         _rate_limits = {},
         _job_seq = 0,
-        _jobs = {},
+        _jobs = {}, _handoff = {},
         _in_flight = 0,
         _cancelled_acks = {}, -- job_id -> true (for current worker epoch only)
         _poll_timer = nil,
@@ -343,7 +343,9 @@ function Bus:_teardownDetached(fail_code, fail_msg, retryable, kill_child, remov
     self._in_flight = 0
     local callbacks = {}
     if fail_code then
-        local err = {code = fail_code, message = fail_msg or "后台进程已重启", retryable = retryable == true}
+        -- A teardown for suspend or network loss cancels for a lifecycle reason (the job resumes later).
+        local err = {code = fail_code, message = fail_msg or "后台进程已重启", retryable = retryable == true,
+            lifecycle = (fail_code == "SUSPENDED" or fail_code == "NETWORK_OFFLINE") or nil}
         for _, job in pairs(pending) do
             if job.on_done then
                 callbacks[#callbacks + 1] = {
@@ -435,7 +437,10 @@ end
 
 function Bus:_ensureStarted()
     self:_reapZombies()
+    -- The probe may settle receipts whose callbacks shut the bus down: no worker is started then.
+    local seq = self._shutdown_seq
     if self:_probeRunning() then return true end
+    if seq ~= self._shutdown_seq then return fail("CANCELLED", "后台进程已关闭") end
     if self:isRunning() then return true end
     if self._shutting_down then return fail("CANCELLED", "后台进程正在关闭") end
     if not PosixIpc.available() then
@@ -678,25 +683,41 @@ function Bus:_takeUnreceived(bye, epoch)
             list[#list + 1] = {id = job_id, job = job}
             self._jobs[job_id] = nil
             self._in_flight = math.max(0, self._in_flight - 1)
+            -- Still the caller's job while it waits to move: cancel and cancelLane reach it here.
+            self._handoff[job_id] = job
         end
     end
     if #list == 0 then return nil end
     table.sort(list, function(a, b) return a.job.sent < b.job.sent end)
     Telemetry.count("worker_resubmits", #list)
     -- Each job is either sent to the new worker or settled with the reason it cannot be: exactly once.
+    -- The same checks as submit, before and after starting the worker (which may run callbacks).
     return {fn = function()
         for _, item in ipairs(list) do
             local job = item.job
-            local admission = {requires_network = job.requires_network}
-            local err = self:_stale(job.gen, job.shutdown_seq)
-            if not err then local ok, e = self:_checkAdmission(admission); if not ok then err = e end end
-            if not err then
-                local started, se = self:_ensureStarted()
-                if not started then err = se end
+            if self._handoff[item.id] == job then
+                local admission = {requires_network = job.requires_network}
+                local function check()
+                    local e = self:_stale(job.gen, job.shutdown_seq)
+                    if e or self._handoff[item.id] ~= job then return e or false end
+                    local ok, ae = self:_checkAdmission(admission)
+                    if not ok then return ae end
+                end
+                local err = check()
+                if err == nil then
+                    local started, se = self:_ensureStarted()
+                    if not started then err = se else err = check() end
+                end
+                if err == false then
+                    job = nil -- cancelled meanwhile: settled by nobody, like any cancelled job
+                elseif err == nil then
+                    self._handoff[item.id] = nil
+                    local ok, e = self:_sendReq(item.id, job)
+                    if not ok then err = e end
+                end
+                if job then self._handoff[item.id] = nil end
+                if err and job and job.on_done then pcall(job.on_done, nil, err, {}) end
             end
-            if not err then err = self:_stale(job.gen, job.shutdown_seq) end
-            if not err then local ok, e = self:_sendReq(item.id, job); if not ok then err = e end end
-            if err and job.on_done then pcall(job.on_done, nil, err, {}) end
         end
     end}
 end
@@ -712,6 +733,10 @@ function Bus:promote(job_id)
 end
 
 function Bus:cancel(job_id)
+    if self._handoff[job_id] then
+        self._handoff[job_id] = nil
+        return true
+    end
     local job = self._jobs[job_id]
     if not job then return false end
     self._jobs[job_id] = nil
@@ -734,6 +759,9 @@ end
 
 function Bus:cancelLane(lane)
     local removed_ids = {}
+    for id, job in pairs(self._handoff) do
+        if job.lane == lane then self._handoff[id] = nil end
+    end
     for id, job in pairs(self._jobs) do
         if job.lane == lane then
             self._jobs[id] = nil

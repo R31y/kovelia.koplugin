@@ -77,13 +77,16 @@ function Application.new(opts)
         unschedule = scheduler.cancel, memory_budget = opts.cover_memory, max_in_flight = opts.cover_slots,
         key_of = opts.cover_key}
     -- Read once: the reader menu and every chapter open consult it without a query (P10). The mirror
-    -- in KOReader's settings answers a cold start; GlobalDB only the first start after an install.
+    -- in KOReader's settings answers a cold start; GlobalDB is the authority, read here only without a
+    -- mirror and compared once after the start delay (_checkLanguage).
     local mirrored = self.mirror and self.mirror.get()
     if Language.validate(mirrored) then
         self._language = Language.settings(mirrored)
     else
-        self._language = Language.settings(self.global:getPref("language"))
-        if self.mirror then self.mirror.set(self._language) end
+        local stored, ge = self.global:getPref("language")
+        self._language = Language.settings(stored)
+        -- A failed read is not an answer: the default is used now but not recorded.
+        if self.mirror and not ge then self.mirror.set(self._language) end
     end
     self.scheduler = opts.scheduler or {}
     self.start_delay = opts.start_delay or Application.START_DELAY
@@ -178,7 +181,24 @@ function Application:_switchAccount(initial)
     self:_afterSwitch()
 end
 
+-- GlobalDB holds the saved choice; a mirror left behind (the settings file not yet flushed when
+-- KOReader stopped) is corrected from it once.
+function Application:_checkLanguage()
+    if self._language_checked then return end
+    local stored, ge = self.global:getPref("language")
+    if ge then return end
+    self._language_checked = true
+    if not Language.validate(stored) then return end
+    local value = Language.settings(stored)
+    local cur = self._language
+    if value.mode ~= cur.mode or table.concat(value.translators, ",") ~= table.concat(cur.translators, ",") then
+        self._language = value
+        if self.mirror then self.mirror.set(value) end
+    end
+end
+
 function Application:_afterSwitch()
+    self:_checkLanguage()
     if self.current and not self.session:isTransitioning() then self.download:pump() end
     -- A new sign-in (also to the same account) releases intents that were waiting for it.
     local store = self:_recoveredAccount()

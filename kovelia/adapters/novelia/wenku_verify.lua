@@ -94,53 +94,140 @@ function Verify.epub(path, yield)
     end
     close()
     if texts.mimetype ~= "application/epub+zip" then return bad("下载的 ZIP 不是 EPUB") end
-    local opf = Verify.rootfile(texts["META-INF/container.xml"])
-    if not opf or not texts[opf] or not Verify.package(texts[opf], opf, seen) then
+    local opf = Verify.rootfile(texts["META-INF/container.xml"], yield)
+    if not opf or not texts[opf] or not Verify.package(texts[opf], opf, seen, yield) then
         return bad("EPUB 缺少可读的书籍目录")
     end
     return {format = "epub", members = count, expanded_bytes = total}
 end
 
--- Markup only: comments, CDATA and processing instructions removed, so text that merely mentions an
--- element does not count as one.
-local function markup(xml)
-    return (xml:gsub("<!%-%-.-%-%->", ""):gsub("<!%[CDATA%[.-%]%]>", ""):gsub("<%?.-%?>", ""):gsub("<!.->", ""))
-end
+local OPF_NS = "http://www.idpf.org/2007/opf"
+Verify.MAX_ELEMENTS = 100000
+Verify.MAX_DEPTH = 64
+local YIELD_ELEMENTS = 4096
 
-local function attr(attrs, name)
-    local q = name:gsub("%p", "%%%0")
-    return attrs:match("%s" .. q .. '%s*=%s*"([^"]*)"') or attrs:match("%s" .. q .. "%s*=%s*'([^']*)'")
-end
-
--- Elements in document order: {close, prefix, name (local), attrs, empty}.
-local function elements(xml)
-    local out = {}
-    for close, qname, attrs, empty in markup(xml):gmatch("<(/?)([%a_][%w_%.%-]*:?[%w_%.%-]*)(.-)(/?)>") do
-        local prefix, name = qname:match("^([^:]+):(.+)$")
-        out[#out + 1] = {close = close == "/", prefix = prefix or "", name = name or qname, attrs = attrs,
-            empty = empty == "/"}
+local function utf8_char(cp)
+    if cp < 0x80 then return string.char(cp) end
+    if cp < 0x800 then return string.char(0xC0 + math.floor(cp / 64), 0x80 + cp % 64) end
+    if cp < 0x10000 then
+        return string.char(0xE0 + math.floor(cp / 4096), 0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
     end
+    return string.char(0xF0 + math.floor(cp / 262144), 0x80 + math.floor(cp / 4096) % 64, 0x80 + math.floor(cp / 64) % 64,
+        0x80 + cp % 64)
+end
+
+local ENTITIES = {amp = "&", lt = "<", gt = ">", quot = '"', apos = "'"}
+local function entities(value)
+    return (value:gsub("&(#?[xX]?%w+);", function(e)
+        local hex = e:match("^#[xX](%x+)$")
+        local dec = e:match("^#(%d+)$")
+        local cp = hex and tonumber(hex, 16) or dec and tonumber(dec)
+        if cp then return cp <= 0x10FFFF and utf8_char(cp) or "" end
+        return ENTITIES[e]
+    end))
+end
+
+local function attributes(text)
+    local out = {}
+    for name, _, value in text:gmatch("([%a_][%w_%.%-:]*)%s*=%s*([\"'])(.-)%2") do out[name] = entities(value) end
     return out
 end
 
--- The OPF path of the first rootfile element of container.xml.
-function Verify.rootfile(xml)
-    if type(xml) ~= "string" then return nil end
-    for _, e in ipairs(elements(xml)) do
-        if not e.close and e.name == "rootfile" then
-            local path = attr(e.attrs, "full-path")
-            return path and Verify.safeMember(path) and path or nil
+-- Walks the elements of `xml` in document order, with their namespace (resolved through the xmlns
+-- declarations in scope) and parent: fn(element) for every start tag, where element = {name (local),
+-- ns, attrs, parent}. Comments, CDATA, processing instructions and the DOCTYPE are skipped; a '>' inside
+-- a quoted attribute value does not end a tag; every end tag must close the open element. Bounded in
+-- elements and depth; yields every YIELD_ELEMENTS elements. Returns true, or false for malformed or
+-- oversized markup (nil, err when cancelled). fn returning true stops the walk (success).
+local function walk(xml, fn, yield)
+    local pos, count = 1, 0
+    local top = {ns = {xml = "http://www.w3.org/XML/1998/namespace"}, depth = 0}
+    while true do
+        local s = xml:find("<", pos, true)
+        if not s then return top.depth == 0 end
+        if xml:sub(s, s + 3) == "<!--" then
+            local e = xml:find("-->", s + 4, true)
+            if not e then return false end
+            pos = e + 3
+        elseif xml:sub(s, s + 8) == "<![CDATA[" then
+            local e = xml:find("]]>", s + 9, true)
+            if not e then return false end
+            pos = e + 3
+        elseif xml:sub(s + 1, s + 1) == "?" then
+            local e = xml:find("?>", s + 2, true)
+            if not e then return false end
+            pos = e + 2
+        elseif xml:sub(s + 1, s + 1) == "!" then
+            local gt, lb = xml:find(">", s + 2, true), xml:find("[", s + 2, true)
+            local e = lb and gt and lb < gt and xml:find("]%s*>", lb) or gt
+            if not e then return false end
+            pos = xml:find(">", e, true) + 1
+        else
+            local i, quote = s + 1, nil
+            while true do
+                i = xml:find(quote or "[\"'>]", i, quote ~= nil)
+                if not i then return false end
+                local ch = xml:sub(i, i)
+                if quote then quote = nil
+                elseif ch == ">" then break
+                else quote = ch end
+                i = i + 1
+            end
+            local body = xml:sub(s + 1, i - 1)
+            pos = i + 1
+            local close, qname, rest = body:match("^(/?)([%a_][%w_%.%-]*:?[%w_%.%-]*)(.*)$")
+            if not qname then return false end
+            if close == "/" then
+                if top.depth == 0 or top.qname ~= qname or not rest:match("^%s*$") then return false end
+                top = top.parent_frame
+            else
+                local empty = rest:match("/%s*$") ~= nil
+                if empty then rest = rest:gsub("/%s*$", "") end
+                count = count + 1
+                if count > Verify.MAX_ELEMENTS or top.depth + 1 > Verify.MAX_DEPTH then return false end
+                local attrs = attributes(rest)
+                local ns = top.ns
+                for k, v in pairs(attrs) do
+                    local prefix = k == "xmlns" and "" or k:match("^xmlns:(.+)$")
+                    if prefix then
+                        if ns == top.ns then
+                            ns = {}
+                            for a, b in pairs(top.ns) do ns[a] = b end
+                        end
+                        ns[prefix] = v
+                    end
+                end
+                local prefix, name = qname:match("^([^:]+):(.+)$")
+                local frame = {qname = qname, name = name or qname, ns = ns, uri = ns[prefix or ""], attrs = attrs,
+                    parent = top.depth > 0 and top or nil, parent_frame = top, depth = top.depth + 1}
+                if fn(frame) == true then return true end
+                if not empty then top = frame end
+                if count % YIELD_ELEMENTS == 0 and yield and not yield() then return nil, Errors.new("CANCELLED", "已取消") end
+            end
         end
     end
 end
+Verify.walk = walk
 
-local function unescape(href)
-    return (href:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end):gsub("&amp;", "&"))
+local function is(e, name, uri) return e and e.name == name and (uri == nil or e.uri == uri) end
+
+-- The OPF path of the first rootfile element (container > rootfiles > rootfile) of container.xml.
+function Verify.rootfile(xml, yield)
+    if type(xml) ~= "string" then return nil end
+    local found
+    local ok = walk(xml, function(e)
+        if is(e, "rootfile") and is(e.parent, "rootfiles") and is(e.parent.parent, "container") and not e.parent.parent.parent then
+            found = e.attrs["full-path"]
+            return true
+        end
+    end, yield)
+    if not ok or not found then return nil end
+    return Verify.safeMember(found) and found or nil
 end
 
--- An OPF href relative to the OPF's directory, as an archive member name.
+-- An OPF href relative to the OPF's directory, as an archive member name (case kept).
 local function resolve(base_dir, href)
-    href = unescape((href:gsub("[#?].*$", "")))
+    href = href:gsub("[#?].*$", ""):gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
     if href == "" or href:match("^%a[%w+.-]*:") or href:sub(1, 1) == "/" then return nil end
     local parts = {}
     for part in ((base_dir ~= "" and base_dir .. "/" or "") .. href):gmatch("[^/]+") do
@@ -154,42 +241,33 @@ local function resolve(base_dir, href)
     return table.concat(parts, "/")
 end
 
--- The package element in the OPF namespace with a manifest and a non-empty spine inside it; every
--- itemref names a manifest item whose file is a member (`members`: set of regular member names).
-function Verify.package(xml, opf_path, members)
-    local list = elements(xml)
-    local prefix, depth, in_manifest, in_spine
-    local items, itemrefs, saw_manifest, saw_spine = {}, {}, false, false
-    for _, e in ipairs(list) do
-        if not prefix then
-            if not e.close and e.name == "package" then
-                local ns = e.prefix ~= "" and ("xmlns:" .. e.prefix) or "xmlns"
-                if attr(e.attrs, ns) ~= "http://www.idpf.org/2007/opf" then return false end
-                prefix, depth = e.prefix, e.empty and 0 or 1
-                if e.empty then break end
-            end
-        elseif e.prefix == prefix then
-            if e.close then
-                if e.name == "manifest" then in_manifest = false
-                elseif e.name == "spine" then in_spine = false
-                elseif e.name == "package" then depth = 0; break end
-            elseif e.name == "manifest" and not e.empty then
-                in_manifest, saw_manifest = true, true
-            elseif e.name == "spine" then
-                saw_spine = true
-                in_spine = not e.empty
-            elseif e.name == "item" and in_manifest then
-                local id, href = attr(e.attrs, "id"), attr(e.attrs, "href")
-                if id and href then items[id] = href end
-            elseif e.name == "itemref" and in_spine then
-                itemrefs[#itemrefs + 1] = attr(e.attrs, "idref")
-            end
+-- The root package element in the OPF namespace with a manifest and a non-empty spine as its children;
+-- every itemref (a child of the spine) has an idref naming a manifest item whose file is a member
+-- (`members`: set of regular member names). Elements are identified by namespace URI, not prefix.
+function Verify.package(xml, opf_path, members, yield)
+    local root, items, itemrefs, manifests, spines, bad_ref = nil, {}, {}, 0, 0, false
+    local ok = walk(xml, function(e)
+        if not e.parent then
+            root = root or e
+            return
         end
+        if e.parent ~= root or not is(root, "package", OPF_NS) then
+            if is(e, "item", OPF_NS) and is(e.parent, "manifest", OPF_NS) and e.parent.parent == root then
+                if e.attrs.id and e.attrs.href then items[e.attrs.id] = e.attrs.href end
+            elseif is(e, "itemref", OPF_NS) and is(e.parent, "spine", OPF_NS) and e.parent.parent == root then
+                if not e.attrs.idref then bad_ref = true else itemrefs[#itemrefs + 1] = e.attrs.idref end
+            end
+            return
+        end
+        if is(e, "manifest", OPF_NS) then manifests = manifests + 1
+        elseif is(e, "spine", OPF_NS) then spines = spines + 1 end
+    end, yield)
+    if not ok or bad_ref or not is(root, "package", OPF_NS) or manifests ~= 1 or spines ~= 1 or #itemrefs == 0 then
+        return false
     end
-    if not prefix or depth ~= 0 or not saw_manifest or not saw_spine or #itemrefs == 0 then return false end
     local base_dir = opf_path:match("^(.*)/[^/]*$") or ""
     for _, idref in ipairs(itemrefs) do
-        local href = idref and items[idref]
+        local href = items[idref]
         local member = href and resolve(base_dir, href)
         if not member or not (members and members[member]) then return false end
     end
@@ -197,7 +275,8 @@ function Verify.package(xml, opf_path, members)
 end
 
 -- The whole file is read: control bytes anywhere mean binary data, not text; the first content after a
--- BOM and blank space (wherever it starts) must not be a web page or an error payload.
+-- BOM and blank space (wherever it starts) must not be a web page or an error payload. Constant memory:
+-- blank space is dropped as it is read and at most 32 bytes of the first content are kept.
 local function page_like(text)
     local content = text:lower()
     return content:match("^<!doctype") or content:match("^<html") or content:match("^<%?xml") or content:match('^{%s*"')
@@ -214,25 +293,25 @@ function Verify.txt(path, yield)
             if re then return bad("读取下载文件失败") end
             break
         end
+        if bytes == 0 then chunk = chunk:gsub("^\239\187\191", "") end
         bytes = bytes + #chunk
         if chunk:find("[%z\1-\8\11\12\14-\31]") then
             f:close()
             return bad("TXT 内容包含网页、错误响应或不支持的编码")
         end
         if not started then
-            lead = (lead .. chunk):gsub("^\239\187\191", "")
-            local rest = lead:match("^%s*(.*)$")
-            if #rest >= 16 then
+            if lead == "" then chunk = chunk:match("^%s*(.*)$") end
+            lead = lead .. chunk:sub(1, 32 - #lead)
+            if #lead >= 16 then
                 started = true
-                if page_like(rest) then f:close(); return bad("TXT 内容包含网页、错误响应或不支持的编码") end
+                if page_like(lead) then f:close(); return bad("TXT 内容包含网页、错误响应或不支持的编码") end
             end
         end
         if yield and not yield() then f:close(); return nil, Errors.new("CANCELLED", "已取消") end
     end
     if not started then
-        local rest = lead:match("^%s*(.*)$")
-        if rest == "" then return bad("下载文件为空") end
-        if page_like(rest) then return bad("TXT 内容包含网页、错误响应或不支持的编码") end
+        if lead == "" then return bad("下载文件为空") end
+        if page_like(lead) then return bad("TXT 内容包含网页、错误响应或不支持的编码") end
     end
     return {format = "txt", bytes_read = bytes}
 end

@@ -45,6 +45,11 @@ local function dimensions(bytes, mime)
         elseif chunk=="VP8L" and bytes:byte(21)==47 then
             local bits=le(22,4); return bits%16384+1,math.floor(bits/16384)%16384+1
         end
+    elseif mime=="image/gif" and #bytes>=13 and (bytes:sub(1,6)=="GIF87a" or bytes:sub(1,6)=="GIF89a") then
+        -- Logical screen size, little-endian, after the signature.
+        local w=bytes:byte(7)+bytes:byte(8)*256
+        local h=bytes:byte(9)+bytes:byte(10)*256
+        return w,h
     elseif mime=="image/jpeg" and bytes:sub(1,3)=="\255\216\255" then
         local cursor=3
         while cursor<#bytes do

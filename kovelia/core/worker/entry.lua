@@ -86,14 +86,17 @@ local function lifecycle_error(code)
         lifecycle = true}
 end
 
--- A recycling worker's bye must reach the parent (it carries requests_received): wait for the pipe,
--- at most one second, or until the parent is gone.
+-- A recycling worker's bye must reach the parent (it carries requests_received): written completely,
+-- or the parent is gone (EPIPE, hang-up). A parent that holds requests polls within seconds; 30 s only
+-- bounds a parent that stopped reading altogether.
 local flush_writer
 local function flush_bye()
-    local deadline = clock_now() + 1
+    local deadline = clock_now() + 30
     flush_writer()
     while writer:hasPending() and not shutdown_requested and clock_now() < deadline do
-        PosixIpc.poll({{fd = FD_OUT, events = PosixIpc.POLLOUT}}, 50)
+        local entry = {fd = FD_OUT, events = PosixIpc.POLLOUT}
+        PosixIpc.poll({entry}, 200)
+        if bit.band(entry.revents or 0, PosixIpc.POLLHUP + PosixIpc.POLLERR) ~= 0 then return end
         flush_writer()
     end
 end
@@ -173,7 +176,7 @@ local function make_ctx(task)
     function ctx.testMode() return config.test_mode end
     -- Cooperative yield; resumes on the next loop iteration unless the job is cancelled.
     function ctx.yield(wake_at)
-        if task.cancelled then return nil, lifecycle_error("CANCELLED") end
+        if task.cancelled then return nil, lifecycle_error(task.cancel_reason or "CANCELLED") end
         return coroutine.yield({wake_at = wake_at or clock_now()})
     end
     function ctx.session()
@@ -194,7 +197,7 @@ local function make_ctx(task)
             pool = pool, clock = clock_now, rate_limits = rate_limits, last_request = last_request,
             is_cancelled = ctx.cancelled,
             on_wait = function(sock, want_r, want_w, deadline)
-                if task.cancelled then return nil, lifecycle_error("CANCELLED") end
+                if task.cancelled then return nil, lifecycle_error(task.cancel_reason or "CANCELLED") end
                 local fd = sock and type(sock.getfd) == "function" and sock:getfd() or nil
                 return coroutine.yield({fd = fd, want_r = want_r == true, want_w = want_w == true, wake_at = deadline})
             end,
@@ -316,7 +319,11 @@ local function step_task(task, resume_ok, resume_err)
         if yielded ~= nil then
             deliver_terminal(task.job_id, task.gen, true, yielded)
         else
-            deliver_terminal(task.job_id, task.gen, false, err_res or {code = "WORKER_FAILED", message = "操作失败", retryable = false})
+            -- A task cancelled for a lifecycle reason ends with that reason, however its code wrapped
+            -- the cancellation (EPUB writer, archive verification).
+            local reason = task.cancelled and task.cancel_reason
+            deliver_terminal(task.job_id, task.gen, false, reason and lifecycle_error(reason)
+                or err_res or {code = "WORKER_FAILED", message = "操作失败", retryable = false})
         end
         yielded, err_res = nil, nil -- luacheck: ignore 311 (drop the result before collecting)
         settle_memory()
@@ -373,6 +380,7 @@ local function cancel_all(predicate, reason_code)
         local task = active_tasks[id]
         if task then
             task.cancelled = true
+            task.cancel_reason = task.cancel_reason or reason_code
             step_task(task, nil, lifecycle_error(reason_code))
         end
     end

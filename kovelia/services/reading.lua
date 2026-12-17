@@ -52,7 +52,8 @@ function Reading:profile(book, volume_id, settings)
     local kind = book.ref.kind
     local available
     if kind == "web" then
-        available = Language.availableFromCounts(book.detail.counts or {})
+        -- A work known only from its saved chapter order (offline, no detail cached) has no counts.
+        available = book.detail.counts and Language.availableFromCounts(book.detail.counts) or nil
     elseif volume_id then
         for _, v in ipairs(book.detail.volumes or {}) do
             if v.volume_id == volume_id then
@@ -158,7 +159,15 @@ function Reading:pack(ctx, book, profile, fragments, meta, done)
         revision = Publication.revision(profile.key, fragments), language = EPUB_LANG[profile.mode],
         source_url = source_url(book.ref), chapters = chapters, assets = assets})
     if not manifest then return done(nil, me) end
+    -- The listed files stay until the worker has read them (a fragment replaced meanwhile must not take
+    -- them away).
+    local pinned = {}
+    for _, c in ipairs(chapters) do pinned[#pinned + 1] = c.path end
+    for _, a in ipairs(assets) do pinned[#pinned + 1] = a.path end
+    self.library:pinFiles(pinned)
     local job = self:_submit(ctx, "pack", {manifest = manifest}, function(res, err)
+        self.library:unpinFiles(pinned)
+        pinned = nil
         os.remove(manifest)
         if not self:valid(ctx) then return done(nil, changed()) end
         if not res then return done(nil, err) end

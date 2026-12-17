@@ -178,6 +178,60 @@ return function(t)
         t.ok(yields >= 8 + 4, "yields inside a 2 MiB member: " .. yields)
     end)
 
+    t.test("Verify: OPF elements by namespace URI and parent; quoted '>', entities, limits", function()
+        local NS = "http://www.idpf.org/2007/opf"
+        local members = {["OEBPS/text/c1.xhtml"] = true, ["c&1.xhtml"] = true, ["c1.xhtml"] = true, ["Text/C1.xhtml"] = true}
+        local ok = function(xml, path) return Verify.package(xml, path or "c.opf", members) end
+        -- Mixed prefixes bound to the same namespace, OPF in a subdirectory, href with ../.
+        t.ok(ok('<opf:package xmlns:opf="' .. NS .. '" xmlns="' .. NS .. '"><manifest><item id="a" href="../text/c1.xhtml"/>'
+            .. '</manifest><spine><itemref idref="a"/></spine></opf:package>', "OEBPS/opf/content.opf"), "default and prefix mixed")
+        -- A child that rebinds the default namespace is not an OPF element.
+        t.ok(not ok('<package xmlns="' .. NS .. '"><manifest><item id="a" href="c1.xhtml"/></manifest>'
+            .. '<spine xmlns="urn:other"><itemref idref="a"/></spine></package>'), "spine in another namespace")
+        -- An itemref without idref is invalid even beside a valid one.
+        t.ok(not ok('<package xmlns="' .. NS .. '"><manifest><item id="a" href="c1.xhtml"/></manifest>'
+            .. '<spine><itemref idref="a"/><itemref linear="no"/></spine></package>'), "itemref without idref")
+        -- A manifest nested at the wrong level does not count.
+        t.ok(not ok('<package xmlns="' .. NS .. '"><metadata><manifest><item id="a" href="c1.xhtml"/></manifest></metadata>'
+            .. '<spine><itemref idref="a"/></spine></package>'), "manifest inside metadata")
+        -- Quoted '>' inside an attribute value; XML entities and character references in href.
+        t.ok(ok('<package xmlns="' .. NS .. '"><manifest><item id="a" title="x > y" href="c&amp;1.xhtml"/></manifest>'
+            .. '<spine><itemref idref="a"/></spine></package>'), "quoted > and &amp;")
+        t.ok(ok('<package xmlns="' .. NS .. '"><manifest><item id="a" href="c&#x31;.xhtml"/></manifest>'
+            .. '<spine><itemref idref="a"/></spine></package>'), "character reference")
+        -- Member names keep their case.
+        t.ok(ok('<package xmlns="' .. NS .. '"><manifest><item id="a" href="Text/C1.xhtml"/></manifest>'
+            .. '<spine><itemref idref="a"/></spine></package>'), "case kept")
+        t.ok(not ok('<package xmlns="' .. NS .. '"><manifest><item id="a" href="text/c1.xhtml"/></manifest>'
+            .. '<spine><itemref idref="a"/></spine></package>'), "case differs: no member")
+        -- Unbalanced end tags, DOCTYPE with an internal subset.
+        t.ok(not ok('<package xmlns="' .. NS .. '"><manifest></spine></manifest></package>'), "mismatched end tag")
+        t.ok(ok('<!DOCTYPE package [ <!ENTITY x "y"> ]><package xmlns="' .. NS .. '"><manifest><item id="a" href="c1.xhtml"/>'
+            .. '</manifest><spine><itemref idref="a"/></spine></package>'), "DOCTYPE with internal subset")
+        -- rootfile only as container > rootfiles > rootfile.
+        t.eq(Verify.rootfile('<container><rootfile full-path="c.opf"/></container>'), nil)
+        t.eq(Verify.rootfile('<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
+            .. '<rootfile full-path="OEBPS/c.opf"/></rootfiles></container>'), "OEBPS/c.opf")
+        -- Depth and element limits.
+        t.ok(not ok(string.rep("<a>", 100) .. string.rep("</a>", 100)), "depth bounded")
+        local saved = Verify.MAX_ELEMENTS
+        Verify.MAX_ELEMENTS = 50
+        t.ok(not ok('<package xmlns="' .. NS .. '"><manifest>' .. string.rep('<item id="z" href="c1.xhtml"/>', 60)
+            .. '</manifest><spine><itemref idref="z"/></spine></package>'), "element count bounded")
+        Verify.MAX_ELEMENTS = saved
+        -- Yields while walking many elements; a cancel stops the walk.
+        local yields = 0
+        Verify.walk(string.rep("<i/>", 10000), function() end, function() yields = yields + 1; return true end)
+        t.ok(yields >= 2, "walk yields: " .. yields)
+        local _, ce = Verify.walk(string.rep("<i/>", 10000), function() end, function() return false end)
+        t.eq(ce and ce.code, "CANCELLED")
+        -- TXT: megabytes of leading blank space are dropped as read, then the first content is judged.
+        write(tmp .. "/ws.txt", string.rep(" \n", 2 * 1024 * 1024) .. "第一章 正文开始了，这是一段很长的正文。")
+        t.ok(Verify.file(tmp .. "/ws.txt", "卷.txt"), "text after long blank space")
+        write(tmp .. "/wsh.txt", string.rep("\n", 3 * 1024 * 1024) .. "<html><head></head><body>x</body></html>")
+        t.ok(not Verify.file(tmp .. "/wsh.txt", "卷.txt"), "page after long blank space")
+    end)
+
     t.test("Verify: TXT keeps its type; pages, errors, binary and mismatched types are refused", function()
         write(tmp .. "/a.txt", "\239\187\191第一章\n正文\n")
         t.eq(assert(Verify.file(tmp .. "/a.txt", "卷一.txt", "text/plain")).format, "txt")

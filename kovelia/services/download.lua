@@ -16,6 +16,7 @@ local Packaging = require("kovelia.core.domain.packaging")
 local Hash = require("kovelia.core.infra.hash")
 local Errors = require("kovelia.core.domain.errors")
 local Identity = require("kovelia.domain.identity")
+local Library = require("kovelia.services.library")
 
 local Download = {}
 Download.__index = Download
@@ -76,7 +77,8 @@ end
 -- After an account change or a voided sign-in: callbacks of the run in progress are void.
 function Download:reset()
     self.epoch = self.epoch + 1
-    self.running, self.paused, self.halted, self.late_restarts = nil, false, false, 0
+    self:_release()
+    self.paused, self.halted, self.late_restarts = false, false, 0
     self:_disarm()
 end
 
@@ -141,7 +143,8 @@ end
 function Download:_save(ctx, job, err)
     local ok, e = ctx.store:saveJob(job)
     if not ok then
-        self.running, self.halted = nil, true
+        self:_release()
+        self.halted = true
         self.on_change(job, e)
         return false
     end
@@ -150,6 +153,16 @@ function Download:_save(ctx, job, err)
 end
 
 -- One timer for the queue: an earlier deadline replaces a later one.
+-- The run in progress ends: the files it held are released.
+function Download:_release()
+    local run = self.running
+    self.running = nil
+    if run then
+        for _, paths in ipairs(run.pins) do self.library:unpinFiles(paths) end
+        run.pins = {}
+    end
+end
+
 function Download:_later(delay)
     local due = self.clock() + delay
     if self._timer then
@@ -192,7 +205,7 @@ function Download:pump()
 end
 
 function Download:_start(ctx, job, book)
-    local run = {ctx = ctx, epoch = self.epoch, job = job}
+    local run = {ctx = ctx, epoch = self.epoch, job = job, pins = {}}
     self.running = run
     job.state, job.progress.retry_at = "running", nil
     if not self:_save(ctx, job) then return end
@@ -215,7 +228,7 @@ end
 -- cancellation arrived after the reconnect): continue shortly, a bounded number of times.
 function Download:_requeue(run)
     local job = run.job
-    self.running = nil
+    self:_release()
     job.state = "queued"
     if not self:_save(run.ctx, job) then return end
     if offline_now(self) then
@@ -230,7 +243,7 @@ end
 
 function Download:_finish(run, state, err)
     local job = run.job
-    self.running = nil
+    self:_release()
     self.late_restarts = 0
     job.state, job.error = state, err
     if not self:_save(run.ctx, job, err) then return end
@@ -240,10 +253,10 @@ end
 -- Ends the run on an error of a step that is not per chapter.
 function Download:_stop(run, err)
     local code = err and err.code
-    if code == "ACCOUNT_CHANGED" then self.running = nil; return end
+    if code == "ACCOUNT_CHANGED" then self:_release(); return end
     if lifecycle(err) then return self:_requeue(run) end
     -- Refused because the bus is shutting down: the job stays queued for the next session.
-    if code == "CANCELLED" then self.running = nil; return end
+    if code == "CANCELLED" then self:_release(); return end
     self:_finish(run, "failed", err)
 end
 
@@ -257,7 +270,7 @@ function Download:_wenkuFailed(run, err)
     job.progress.attempts = n
     local delay = err and err.retryable ~= false and Download.WENKU_RETRY[n]
     if not delay then return self:_finish(run, "failed", err) end
-    self.running = nil
+    self:_release()
     job.state, job.progress.retry_at = "queued", self.clock() + delay
     if not self:_save(run.ctx, job, err) then return end
     -- Other jobs due now run meanwhile; otherwise the timer waits for the first one due.
@@ -349,6 +362,7 @@ function Download:_run(run, book)
                 job.progress.failed[id] = nil
                 job.progress.done[id] = true
                 fetched[id] = f
+                run.pins[#run.pins + 1] = self.library:pinFiles(Library.filesOf(f))
             end
             if not self:_save(ctx, job) then return end
             next_chapter()

@@ -17,6 +17,13 @@ local function webp(w, h)
 end
 
 return function(t)
+    t.test("A GIF: size read from its header and decoded", function()
+        local gif = "GIF89a\1\0\1\0\128\0\0\0\0\0\255\255\255!\249\4\1\0\0\0\0,\0\0\0\0\1\0\1\0\0\2\2D\1\0;"
+        local w, h = ImageProbe.check(gif, "image/gif"); t.eq(w, 1); t.eq(h, 1)
+        local packed = CoverCodec.encode(gif, "image/gif")
+        t.ok(packed and packed.w >= 1, "decoded")
+    end)
+
     t.test("Cover size, format, animation and pixel limits are checked from the header", function()
         local cases = {
             {string.rep("x", 16 * 1024 * 1024 + 1), "image/png", "COVER_TOO_LARGE"},
@@ -24,6 +31,7 @@ return function(t)
             {png(4097, 4096), "image/png", "COVER_TOO_LARGE"},
             {png(1, 1), "image/jpeg", "COVER_FORMAT"},
             {"GIF89a\1\0\1\0", "image/gif", "COVER_FORMAT"},
+            {"GIF89a\160\15\160\15\128\0\0", "image/gif", "COVER_TOO_LARGE"},
             {(png(1, 1):gsub("IDAT", "acTL")), "image/png", "COVER_FORMAT"},
         }
         for _, case in ipairs(cases) do

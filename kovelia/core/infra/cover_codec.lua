@@ -134,6 +134,11 @@ local function render_gray(bytes, mime, tw, th, w, h)
         if not ok then error(scaled, 0) end
         return scaled
     end
+    -- MuPDF decodes the full raster (up to four channels) before scaling: a JPEG the gray DCT decoder
+    -- could not take goes there only within the full-raster limit of PNG.
+    if mime == "image/jpeg" and w and h and w * h > ImageProbe.FORMAT_PIXEL_LIMIT["image/png"] then
+        error("COVER_TOO_LARGE", 0)
+    end
     -- MuPDF yields premultiplied alpha.
     local image = Mupdf.renderImage(bytes, #bytes, tw, th)
     local ok, gray = pcall(ZstdBB.flattenToBB8, image, {premultiplied = true})
@@ -154,6 +159,7 @@ function CoverCodec.encode(bytes, mime, opts)
         return assert(ZstdBB.compressToString(gray))
     end)
     if gray then pcall(gray.free, gray) end
+    if not ok and packed == "COVER_TOO_LARGE" then return fail("COVER_TOO_LARGE") end
     if not ok or type(packed) ~= "table" or type(packed.bytes) ~= "string" then return fail("COVER_DECODE") end
     return {w = packed.w, h = packed.h, bb_type = packed.bb_type, stride = packed.stride,
         decoded_bytes = packed.decoded_bytes, bytes = packed.bytes}

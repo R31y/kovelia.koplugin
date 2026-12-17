@@ -50,7 +50,10 @@ function Kovelia.app()
             is_protected = Kovelia.isProtected,
             language_mirror = {
                 get = function() return G_reader_settings:readSetting("kovelia_language") end,
-                set = function(v) G_reader_settings:saveSetting("kovelia_language", {mode = v.mode, translators = v.translators}) end,
+                set = function(v)
+                    G_reader_settings:saveSetting("kovelia_language", {mode = v.mode, translators = v.translators})
+                    G_reader_settings:flush()
+                end,
             },
             data_dir = DataStorage:getDataDir() .. "/" .. Config.data_dir,
             source = Source.new{bus = bus},
@@ -81,23 +84,27 @@ function Kovelia.isProtected(path)
     if current == path then return true end
     local RP = require("kovelia.core.koreader.reader_port")
     if RP.isPending(path) or RP.isRequested(path) then return true end
+    -- The candidates KOReader's DocSettings:open restores from: the document's own .sdr directory (any
+    -- content: only KOReader creates it), metadata files and their backups in the docsettings and hash
+    -- folders, the legacy history file and its backup, the legacy .kpdfview.lua.
     local ok, has = pcall(function()
         local DocSettings = require("docsettings")
         if DocSettings:hasSidecarFile(path) then return true end
         local lfs = require("libs/libkoreader-lfs")
-        local dirs = {(path:gsub("%.[^./]+$", "")) .. ".sdr"}
-        for _, location in ipairs({"doc", "dir", "hash"}) do
+        local function exists(p) return lfs.attributes(p, "mode") ~= nil end
+        if exists(DocSettings:getSidecarDir(path, "doc")) then return true end
+        if exists((path:gsub("%.[^./]+$", "")) .. ".sdr") then return true end
+        for _, location in ipairs({"dir", "hash"}) do
             local d = DocSettings:getSidecarDir(path, location)
-            if d then dirs[#dirs + 1] = d end
-        end
-        for _, d in ipairs(dirs) do
-            if lfs.attributes(d, "mode") == "directory" then
+            if d and lfs.attributes(d, "mode") == "directory" then
                 for name in lfs.dir(d) do
                     if name:match("^metadata%..+%.lua") then return true end
                 end
             end
         end
-        return false
+        local history = DocSettings:getHistoryPath(path)
+        if history ~= "" and (exists(history) or exists(history .. ".old")) then return true end
+        return exists(path .. ".kpdfview.lua")
     end)
     return not ok or has == true
 end
