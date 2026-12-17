@@ -7,9 +7,14 @@ ImageProbe.SOURCE_LIMIT = 16 * 1024 * 1024
 -- memory: 16 Mi pixels covers 3500x3500 Novelpia PNGs and 2900x4215 WebPs (~80 MiB peak working
 -- memory for still WebP RGBA + BB8 before freeing) while rejecting decompression bombs.
 ImageProbe.PIXEL_LIMIT = 16 * 1024 * 1024
--- WebP holds the RGBA raster and the BB8 together: 8 Mi pixels is 32 + 8 MiB, inside the worker's
--- 64 MiB task peak on Paperwhite-class devices.
-ImageProbe.WEBP_PIXEL_LIMIT = 8 * 1024 * 1024
+-- Per format, by what the decoder holds at once, so a task stays inside the worker's 64 MiB peak on
+-- Paperwhite-class devices: PNG and GIF go through MuPDF's full RGBA pixmap (8 Mi pixels = 32 MiB plus
+-- the scaled copy); still WebP holds RGBA and BB8 together (32 + 8 MiB); JPEG decodes DCT-scaled to
+-- gray (about 1.7 bytes per source pixel for progressive files). Animated WebP (a second frame buffer
+-- in libwebp's animation decoder) is refused.
+ImageProbe.FORMAT_PIXEL_LIMIT = {["image/png"] = 8 * 1024 * 1024, ["image/gif"] = 8 * 1024 * 1024,
+    ["image/webp"] = 8 * 1024 * 1024, ["image/jpeg"] = 16 * 1024 * 1024}
+ImageProbe.WEBP_PIXEL_LIMIT = ImageProbe.FORMAT_PIXEL_LIMIT["image/webp"]
 ImageProbe.SIDE_LIMIT = 8192
 
 local function u16(s,p) local a,b=s:byte(p,p+1); return b and a*256+b or 0 end
@@ -71,7 +76,12 @@ function ImageProbe.check(bytes, mime)
     if w < 1 or h < 1 or w > ImageProbe.SIDE_LIMIT or h > ImageProbe.SIDE_LIMIT or w * h > ImageProbe.PIXEL_LIMIT then
         return nil, nil, "COVER_TOO_LARGE"
     end
-    if mime == "image/webp" and w * h > ImageProbe.WEBP_PIXEL_LIMIT then return nil, nil, "COVER_TOO_LARGE" end
+    local limit = ImageProbe.FORMAT_PIXEL_LIMIT[mime]
+    if limit and w * h > limit then return nil, nil, "COVER_TOO_LARGE" end
+    -- VP8X flags byte: bit 1 marks an animation.
+    if mime == "image/webp" and bytes:sub(13, 16) == "VP8X" and math.floor(bytes:byte(21) / 2) % 2 == 1 then
+        return nil, nil, "COVER_FORMAT"
+    end
     return w, h
 end
 

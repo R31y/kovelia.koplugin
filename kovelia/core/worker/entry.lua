@@ -86,6 +86,18 @@ local function lifecycle_error(code)
         lifecycle = true}
 end
 
+-- A recycling worker's bye must reach the parent (it carries requests_received): wait for the pipe,
+-- at most one second, or until the parent is gone.
+local flush_writer
+local function flush_bye()
+    local deadline = clock_now() + 1
+    flush_writer()
+    while writer:hasPending() and not shutdown_requested and clock_now() < deadline do
+        PosixIpc.poll({{fd = FD_OUT, events = PosixIpc.POLLOUT}}, 50)
+        flush_writer()
+    end
+end
+
 local function drain_pending_results()
     while pr_head <= pr_tail do
         local msg = pending_results[pr_head]
@@ -124,7 +136,7 @@ local function queue_frame(msg)
     return nil, err
 end
 
-local function flush_writer()
+flush_writer = function()
     drain_pending_results()
     if shutdown_requested then return false end
     if not writer:hasPending() then return true end
@@ -475,7 +487,7 @@ while not shutdown_requested do
             recycle_pause()
             queue_frame({kind = "bye", payload = {reason = "rss_recycle", rss_kb = rss, poll_wakeups = poll_wakeups,
                 requests_received = requests_received, hwm_kb = PosixIpc.readHwmKb()}})
-            flush_writer()
+            flush_bye()
             break
         end
         local anon = heap_baseline_kb and PosixIpc.readAnonKb()
@@ -483,13 +495,13 @@ while not shutdown_requested do
             recycle_pause()
             queue_frame({kind = "bye", payload = {reason = "heap_recycle", anon_kb = anon, baseline_kb = heap_baseline_kb,
                 poll_wakeups = poll_wakeups, requests_received = requests_received, hwm_kb = PosixIpc.readHwmKb()}})
-            flush_writer()
+            flush_bye()
             break
         end
         if now - last_activity >= idle_timeout_s then
             queue_frame({kind = "bye", payload = {reason = "idle", poll_wakeups = poll_wakeups,
                 requests_received = requests_received, hwm_kb = PosixIpc.readHwmKb()}})
-            flush_writer()
+            flush_bye()
             break
         end
     end

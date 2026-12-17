@@ -19,6 +19,9 @@ ReaderPort.CACHE_SIZE = 64
 
 local pending_open = {}
 local pending_seq = 0
+-- Requests belong to the account they were made in and only the latest one may switch the document.
+local account_epoch = 0
+local latest_open = 0
 
 local function ui_manager() return require("ui/uimanager") end
 
@@ -49,10 +52,11 @@ function ReaderPort:findPublication(file)
     end
     local hit = self._cache[file]
     if hit then return hit.pub end
-    -- A file opened through ReaderPort.open carries its record: no query (P10).
+    -- A file opened through ReaderPort.open carries its record: no query (P10). Only a record of this
+    -- store's account (its files live under the store's root).
     local pending = pending_open[file]
     local pub, e
-    if pending and pending.pub then
+    if pending and pending.pub and file:sub(1, #store.root + 1) == store.root .. "/" then
         pub = pending.pub
     else
         self.stats.lookups = self.stats.lookups + 1
@@ -73,7 +77,8 @@ end
 function ReaderPort.open(pub, target)
     target = target or {}
     pending_seq = pending_seq + 1
-    local id = pending_seq
+    local id, epoch = pending_seq, account_epoch
+    latest_open = id
     pending_open[pub.path] = {id = id, chapter_id = target.chapter_id, at_end = target.at_end, at_start = target.at_start,
         user = target.user, context = target.context, pub = pub}
     local function drop()
@@ -82,15 +87,23 @@ function ReaderPort.open(pub, target)
     end
     local ReaderUI = require("apps/reader/readerui")
     local current = ReaderUI.instance
+    -- At the deferred switch: still the latest request, of the same account, for the same reader.
+    local function still_wanted()
+        return id == latest_open and epoch == account_epoch and ReaderUI.instance == current and pending_open[pub.path] ~= nil
+            and pending_open[pub.path].id == id
+    end
     if current and current.document then
         if current.document.file == pub.path then
             -- Already open: the attach that consumes the pending target is the jump itself.
-            ui_manager():nextTick(function() current:handleEvent(require("ui/event"):new("KoveliaPendingTarget")) end)
-            return true
+            ui_manager():nextTick(function()
+                if not still_wanted() or current.document == nil or current.document.file ~= pub.path then return drop() end
+                current:handleEvent(require("ui/event"):new("KoveliaPendingTarget"))
+            end)
+            return id
         end
         -- Deferred so a page-turn event chain is never torn down underneath itself.
         ui_manager():nextTick(function()
-            if ReaderUI.instance ~= current then return drop() end
+            if not still_wanted() then return drop() end
             local ok = pcall(current.switchDocument, current, pub.path, true)
             if not ok then drop() end
         end)
@@ -104,6 +117,12 @@ function ReaderPort.isPending(path) return pending_open[path] ~= nil end
 
 function ReaderPort._pendingFor(path) return pending_open[path] end
 function ReaderPort.clearPending() pending_open = {} end
+
+-- Another account became current: every request made so far is void, deferred switches included.
+function ReaderPort.onAccountChanged()
+    account_epoch = account_epoch + 1
+    pending_open = {}
+end
 
 function ReaderPort:_cancel()
     for _, name in ipairs({"capture_timer", "stall_timer", "chapter_timer"}) do
@@ -162,19 +181,26 @@ function ReaderPort:attach(ui, pub)
     elseif not (self.context and self.context_book == pub.book_key) then self.context = nil end
     self.context_book = pub.book_key
     local gen = self.generation
-    self.capture_timer = function()
-        self.capture_timer = nil
-        if gen ~= self.generation or not ui.document then return end
+    local function baseline()
         self:_applyPending(ui)
         self.last_xpointer = self:_xpointer(ui)
         self.current_index = self.last_xpointer and self:_chapterIndex(ui, self.last_xpointer)
         self.ready = true
     end
-    -- The requested chapter is applied right after the ReaderReady dispatch (ReaderRolling has restored
-    -- KOReader's own position by then), before the first repaint: the first screen is the target.
-    if pending and type(ui.postReaderReadyCallback) == "table" then
+    self.capture_timer = function()
+        self.capture_timer = nil
+        if gen ~= self.generation or not ui.document or self.ready then return end
+        baseline()
+    end
+    -- Right after the ReaderReady dispatch (ReaderRolling has restored KOReader's own position by then)
+    -- and before the first repaint: the requested chapter is applied, so the first screen is the target,
+    -- and the position is the baseline at once (a page turn on the first screen counts). The delayed
+    -- capture is only for a reader without post-ReaderReady callbacks.
+    if type(ui.postReaderReadyCallback) == "table" then
         ui:registerPostReaderReadyCallback(function()
-            if gen == self.generation and ui.document then self:_applyPending(ui) end
+            if gen ~= self.generation or not ui.document or self.ready then return end
+            baseline()
+            if self.capture_timer then self.unschedule(self.capture_timer); self.capture_timer = nil end
         end)
     end
     self.schedule(ReaderPort.CAPTURE_DELAY, self.capture_timer)
@@ -314,22 +340,27 @@ function ReaderPort:moved(ui)
     return true
 end
 
--- The position right now, also when the last page turn's capture has not run yet.
+-- The position right now, also when the last page turn's capture has not run yet. Returns true when
+-- that position is in another chapter than the one recorded.
 function ReaderPort:_settle()
     local ui = self.ui
     local xp = ui and ui.document and self:_xpointer(ui)
-    if not xp or xp == self.last_xpointer then return end
+    if not xp or xp == self.last_xpointer then return false end
     self.last_xpointer = xp
     self.checkpoint:moved(self.clock())
     local index = self:_chapterIndex(ui, xp)
-    if index then self.current_index = index end
+    if index and index ~= self.current_index then
+        self.current_index = index
+        return true
+    end
+    return false
 end
 
 function ReaderPort:suspend()
     if self.publication and self.ready then
-        self:_settle()
-        -- A chapter entered less than chapter_dwell ago is entered again after the wake-up.
-        if self.chapter_timer then self._chapter_pending = self.current_index end
+        local crossed = self:_settle()
+        -- A chapter entered less than chapter_dwell ago (or just now) is entered again after the wake-up.
+        if crossed or self.chapter_timer then self._chapter_pending = self.current_index end
         if self.checkpoint:isDirty() then self:_write("suspend") end
     end
     self:_cancel()
@@ -342,7 +373,7 @@ function ReaderPort:resume()
     self.suspended = false
     self.generation = self.generation + 1
     if self.ready then
-        self:_settle()
+        if self:_settle() then self._chapter_pending = self.current_index end
         if self._chapter_pending then
             self:_armChapter(self.ui, self._chapter_pending)
             self._chapter_pending = nil

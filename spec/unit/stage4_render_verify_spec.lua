@@ -33,7 +33,9 @@ local function raw_zip(members)
         .. u32(offset) .. u16(0)
 end
 local CONTAINER = '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="c.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
-local OPF = '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata/><manifest/><spine></spine></package>'
+local OPF = '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata/><manifest>'
+    .. '<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>'
+local CHAPTER = {name = "c1.xhtml", data = "<html><body><p>正文</p></body></html>"}
 
 return function(t)
     mkdirs(tmp)
@@ -58,10 +60,14 @@ return function(t)
         local none = {paragraphs = {"原文"}, translations = {}}
         local _, e = Render.select(none, {mode = "zh", translators = {"sakura"}})
         t.eq(e.code, "NO_CHAPTER_TRANSLATION"); t.eq(e.message, "本话没有所选译源的译文")
-        local orig = assert(Render.select(none, {mode = "zh", translators = {"sakura"}}, true))
+        local Language = require("kovelia.domain.language")
+        local ja = assert(Language.original("web"))
+        t.eq(ja.mode, "ja"); t.eq(#ja.translators, 0)
+        t.eq(ja.key, Language.effective({mode = "ja", translators = {"sakura"}}, "web").key, "same key as a saved ja setting")
+        t.eq(Language.original("wenku"), nil)
+        local orig = assert(Render.select(none, ja))
         t.ok(orig.original_only)
-        t.ok(not Render.xhtml(orig, "zh", {}):find("保留原文", 1, true), "no partial notice when reading the original")
-        t.ok(Render.select(none, {mode = "ja", translators = {}}))
+        t.ok(not Render.xhtml(orig, "ja", {}):find("保留原文", 1, true), "no partial notice when reading the original")
     end)
 
     t.test("Render: bilingual orders, escaping, images and placeholders", function()
@@ -85,7 +91,7 @@ return function(t)
         local i = data:find("<p>正文</p>", 1, true)
         write(tmp .. "/crc.epub", data:sub(1, i - 1) .. "X" .. data:sub(i + 1))
         local _, e = Verify.file(tmp .. "/crc.epub", "v.epub"); t.eq(e.code, "INVALID_FILE")
-        local base = {{name = "mimetype", data = "application/epub+zip"}, {name = "META-INF/container.xml", data = CONTAINER}}
+        local base = {{name = "mimetype", data = "application/epub+zip"}, {name = "META-INF/container.xml", data = CONTAINER}, CHAPTER}
         local function with(extra)
             local m = {}
             for _, x in ipairs(base) do m[#m + 1] = x end
@@ -100,6 +106,24 @@ return function(t)
         t.ok(not Verify.file(tmp .. "/abs.epub", "v.epub"))
         write(tmp .. "/nospine.epub", with({{name = "c.opf", data = "<package></package>"}}))
         _, e = Verify.file(tmp .. "/nospine.epub", "v.epub"); t.eq(e.message, "EPUB 缺少可读的书籍目录")
+        -- Structure the reader needs: a non-empty spine, each itemref naming a manifest item that exists.
+        local function opf(manifest, spine)
+            return '<package xmlns="http://www.idpf.org/2007/opf"><manifest>' .. manifest .. '</manifest><spine>' .. spine .. '</spine></package>'
+        end
+        local cases = {
+            {opf('<item id="c1" href="c1.xhtml"/>', ''), "empty spine"},
+            {opf('<item id="c1" href="c1.xhtml"/>', '<itemref idref="c9"/>'), "itemref without a manifest item"},
+            {opf('<item id="c1" href="missing.xhtml"/>', '<itemref idref="c1"/>'), "manifest item without a member"},
+            {opf('<item id="c1" href="../c1.xhtml"/>', '<itemref idref="c1"/>'), "href outside the archive"},
+            {'<package xmlns="http://www.idpf.org/2007/opf"><manifest><item id="c1" href="c1.xhtml"/></manifest></package><spine><itemref idref="c1"/></spine>', "spine outside the package"},
+        }
+        for n, c in ipairs(cases) do
+            write(tmp .. "/s" .. n .. ".epub", with({{name = "c.opf", data = c[1]}}))
+            _, e = Verify.file(tmp .. "/s" .. n .. ".epub", "v.epub")
+            t.eq(e and e.message, "EPUB 缺少可读的书籍目录", c[2])
+        end
+        write(tmp .. "/pct.epub", with({{name = "c.opf", data = opf('<item id="c1" href="./c%31.xhtml#top"/>', '<itemref idref="c1"/>')}}))
+        t.ok(Verify.file(tmp .. "/pct.epub", "v.epub"), "relative and percent-encoded hrefs resolve")
         write(tmp .. "/badcrc.epub", with({{name = "c.opf", data = OPF, crc = 12345}}))
         t.ok(not Verify.file(tmp .. "/badcrc.epub", "v.epub"))
         local saved = Verify.MAX_EXPANDED_BYTES
@@ -115,7 +139,7 @@ return function(t)
     t.test("Verify: elements only in comments do not count; metadata is bounded in total; large members yield", function()
         local base = {{name = "mimetype", data = "application/epub+zip"}}
         local function epub(container, opfs)
-            local m = {base[1], {name = "META-INF/container.xml", data = container}}
+            local m = {base[1], {name = "META-INF/container.xml", data = container}, CHAPTER}
             for _, o in ipairs(opfs) do m[#m + 1] = o end
             return raw_zip(m)
         end
@@ -127,8 +151,19 @@ return function(t)
         write(tmp .. "/c3.epub", epub(CONTAINER, {{name = "c.opf", data = '<package xmlns="urn:other"><spine/></package>'}}))
         t.ok(not Verify.file(tmp .. "/c3.epub", "v.epub"), "package outside the OPF namespace")
         write(tmp .. "/c4.epub", epub(CONTAINER, {{name = "c.opf",
-            data = '<opf:package xmlns:opf="http://www.idpf.org/2007/opf"><opf:spine/></opf:package>'}}))
+            data = '<opf:package xmlns:opf="http://www.idpf.org/2007/opf"><opf:manifest><opf:item id="a" href="c1.xhtml"/>'
+                .. '</opf:manifest><opf:spine><opf:itemref idref="a"/></opf:spine></opf:package>'}}))
         t.ok(Verify.file(tmp .. "/c4.epub", "v.epub"), "prefixed OPF elements")
+        write(tmp .. "/c5.epub", epub(CONTAINER:gsub("<rootfile ", "<notrootfile "), {{name = "c.opf", data = OPF}}))
+        t.ok(not Verify.file(tmp .. "/c5.epub", "v.epub"), "notrootfile is not a rootfile")
+        local paths = {}
+        for i = 1, 30 do paths[i] = {name = string.rep("d", 200) .. "/" .. i, data = "x"} end
+        local saved_paths = Verify.MAX_PATHS_TOTAL
+        Verify.MAX_PATHS_TOTAL = 4000
+        write(tmp .. "/paths.epub", epub(CONTAINER, {{name = "c.opf", data = OPF}, unpack(paths)}))
+        local _, pe = Verify.file(tmp .. "/paths.epub", "v.epub")
+        Verify.MAX_PATHS_TOTAL = saved_paths
+        t.eq(pe and pe.message, "EPUB 包含无效路径或异常文件", "member path bytes are bounded in total")
         local opfs = {{name = "c.opf", data = OPF}}
         for i = 1, 4 do opfs[#opfs + 1] = {name = "x" .. i .. ".opf", data = string.rep("x", 3000)} end
         write(tmp .. "/meta.epub", epub(CONTAINER, opfs))
@@ -156,6 +191,8 @@ return function(t)
         t.ok(not Verify.file(tmp .. "/a.txt", "卷一.epub"), "a TXT body for an EPUB volume")
         write(tmp .. "/late.txt", string.rep("正文。\n", 2000) .. "\1")
         t.ok(not Verify.file(tmp .. "/late.txt", "卷一.txt"), "a control byte after the first 4096 bytes")
+        write(tmp .. "/lead.txt", string.rep(" ", 5000) .. "<!DOCTYPE html><html>")
+        t.ok(not Verify.file(tmp .. "/lead.txt", "卷一.txt"), "a page after leading blank space")
         write(tmp .. "/e.txt", "")
         t.ok(not Verify.file(tmp .. "/e.txt", "卷一.txt"))
     end)

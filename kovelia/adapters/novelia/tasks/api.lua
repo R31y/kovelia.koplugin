@@ -21,7 +21,9 @@ local function decode_json(raw)
 end
 
 local function server_error(err, route)
-    local out = {code = err.code, message = err.message, retryable = err.retryable == true, status = err.status}
+    -- lifecycle: cancelled by suspend, network loss or account change (not a failed connection).
+    local out = {code = err.code, message = err.message, retryable = err.retryable == true, status = err.status,
+        lifecycle = err.lifecycle}
     -- Upstream reasons are plain Chinese text ("小说不存在", "收藏夹最多只能创建20个"). Answers of the
     -- authentication host are not shown: they may echo the submitted credentials.
     local reason = type(err.body) == "string" and err.body:match("^%s*(.-)%s*$") or ""

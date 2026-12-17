@@ -21,10 +21,11 @@ Bus.__index = Bus
 
 local INTERACTIVE_STEPS = {0.10, 0.25, 0.50}
 local BACKGROUND_STEPS = {0.50, 1.00}
--- First looks after a foreground submission, 30 ms and 60 ms after it (delays between looks): short
--- jobs (a chapter, its illustrations) are often done by then. At most two extra wake-ups per job; the
--- pace afterwards stays INTERACTIVE_STEPS.
-local FOREGROUND_EARLY = {0.03, 0.03}
+-- First looks after a foreground submission, at these times after it: short jobs (a chapter, its
+-- illustrations) are often done by then. Deadlines, not counts: a poll for another reason in between
+-- does not use one up. They apply only while a foreground job is in flight; the pace afterwards stays
+-- INTERACTIVE_STEPS.
+local FOREGROUND_EARLY = {0.03, 0.06}
 local DEFAULT_MAX_IN_FLIGHT = 32
 local bus_instance_seq = 0
 
@@ -209,7 +210,7 @@ function Bus:_stopTimer()
         self._poll_timer = nil
     end
     -- Early looks belong to the jobs that started them; a later background batch starts plain.
-    self._poll_early = nil
+    self._early_at = nil
 end
 
 function Bus:_hasInteractiveInFlight()
@@ -234,10 +235,23 @@ function Bus:_schedulePoll(reset_backoff)
         self:_stopTimer()
         return
     end
-    if reset_backoff then self._poll_step, self._poll_early = 1, 1 end
-    local steps = self:_hasInteractiveInFlight() and INTERACTIVE_STEPS or BACKGROUND_STEPS
-    local delay = self._poll_early and FOREGROUND_EARLY[self._poll_early] or steps[math.min(self._poll_step, #steps)]
     local now = monotonic()
+    if reset_backoff then
+        self._poll_step = 1
+        self._early_at = {}
+        for i, t in ipairs(FOREGROUND_EARLY) do self._early_at[i] = now + t end
+    end
+    local interactive = self:_hasInteractiveInFlight()
+    local steps = interactive and INTERACTIVE_STEPS or BACKGROUND_STEPS
+    local delay
+    if self._early_at and interactive then
+        while self._early_at[1] and self._early_at[1] <= now + 0.001 do table.remove(self._early_at, 1) end
+        if self._early_at[1] then delay = self._early_at[1] - now end
+    end
+    if not delay then
+        self._early_at = nil
+        delay = steps[math.min(self._poll_step, #steps)]
+    end
     if self._poll_timer then
         -- A new foreground job must not wait behind a long background poll interval.
         if not reset_backoff or (self._poll_due or 0) <= now + delay then return end
@@ -550,10 +564,14 @@ function Bus:_checkAdmission(opts)
         return fail("CANCELLED", "后台进程正在关闭")
     end
     if self._suspended then
-        return fail("SUSPENDED", "设备休眠中，已暂停网络操作", true)
+        local _, e = fail("SUSPENDED", "设备休眠中，已暂停网络操作", true)
+        e.lifecycle = true
+        return nil, e
     end
     if self._network_down and opts.requires_network ~= false then
-        return fail("NETWORK_OFFLINE", "网络已断线", true)
+        local _, e = fail("NETWORK_OFFLINE", "网络已断线", true)
+        e.lifecycle = true
+        return nil, e
     end
     if self._in_flight >= self._max_in_flight then
         return fail("IPC_BACKPRESSURE", "后台任务已达上限，请稍候", true)
@@ -561,8 +579,26 @@ function Bus:_checkAdmission(opts)
     return true
 end
 
+function Bus:sessionGeneration() return self._session_gen end
+
+-- The request is refused when the session or the bus changed since the caller decided to send it:
+-- opts.expected_gen (the caller's session generation), and the generation and shutdown sequence at
+-- entry, checked again after _ensureStarted (which may settle receipts, a sign-in among them).
+function Bus:_stale(gen, seq, expected)
+    if self._shutting_down or seq ~= self._shutdown_seq then return {code = "CANCELLED", message = "后台进程已关闭", retryable = false} end
+    if gen ~= self._session_gen or (expected ~= nil and expected ~= self._session_gen) then
+        return {code = "ACCOUNT_CHANGED", message = "账号已切换", retryable = false}
+    end
+end
+
 function Bus:submit(op, payload, opts, on_done, on_progress)
     opts = opts or {}
+    local entry_gen, entry_seq = self._session_gen, self._shutdown_seq
+    local stale = self:_stale(entry_gen, entry_seq, opts.expected_gen)
+    if stale then
+        if on_done then on_done(nil, stale) end
+        return nil, stale
+    end
     local adm_ok, adm_err = self:_checkAdmission(opts)
     if not adm_ok then
         if on_done then on_done(nil, adm_err) end
@@ -575,6 +611,11 @@ function Bus:submit(op, payload, opts, on_done, on_progress)
         return nil, se
     end
 
+    stale = self:_stale(entry_gen, entry_seq, opts.expected_gen)
+    if stale then
+        if on_done then on_done(nil, stale) end
+        return nil, stale
+    end
     adm_ok, adm_err = self:_checkAdmission(opts)
     if not adm_ok then
         if on_done then on_done(nil, adm_err) end
@@ -598,6 +639,8 @@ function Bus:submit(op, payload, opts, on_done, on_progress)
         -- The user is waiting for this job: its result is collected at the foreground pace, while the
         -- worker still runs it in its own lane and slot.
         foreground = opts.foreground == true,
+        shutdown_seq = entry_seq,
+        requires_network = opts.requires_network,
     }
     local ok, err = self:_sendReq(job_id, job)
     if not ok then
@@ -640,17 +683,20 @@ function Bus:_takeUnreceived(bye, epoch)
     if #list == 0 then return nil end
     table.sort(list, function(a, b) return a.job.sent < b.job.sent end)
     Telemetry.count("worker_resubmits", #list)
+    -- Each job is either sent to the new worker or settled with the reason it cannot be: exactly once.
     return {fn = function()
         for _, item in ipairs(list) do
             local job = item.job
-            local ok, err
-            if job.gen ~= self._session_gen then
-                ok, err = nil, {code = "ACCOUNT_CHANGED", message = "账号已切换", retryable = false}
-            else
+            local admission = {requires_network = job.requires_network}
+            local err = self:_stale(job.gen, job.shutdown_seq)
+            if not err then local ok, e = self:_checkAdmission(admission); if not ok then err = e end end
+            if not err then
                 local started, se = self:_ensureStarted()
-                if started then ok, err = self:_sendReq(item.id, job) else ok, err = nil, se end
+                if not started then err = se end
             end
-            if not ok and job.on_done then pcall(job.on_done, nil, err, {}) end
+            if not err then err = self:_stale(job.gen, job.shutdown_seq) end
+            if not err then local ok, e = self:_sendReq(item.id, job); if not ok then err = e end end
+            if err and job.on_done then pcall(job.on_done, nil, err, {}) end
         end
     end}
 end
@@ -1030,9 +1076,12 @@ end
 function Bus:_drainAndTeardown(expected_epoch, fail_code, fail_msg, retryable, kill_child)
     local out_cbs = {}
     if self:isRunning() and self._epoch == expected_epoch then
-        self:_readAvailableFrames(expected_epoch, out_cbs, true)
+        local _, disconnect = self:_readAvailableFrames(expected_epoch, out_cbs, true)
+        -- A worker that said bye before the write failed: what it never read moves to the next one.
+        local resubmit = disconnect == "bye" and self:_takeUnreceived(self._last_bye, expected_epoch) or nil
         local td_cbs = self:_teardownDetached(fail_code, fail_msg, retryable, kill_child)
         for i = 1, #td_cbs do out_cbs[#out_cbs + 1] = td_cbs[i] end
+        if resubmit then out_cbs[#out_cbs + 1] = resubmit end
     end
     return out_cbs
 end
@@ -1059,10 +1108,14 @@ function Bus:_pollOnce()
             return PosixIpc.writeNonBlocking(self._write_fd, slice)
         end)
         if not fres then
-            -- Drain completely (retrying EINTR, full drain budget) before declaring teardown!
-            self:_readAvailableFrames(poll_epoch, deferred_cbs, true)
-            disconnect = "write_err"
-            kill_child = true
+            -- Drain completely (retrying EINTR, full drain budget) before declaring teardown! A bye read
+            -- here still hands the unread requests over.
+            local _, late = self:_readAvailableFrames(poll_epoch, deferred_cbs, true)
+            if late == "bye" then
+                disconnect, kill_child = "bye", false
+            else
+                disconnect, kill_child = "write_err", true
+            end
         end
     end
 
@@ -1078,12 +1131,10 @@ function Bus:_pollOnce()
     -- 4. Update adaptive timer state before running callbacks.
     if self:isRunning() and self._epoch == poll_epoch then
         if self:_needsPoll() then
-            -- The early foreground looks do not count as backoff steps.
-            -- A frame of another job (or the hello) does not end the early looks of a foreground one.
-            if received_any then self._poll_step = 1 end
-            if self._poll_early then
-                self._poll_early = self._poll_early < #FOREGROUND_EARLY and self._poll_early + 1 or nil
-            elseif not received_any then
+            -- Early foreground looks do not count as backoff steps.
+            if received_any then
+                self._poll_step = 1
+            elseif not self._early_at then
                 self._poll_step = self._poll_step + 1
             end
             self:_schedulePoll(false)

@@ -25,12 +25,16 @@ Application.__index = Application
 -- opts: data_dir, source (DataSource), bus (WorkerBus), scheduler {schedule, cancel}, clock,
 -- is_offline (function -> bool), screen {w, h}, is_protected (function(path) -> bool; default: a sidecar),
 -- mem_mib (device memory: packaging budget), cover_memory (bytes of the image memory LRU),
--- cover_slots, cover_key (URL -> key; tests only)
+-- cover_slots, cover_key (URL -> key; tests only), language_mirror ({get, set}: the language settings
+-- kept in memory by KOReader's own settings, so a cold start does not query GlobalDB for them),
+-- start_delay (seconds before queued work resumes after start-up; default 2)
+Application.START_DELAY = 2
+
 function Application.new(opts)
     assert(type(opts.data_dir) == "string" and #opts.data_dir > 0, "Application needs a data directory")
     DataSource.validate(opts.source)
     local self = setmetatable({data_dir = opts.data_dir:gsub("/+$", ""), source = opts.source, bus = opts.bus,
-        clock = opts.clock or os.time}, Application)
+        clock = opts.clock or os.time, started_at = os.time(), mirror = opts.language_mirror, recovered = {}}, Application)
     local secrets_dir = self.data_dir .. "/session"
     self.secrets = Store.new{root = secrets_dir}
     assert(self.secrets:mkdir(secrets_dir))
@@ -39,41 +43,73 @@ function Application.new(opts)
         open = function() return GlobalDB.open(self.data_dir .. "/global.sqlite3", {clock = self.clock}) end}
     self.session = Session.new{secrets = self.secrets, source = self.source, bus = self.bus, clock = self.clock}
     local function current() return self:account() end
+    -- Sync is the only reader of the outbox: the restart recovery of in-flight intents runs before its
+    -- first use, not while a book opens (P10).
+    local function recovered() return self:_recoveredAccount() end
     self.catalog = Catalog.new{source = self.source, session = self.session, account = current, clock = self.clock,
         on_web_detail = function(ref, detail) self.sync:observeDetail(ref, detail) end}
-    self.sync = Sync.new{source = self.source, session = self.session, catalog = self.catalog, account = current,
+    self.sync = Sync.new{source = self.source, session = self.session, catalog = self.catalog, account = recovered,
         clock = self.clock, scheduler = opts.scheduler, is_offline = opts.is_offline}
     self.search = Search.new{catalog = self.catalog, account = current}
-    self.library = Library.new{is_protected = opts.is_protected or Library.hasSidecar}
+    -- Fragments running operations still need: chapters being opened or packed alone, and every
+    -- chapter of a queued or running download under its fixed profile.
+    self.library = Library.new{is_protected = opts.is_protected or Library.hasSidecar, active = function(store)
+        local set = {}
+        for k in pairs(self.reading.inflight) do set[k] = true end
+        local jobs = store:listJobs()
+        if not jobs then return nil end
+        for _, job in ipairs(jobs) do
+            local spec = job.spec or {}
+            if (job.state == "queued" or job.state == "running") and spec.profile and spec.chapter_ids then
+                for _, id in ipairs(spec.chapter_ids) do set[Library.fragmentKey(job.book_key, id, spec.profile.key)] = true end
+            end
+        end
+        return set
+    end}
     self.reading = Reading.new{bus = self.bus, library = self.library, account = current, session = self.session,
         screen = opts.screen, settings = function() return self:languageSettings() end}
     local scheduler = opts.scheduler or {}
     self.download = Download.new{reading = self.reading, library = self.library, bus = self.bus, mem_mib = opts.mem_mib,
-        clock = self.clock, schedule = scheduler.schedule, load_book = function(key, done) self:cachedBook(key, done) end}
+        clock = self.clock, schedule = scheduler.schedule}
     self.account_listeners = {}
     self.covers = Covers.new{store = function() return self.global end, bus = self.bus, schedule = scheduler.schedule,
         unschedule = scheduler.cancel, memory_budget = opts.cover_memory, max_in_flight = opts.cover_slots,
         key_of = opts.cover_key}
-    -- Read once: the reader menu and every chapter open consult it without a query (P10).
-    self._language = Language.settings(self.global:getPref("language"))
-    self.session:onChange(function() self:_switchAccount() end)
-    self:_switchAccount()
+    -- Read once: the reader menu and every chapter open consult it without a query (P10). The mirror
+    -- in KOReader's settings answers a cold start; GlobalDB only the first start after an install.
+    local mirrored = self.mirror and self.mirror.get()
+    if Language.validate(mirrored) then
+        self._language = Language.settings(mirrored)
+    else
+        self._language = Language.settings(self.global:getPref("language"))
+        if self.mirror then self.mirror.set(self._language) end
+    end
+    self.scheduler = opts.scheduler or {}
+    self.start_delay = opts.start_delay or Application.START_DELAY
+    self.session:onChange(function(_, _, reason)
+        if reason == "reverted" then return self:_resumeWork() end
+        self:_switchAccount()
+    end)
+    self:_switchAccount(true)
     return self
+end
+
+-- The current store once its outbox was recovered after the restart (once per store).
+function Application:_recoveredAccount()
+    local store, e = self.current, self.account_error
+    if not store then return nil, e end
+    if not self.recovered[store] then
+        -- Nothing can be in flight after a restart; interrupted writes become uncertain.
+        local ok, re = store:recoverInFlight()
+        if not ok then return nil, re end
+        self.recovered[store] = true
+    end
+    return store
 end
 
 -- fn() after every account change (sign-in, sign-out, another account, a sign-in being verified).
 function Application:onAccountChange(fn)
     self.account_listeners[#self.account_listeners + 1] = fn
-end
-
--- A work's data from the current account's cache only (no network): resuming queued downloads.
-function Application:cachedBook(book_key, done)
-    local ref = Identity.fromKey(book_key)
-    if not ref then return done(nil) end
-    if ref.kind == "wenku" then
-        return self.catalog:wenkuDetail({novel_id = ref.novel_id}, done, {max_age = math.huge, cache_only = true})
-    end
-    self.catalog:webDetail({provider_id = ref.provider_id, novel_id = ref.novel_id}, done, {max_age = math.huge, cache_only = true})
 end
 
 function Application:accountPath(key)
@@ -84,14 +120,32 @@ function Application:_openAccount(key)
     local store = SqlStore.new{root = self.data_dir .. "/accounts/" .. key, methods = AccountDB.STORE_METHODS,
         generation_methods = AccountDB.GENERATION_METHODS,
         open = function() return AccountDB.open(self:accountPath(key), {account_key = key, clock = self.clock}) end}
-    -- Nothing can be in flight after a restart; interrupted writes become uncertain.
-    local ok, e = store:recoverInFlight()
-    if not ok then return nil, e end
+    -- Pack manifests of a process that ended before its pack returned (named by their write time;
+    -- this process's own are never older than its start).
+    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not ok_lfs then lfs = require("lfs") end
+    local tmp = self.data_dir .. "/accounts/" .. key .. "/tmp"
+    if lfs.attributes(tmp, "mode") == "directory" then
+        for name in lfs.dir(tmp) do
+            local t = tonumber(name:match("^pack%-(%d+)%-%d+%.json$"))
+            if t and t < self.started_at then os.remove(tmp .. "/" .. name) end
+        end
+    end
     return store
 end
 
-function Application:_switchAccount()
+-- A failed sign-in: the account stays, but operations started before the attempt were voided by it.
+function Application:_resumeWork()
+    self.reading:reset()
+    self.download:reset()
+    if self.current and not self.session:isVerifying() then self.download:pump() end
+end
+
+-- initial: called from new(). Resuming queued downloads and sync then waits start_delay, so opening a
+-- book from KOReader's history costs no query beyond its own lookup.
+function Application:_switchAccount(initial)
     local key = self.session:accountKey()
+    local previous = self.current
     if not (self.current and self.current_key == key) then
         if self.current then self.current:retire() end
         self.current, self.current_key, self.account_error = nil, key, nil
@@ -102,10 +156,25 @@ function Application:_switchAccount()
     -- results are void, the reader stops writing positions for it.
     self.reading:reset()
     self.download:reset()
-    for _, fn in ipairs(self.account_listeners) do fn() end
+    -- The open document belongs to another account only when the store changed (not on a re-sign-in).
+    if self.current ~= previous then
+        for _, fn in ipairs(self.account_listeners) do fn() end
+    end
+    if initial and self.scheduler.schedule then
+        local store = self.current
+        self.scheduler.schedule(self.start_delay, function()
+            if self.current == store and store then self:_afterSwitch() end
+        end)
+        return
+    end
+    self:_afterSwitch()
+end
+
+function Application:_afterSwitch()
     if self.current and not self.session:isVerifying() then self.download:pump() end
     -- A new sign-in (also to the same account) releases intents that were waiting for it.
-    if self.current and self.session:isSignedIn() then self.current:wakeAuthWaits() end
+    local store = self:_recoveredAccount()
+    if store and self.session:isSignedIn() then store:wakeAuthWaits() end
     self.sync:resetNetworkSession()
     self.sync:flush()
 end
@@ -126,6 +195,7 @@ function Application:setLanguageSettings(settings)
     local saved, se = self.global:setPref("language", value)
     if not saved then return nil, se end
     self._language = Language.settings(value)
+    if self.mirror then self.mirror.set(self._language) end
     return true
 end
 

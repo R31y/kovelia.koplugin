@@ -78,14 +78,26 @@ def small_epub():
     with zipfile.ZipFile(buf, "w") as z:
         z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip")
         z.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
-        z.writestr("OEBPS/content.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata/><manifest/><spine></spine></package>', zipfile.ZIP_DEFLATED)
-        z.writestr("OEBPS/c1.xhtml", "<html><body><p>文库正文</p></body></html>" * 200)
+        z.writestr("OEBPS/stored.txt", "STORED-MEMBER " * 50)
+        z.writestr("OEBPS/content.opf", '<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" '
+                   'version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                   '<dc:identifier id="id">kovelia-test-wenku</dc:identifier><dc:title>文库卷</dc:title><dc:language>zh-CN</dc:language>'
+                   '<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta></metadata><manifest>'
+                   '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+                   '<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>'
+                   '<item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                   '<spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>', zipfile.ZIP_DEFLATED)
+        head = '<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>%s</title></head><body>%s</body></html>'
+        z.writestr("OEBPS/nav.xhtml", head % ("目录", '<nav epub:type="toc"><ol><li><a href="c1.xhtml">第一章</a></li><li><a href="c2.xhtml">第二章</a></li></ol></nav>'), zipfile.ZIP_DEFLATED)
+        for n in (1, 2):
+            body = "<h1>第%d章</h1>" % n + "".join("<p>文库正文 第%d章 第%d段。</p>" % (n, i) for i in range(1, 121))
+            z.writestr("OEBPS/c%d.xhtml" % n, head % ("第%d章" % n, body), zipfile.ZIP_DEFLATED)
     return buf.getvalue()
 
 
 def tampered(data):
-    i = data.find(b"OEBPS/c1.xhtml")
-    i = data.find(b"<html>", i)
+    # One stored (uncompressed) byte changed is a CRC mismatch: the data member is stored.
+    i = data.find(b"STORED-MEMBER")
     return data[:i] + b"X" + data[i + 1:] if i > 0 else data
 
 

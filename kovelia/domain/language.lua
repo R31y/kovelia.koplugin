@@ -92,6 +92,15 @@ function Language.effective(settings, kind, available)
     }
 end
 
+-- The Japanese original of a web work as its own profile, whatever the saved settings are (the reader
+-- chose it for one chapter without a translation). Wenku volumes have no Japanese download.
+function Language.original(kind)
+    if kind == "wenku" then return nil, Errors.new("WENKU_JA_UNSUPPORTED", "文库不提供日文原文下载") end
+    assert(KINDS[kind], "Unknown novel kind")
+    return {kind = kind, mode = "ja", translators = {}, renderer = Language.RENDERER, protocol_mode = PROTOCOL_MODE.ja,
+        key = Language.key(kind, "ja", {}, Language.RENDERER)}
+end
+
 -- Set of translators with at least one translated chapter, from web list/detail counters.
 function Language.availableFromCounts(dto)
     local out = {}

@@ -188,8 +188,9 @@ local scenario = function()
     local _, nt = job("chapter", chapter("untranslated", zh))
     assert(nt and nt.code == "NO_CHAPTER_TRANSLATION" and nt.message == "本话没有所选译源的译文", "no silent source switch")
     local co, ko = keeper("original")
-    assert(job("chapter", chapter("untranslated", zh, {allow_original = true}), ko))
-    assert(co.value.original_only and slurp(co.chapter.path):find("<p>原文だけ</p>", 1, true))
+    local original = assert(Language.original("web"))
+    assert(job("chapter", chapter("untranslated", original), ko))
+    assert(co.value.original_only and co.value.profile_key == original.key and slurp(co.chapter.path):find("<p>原文だけ</p>", 1, true))
     print("PASS chapter: zh, bilingual, partial translation keeps originals, no translation refused, original on request")
 
     -- 2. E6: ten illustrations, one larger than the screen (scaled), one missing (placeholder).
@@ -254,7 +255,7 @@ local scenario = function()
         return v, e, staged_left, dt
     end
     local ev, _, left = volume("第一卷.epub")
-    assert(ev and ev.format == "epub" and ev.members == 4 and left == "file" and ev.filename == "zh.Ys.第一卷.epub")
+    assert(ev and ev.format == "epub" and ev.members == 7 and left == "file" and ev.filename == "zh.Ys.第一卷.epub")
     local tv = assert(volume("第二卷.txt"))
     assert(tv.format == "txt")
     local _, bad = volume("tampered.epub")

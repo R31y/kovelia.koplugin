@@ -1,9 +1,11 @@
 -- Wenku volume verification after download (ARCHITECTURE 8, 3.6): the file was hashed while it
 -- streamed in; this is the one read-back pass. EPUB: libarchive walks every member and checks its CRC
--- without extracting (member count, per-member and total expanded size checked while reading, safe
--- paths, regular files only, mimetype, container and OPF elements with the OPF namespace and a spine);
--- metadata kept in memory is bounded in total. TXT keeps its type; the whole file must be text (no web
--- page, error payload or binary data). Both yield every 256 KiB read.
+-- without extracting (member count, member path bytes, per-member and total expanded size checked while
+-- reading, safe paths, regular files only, mimetype). The container's rootfile element names the OPF;
+-- its package element (OPF namespace) holds a manifest and a non-empty spine whose every itemref names
+-- a manifest item that is a member of the archive, so the reader has something to open. Metadata kept
+-- in memory is bounded in total. TXT keeps its type; the whole file must be text (its first content no
+-- web page or error payload, no control bytes anywhere). Both yield every 256 KiB read.
 local Errors = require("kovelia.core.domain.errors")
 
 local Verify = {}
@@ -14,6 +16,7 @@ Verify.MAX_MEMBER_BYTES = 128 * 1024 * 1024
 Verify.MAX_MEMBERS = 20000
 Verify.MAX_METADATA_BYTES = 2 * 1024 * 1024
 Verify.MAX_METADATA_TOTAL = 4 * 1024 * 1024
+Verify.MAX_PATHS_TOTAL = 2 * 1024 * 1024
 Verify.YIELD_BYTES = 256 * 1024
 
 local function bad(message) return nil, Errors.new("INVALID_FILE", message) end
@@ -47,7 +50,7 @@ function Verify.epub(path, yield)
     lib.archive_read_support_format_all(archive)
     lib.archive_read_support_filter_all(archive)
     if lib.archive_read_open_filename(archive, path, 262144) ~= 0 then close(); return bad("EPUB 压缩结构损坏") end
-    local seen, texts, total, count, meta_total, since_yield = {}, {}, 0, 0, 0, 0
+    local seen, texts, total, count, meta_total, since_yield, path_total = {}, {}, 0, 0, 0, 0, 0
     local buffer = ffi.new("char[262144]")
     while true do
         local status = lib.archive_read_next_header2(archive, entry)
@@ -62,7 +65,9 @@ function Verify.epub(path, yield)
             or size > Verify.MAX_MEMBER_BYTES or (kind ~= 32768 and kind ~= 16384) then
             close(); return bad("EPUB 包含无效路径或异常文件")
         end
-        seen[name] = true
+        path_total = path_total + #name
+        if path_total > Verify.MAX_PATHS_TOTAL then close(); return bad("EPUB 包含无效路径或异常文件") end
+        seen[name] = kind == 32768 or nil
         local collect = name == "mimetype" or name == "META-INF/container.xml" or name:lower():match("%.opf$")
         if collect and size > Verify.MAX_METADATA_BYTES then close(); return bad("EPUB 元数据过大") end
         if collect then
@@ -90,7 +95,7 @@ function Verify.epub(path, yield)
     close()
     if texts.mimetype ~= "application/epub+zip" then return bad("下载的 ZIP 不是 EPUB") end
     local opf = Verify.rootfile(texts["META-INF/container.xml"])
-    if not opf or not texts[opf] or not Verify.packageWithSpine(texts[opf]) then
+    if not opf or not texts[opf] or not Verify.package(texts[opf], opf, seen) then
         return bad("EPUB 缺少可读的书籍目录")
     end
     return {format = "epub", members = count, expanded_bytes = total}
@@ -99,49 +104,137 @@ end
 -- Markup only: comments, CDATA and processing instructions removed, so text that merely mentions an
 -- element does not count as one.
 local function markup(xml)
-    return (xml:gsub("<!%-%-.-%-%->", ""):gsub("<!%[CDATA%[.-%]%]>", ""):gsub("<%?.-%?>", ""))
+    return (xml:gsub("<!%-%-.-%-%->", ""):gsub("<!%[CDATA%[.-%]%]>", ""):gsub("<%?.-%?>", ""):gsub("<!.->", ""))
 end
 
--- The OPF path of the first <rootfile> element of container.xml.
+local function attr(attrs, name)
+    local q = name:gsub("%p", "%%%0")
+    return attrs:match("%s" .. q .. '%s*=%s*"([^"]*)"') or attrs:match("%s" .. q .. "%s*=%s*'([^']*)'")
+end
+
+-- Elements in document order: {close, prefix, name (local), attrs, empty}.
+local function elements(xml)
+    local out = {}
+    for close, qname, attrs, empty in markup(xml):gmatch("<(/?)([%a_][%w_%.%-]*:?[%w_%.%-]*)(.-)(/?)>") do
+        local prefix, name = qname:match("^([^:]+):(.+)$")
+        out[#out + 1] = {close = close == "/", prefix = prefix or "", name = name or qname, attrs = attrs,
+            empty = empty == "/"}
+    end
+    return out
+end
+
+-- The OPF path of the first rootfile element of container.xml.
 function Verify.rootfile(xml)
     if type(xml) ~= "string" then return nil end
-    local tag = markup(xml):match("<[%w_]*:?rootfile%s[^>]*>")
-    if not tag then return nil end
-    local path = tag:match('%sfull%-path%s*=%s*"([^"]+)"') or tag:match("%sfull%-path%s*=%s*'([^']+)'")
-    return path and Verify.safeMember(path) and path or nil
-end
-
--- A <package> element in the OPF namespace that contains a <spine> element.
-function Verify.packageWithSpine(xml)
-    local m = markup(xml)
-    local prefix, attrs = m:match("<([%w_]*:?)package(%s[^>]*)>")
-    if not attrs then return false end
-    local ns = prefix ~= "" and ("xmlns:" .. prefix:sub(1, -2)) or "xmlns"
-    local uri = attrs:match("%s" .. ns:gsub("%p", "%%%0") .. '%s*=%s*"([^"]+)"')
-        or attrs:match("%s" .. ns:gsub("%p", "%%%0") .. "%s*=%s*'([^']+)'")
-    if uri ~= "http://www.idpf.org/2007/opf" then return false end
-    return m:find("<" .. prefix:gsub("%p", "%%%0") .. "spine[%s/>]") ~= nil
-end
-
--- The whole file is read: control bytes anywhere mean binary data, not text.
-function Verify.txt(path, head, yield)
-    local content = head:gsub("^\239\187\191", ""):lower():match("^%s*(.*)")
-    if content:match("^<!doctype") or content:match("^<html") or content:match("^<%?xml") or content:match('^{%s*"') then
-        return bad("TXT 内容包含网页、错误响应或不支持的编码")
+    for _, e in ipairs(elements(xml)) do
+        if not e.close and e.name == "rootfile" then
+            local path = attr(e.attrs, "full-path")
+            return path and Verify.safeMember(path) and path or nil
+        end
     end
+end
+
+local function unescape(href)
+    return (href:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end):gsub("&amp;", "&"))
+end
+
+-- An OPF href relative to the OPF's directory, as an archive member name.
+local function resolve(base_dir, href)
+    href = unescape((href:gsub("[#?].*$", "")))
+    if href == "" or href:match("^%a[%w+.-]*:") or href:sub(1, 1) == "/" then return nil end
+    local parts = {}
+    for part in ((base_dir ~= "" and base_dir .. "/" or "") .. href):gmatch("[^/]+") do
+        if part == ".." then
+            if #parts == 0 then return nil end
+            parts[#parts] = nil
+        elseif part ~= "." then
+            parts[#parts + 1] = part
+        end
+    end
+    return table.concat(parts, "/")
+end
+
+-- The package element in the OPF namespace with a manifest and a non-empty spine inside it; every
+-- itemref names a manifest item whose file is a member (`members`: set of regular member names).
+function Verify.package(xml, opf_path, members)
+    local list = elements(xml)
+    local prefix, depth, in_manifest, in_spine
+    local items, itemrefs, saw_manifest, saw_spine = {}, {}, false, false
+    for _, e in ipairs(list) do
+        if not prefix then
+            if not e.close and e.name == "package" then
+                local ns = e.prefix ~= "" and ("xmlns:" .. e.prefix) or "xmlns"
+                if attr(e.attrs, ns) ~= "http://www.idpf.org/2007/opf" then return false end
+                prefix, depth = e.prefix, e.empty and 0 or 1
+                if e.empty then break end
+            end
+        elseif e.prefix == prefix then
+            if e.close then
+                if e.name == "manifest" then in_manifest = false
+                elseif e.name == "spine" then in_spine = false
+                elseif e.name == "package" then depth = 0; break end
+            elseif e.name == "manifest" and not e.empty then
+                in_manifest, saw_manifest = true, true
+            elseif e.name == "spine" then
+                saw_spine = true
+                in_spine = not e.empty
+            elseif e.name == "item" and in_manifest then
+                local id, href = attr(e.attrs, "id"), attr(e.attrs, "href")
+                if id and href then items[id] = href end
+            elseif e.name == "itemref" and in_spine then
+                itemrefs[#itemrefs + 1] = attr(e.attrs, "idref")
+            end
+        end
+    end
+    if not prefix or depth ~= 0 or not saw_manifest or not saw_spine or #itemrefs == 0 then return false end
+    local base_dir = opf_path:match("^(.*)/[^/]*$") or ""
+    for _, idref in ipairs(itemrefs) do
+        local href = idref and items[idref]
+        local member = href and resolve(base_dir, href)
+        if not member or not (members and members[member]) then return false end
+    end
+    return true
+end
+
+-- The whole file is read: control bytes anywhere mean binary data, not text; the first content after a
+-- BOM and blank space (wherever it starts) must not be a web page or an error payload.
+local function page_like(text)
+    local content = text:lower()
+    return content:match("^<!doctype") or content:match("^<html") or content:match("^<%?xml") or content:match('^{%s*"')
+end
+
+function Verify.txt(path, yield)
     local f = io.open(path, "rb")
     if not f then return bad("找不到下载文件") end
+    local lead, started, bytes = "", false, 0
     while true do
-        local chunk = f:read(Verify.YIELD_BYTES)
-        if not chunk then break end
+        local chunk, re = f:read(Verify.YIELD_BYTES)
+        if not chunk then
+            f:close()
+            if re then return bad("读取下载文件失败") end
+            break
+        end
+        bytes = bytes + #chunk
         if chunk:find("[%z\1-\8\11\12\14-\31]") then
             f:close()
             return bad("TXT 内容包含网页、错误响应或不支持的编码")
         end
+        if not started then
+            lead = (lead .. chunk):gsub("^\239\187\191", "")
+            local rest = lead:match("^%s*(.*)$")
+            if #rest >= 16 then
+                started = true
+                if page_like(rest) then f:close(); return bad("TXT 内容包含网页、错误响应或不支持的编码") end
+            end
+        end
         if yield and not yield() then f:close(); return nil, Errors.new("CANCELLED", "已取消") end
     end
-    f:close()
-    return {format = "txt"}
+    if not started then
+        local rest = lead:match("^%s*(.*)$")
+        if rest == "" then return bad("下载文件为空") end
+        if page_like(rest) then return bad("TXT 内容包含网页、错误响应或不支持的编码") end
+    end
+    return {format = "txt", bytes_read = bytes}
 end
 
 -- path: the downloaded file; volume_id: decides the expected type (.epub / .txt);
@@ -163,7 +256,7 @@ function Verify.file(path, volume_id, content_type, yield)
     if head:sub(1, 4) == "PK\3\4" and want == "epub" then
         result, e = Verify.epub(path, yield)
     elseif want == "txt" and head:sub(1, 4) ~= "PK\3\4" then
-        result, e = Verify.txt(path, head, yield)
+        result, e = Verify.txt(path, yield)
     else
         return bad("文件签名与 EPUB/TXT 格式不符")
     end

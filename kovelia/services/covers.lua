@@ -173,6 +173,9 @@ end
 function Covers:drop(view_id)
     self._views[view_id] = nil
     if self._target and self._target.id == view_id then self._target = nil end
+    -- A wait that belonged to the dropped view goes; what remains decides the next one.
+    self:_disarm()
+    self:_pump()
 end
 
 function Covers:_top()
@@ -198,8 +201,14 @@ function Covers:_repaint(view, only_key)
     if ids then view.on_update(ids) end
 end
 
+-- One timer; an earlier deadline replaces a later one.
 function Covers:_arm(delay, fn)
-    if self._timer_cb then return end
+    local due = self.mono() + delay
+    if self._timer_cb then
+        if (self._timer_due or math.huge) <= due + 0.001 then return end
+        self:_disarm()
+    end
+    self._timer_due = due
     local cb
     cb = function()
         if self._timer_cb ~= cb then return end
@@ -212,7 +221,7 @@ end
 
 function Covers:_disarm()
     local cb = self._timer_cb
-    self._timer_cb = nil
+    self._timer_cb, self._timer_due = nil, nil
     if cb and self.unschedule then pcall(self.unschedule, cb) end
 end
 

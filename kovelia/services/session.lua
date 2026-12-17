@@ -42,7 +42,9 @@ function Session:fileProtected() return self.file_protected end
 function Session:isExpired() return self.state ~= nil and self.state.expired == true end
 function Session:username() return self.state and self.state.username end
 
--- fn(account_key, generation) after every account change (sign-in, sign-out, another account).
+-- fn(account_key, generation, reason) after every account change (sign-in, sign-out, another account;
+-- reason nil) and after a sign-in that failed and left the previous account current (reason
+-- "reverted": the account is the same, but work started before the attempt is void).
 function Session:onChange(fn)
     self.listeners[#self.listeners + 1] = fn
 end
@@ -75,6 +77,11 @@ function Session:_changed()
     for _, fn in ipairs(self.listeners) do fn(key, gen) end
 end
 
+function Session:_reverted()
+    local key, gen = self:accountKey(), self.generation
+    for _, fn in ipairs(self.listeners) do fn(key, gen, "reverted") end
+end
+
 function Session:_failWaiters(err)
     local waiters = self.waiters
     self.waiters = nil
@@ -94,7 +101,10 @@ function Session:login(username, password, done)
     self:_failWaiters(Errors.new("ACCOUNT_CHANGED", "账号已切换"))
     self.source.session:login({username = username, password = password}, function(auth, err)
         if gen ~= self.generation then return done(nil, Errors.new("ACCOUNT_CHANGED", "登录已被新的操作取代")) end
-        if not auth then return done(nil, err) end
+        if not auth then
+            self:_reverted()
+            return done(nil, err)
+        end
         local candidate = {uid = auth.uid, username = username, token = auth.token, expires_at = auth.expires_at,
             cookies = auth.cookies or {}, verified = true}
         local previous = self.state
@@ -110,6 +120,7 @@ function Session:login(username, password, done)
                 self.state = previous
                 self.generation = self.generation + 1
                 self:_syncBus()
+                self:_reverted()
                 return done(nil, ve)
             end
             local ok, pe = self:_persist(candidate)
@@ -117,6 +128,7 @@ function Session:login(username, password, done)
                 self.state = previous
                 self.generation = self.generation + 1
                 self:_syncBus()
+                self:_reverted()
                 return done(nil, pe)
             end
             self.state = candidate

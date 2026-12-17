@@ -1,3 +1,4 @@
+-- luacheck: globals G_reader_settings
 -- UI composition root: one WorkerBus and one Application per KOReader process (shared by the
 -- FileManager and ReaderUI plugin instances), lifecycle events forwarded to them, and the Dispatcher
 -- actions. The Application (databases, session, sync) is built on first open, not at start-up.
@@ -47,6 +48,10 @@ function Kovelia.app()
             cover_memory = scribe and 6 * 1024 * 1024 or 2 * 1024 * 1024,
             cover_slots = scribe and 3 or 2,
             is_protected = Kovelia.isProtected,
+            language_mirror = {
+                get = function() return G_reader_settings:readSetting("kovelia_language") end,
+                set = function(v) G_reader_settings:saveSetting("kovelia_language", {mode = v.mode, translators = v.translators}) end,
+            },
             data_dir = DataStorage:getDataDir() .. "/" .. Config.data_dir,
             source = Source.new{bus = bus},
             bus = bus,
@@ -57,20 +62,42 @@ function Kovelia.app()
             is_offline = function() return bus:isNetworkDown() end,
         }
         -- The open document belongs to the previous account after a switch: the reader stops writing for it.
-        shared_app:onAccountChange(function() if shared_port then shared_port:accountChanged() end end)
+        -- Opens requested for that account are void even before any port exists.
+        shared_app:onAccountChange(function()
+            require("kovelia.core.koreader.reader_port").onAccountChanged()
+            if shared_port then shared_port:accountChanged() end
+        end)
     end
     return shared_app
 end
 
 -- A file that must not be deleted when its revision or prefetch slot is retired: open in the reader,
 -- about to be opened, or with KOReader metadata (annotations, position) in any sidecar location.
+-- Backups (metadata.*.lua.old) count: KOReader restores from them. A check that fails protects.
 function Kovelia.isProtected(path)
     local ReaderUI = require("apps/reader/readerui")
     local current = ReaderUI.instance and ReaderUI.instance.document and ReaderUI.instance.document.file
     if current == path then return true end
     if require("kovelia.core.koreader.reader_port").isPending(path) then return true end
-    local ok, has = pcall(function() return require("docsettings"):hasSidecarFile(path) end)
-    return ok and has == true
+    local ok, has = pcall(function()
+        local DocSettings = require("docsettings")
+        if DocSettings:hasSidecarFile(path) then return true end
+        local lfs = require("libs/libkoreader-lfs")
+        local dirs = {(path:gsub("%.[^./]+$", "")) .. ".sdr"}
+        for _, location in ipairs({"doc", "dir", "hash"}) do
+            local d = DocSettings:getSidecarDir(path, location)
+            if d then dirs[#dirs + 1] = d end
+        end
+        for _, d in ipairs(dirs) do
+            if lfs.attributes(d, "mode") == "directory" then
+                for name in lfs.dir(d) do
+                    if name:match("^metadata%..+%.lua") then return true end
+                end
+            end
+        end
+        return false
+    end)
+    return not ok or has == true
 end
 
 -- Kovelia publications live under <data>/kovelia/accounts/; any other document is never looked up, so
@@ -130,8 +157,10 @@ function Kovelia:init()
     self.ui.menu:registerToMainMenu(self)
     self:onDispatcherRegisterActions()
     -- A reconnect broadcast while no instance existed leaves the bus offline; ask KOReader.
-    if shared_bus then
-        shared_bus:reconcileNetwork(function() return require("ui/network/manager"):isConnected() end)
+    -- Queues that paused for the outage continue as if the broadcast had arrived.
+    if shared_bus and shared_bus:reconcileNetwork(function() return require("ui/network/manager"):isConnected() end)
+        and shared_app then
+        shared_app:onNetworkConnected()
     end
 end
 

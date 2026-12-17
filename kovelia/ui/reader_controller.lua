@@ -69,9 +69,11 @@ function Controller:_hook()
         if not self:attached() or self.port.publication.kind == "wenku" then return false end
         return self:step(1)
     end
-    -- Inserted after the ReaderReady dispatch: inserting into ReaderUI while it walks its children would
-    -- shift them and deliver the event to this plugin a second time.
-    ui_manager():nextTick(function() if ui.document then table.insert(ui, 2, listener) end end)
+    -- Inserted after the ReaderReady dispatch (inserting into ReaderUI while it walks its children would
+    -- shift them and deliver the event to this plugin a second time), before the first input.
+    local function insert() if ui.document then table.insert(ui, 2, listener) end end
+    if type(ui.postReaderReadyCallback) == "table" then ui:registerPostReaderReadyCallback(insert)
+    else ui_manager():nextTick(insert) end
     local rolling = ui.rolling
     if rolling then
         local original = rolling.onGotoViewRel
@@ -98,10 +100,12 @@ function Controller:book(done)
         if book then self.port.context = book end
         done(book)
     end
+    -- Any cached detail, however old; the network only when the account has none.
+    local opts = {max_age = math.huge}
     if ref.kind == "wenku" then
-        return self.app.catalog:wenkuDetail({novel_id = ref.novel_id}, keep, {max_age = math.huge})
+        return self.app.catalog:wenkuDetail({novel_id = ref.novel_id}, keep, opts)
     end
-    self.app.catalog:webDetail({provider_id = ref.provider_id, novel_id = ref.novel_id}, keep, {max_age = math.huge})
+    self.app.catalog:webDetail({provider_id = ref.provider_id, novel_id = ref.novel_id}, keep, opts)
 end
 
 -- Next (1) or previous (-1) chapter: a jump inside the open file when it holds the catalog neighbour,
@@ -137,15 +141,37 @@ function Controller:step(step)
 end
 
 -- Opens a chapter of `book` (under opts.profile, or the saved settings). on_opened runs once the file
--- exists and is being opened.
+-- exists, before it is opened; false from it cancels the open. The newest request wins in ReaderPort
+-- (an older one that completes later never switches the document).
 function Controller:_open(op, book, chapter_id, target, opts, on_opened)
     self.app.reading:openChapter(book, chapter_id, opts, function(pub, err)
         if not self:_live(op) then return self:_end(op) end
         self:_end(op)
         if not pub then return self:_failed(book, chapter_id, target, err) end
-        if on_opened then on_opened() end
+        if on_opened and on_opened() == false then return end
         ReaderPort.open(pub, {chapter_id = chapter_id, at_end = target and target.at_end, user = true, context = book})
     end)
+end
+
+-- Saves the settings a switch was made with, once its target exists; false (and a notice) when the
+-- save fails, so the reader stays on the current file.
+function Controller:_commitSettings(candidate, profile)
+    local ok, e = self.app:setLanguageSettings(candidate)
+    if not ok then
+        notice("阅读设置保存失败：" .. tostring(e and e.message or "未知错误"))
+        return false
+    end
+    self.app.reading:profileChanged(profile)
+    return true
+end
+
+-- The missing chapter itself (not the chapter on screen) under another first translator.
+function Controller:_retryWith(book, chapter_id, target, candidate)
+    if not self:attached() then return end
+    local profile, pe = self.app.reading:profile(book, nil, candidate)
+    if not profile then return notice(pe and pe.message or "所选译源不可用") end
+    self:_open(self:_begin(), book, chapter_id, target, {profile = profile},
+        function() return self:_commitSettings(candidate, profile) end)
 end
 
 function Controller:openChapter(book, chapter_id, target, opts)
@@ -182,7 +208,7 @@ function Controller:_failed(book, chapter_id, target, err)
     for _, name in ipairs(alternatives(book, settings)) do
         buttons[#buttons + 1] = {{text = "改用 " .. (NAMES[name] or name), callback = function()
             ui_manager():close(dialog)
-            self:switchLanguage(with_first(settings, name))
+            self:_retryWith(book, chapter_id, target, Language.settings(with_first(settings, name)))
         end}}
     end
     buttons[#buttons + 1] = {{text = "取消", callback = function() ui_manager():close(dialog) end}}
@@ -220,20 +246,17 @@ function Controller:switchLanguage(settings)
             self:_end(op)
             return notice((pe and pe.message or "所选语言不可用") .. "，仍在阅读当前版本。")
         end
-        local function commit()
-            self.app:setLanguageSettings(candidate)
-            self.app.reading:profileChanged(profile)
-        end
-        if profile.key == pub.profile_key then self:_end(op); return commit() end
+        local function commit() return self:_commitSettings(candidate, profile) end
+        if profile.key == pub.profile_key then self:_end(op); commit(); return end
         if pub.kind ~= "wenku" then
-            if not chapter then self:_end(op); return commit() end
+            if not chapter then self:_end(op); commit(); return end
             return self:_open(op, book, chapter, nil, {profile = profile}, commit)
         end
         self.app.reading:openWenku(book, volume, {profile = profile, foreground = true}, function(target, err)
             if not self:_live(op) then return self:_end(op) end
             self:_end(op)
             if not target then return notice((err and err.message or "切换失败") .. "，仍在阅读当前译本。") end
-            commit()
+            if not commit() then return end
             ReaderPort.open(target, {at_start = true, user = true, context = book})
             notice("已切换译本，已回到本卷开头。")
         end)

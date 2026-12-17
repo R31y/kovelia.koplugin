@@ -58,7 +58,7 @@ local function illustration(ctx, http, url, index, payload, limit)
         content_revision = revision, bytes = Epub.digestSize(revision), width = w, height = h}
 end
 
--- payload: provider_id, novel_id, chapter_id, profile {mode, translators, key}, allow_original,
+-- payload: provider_id, novel_id, chapter_id, profile {mode, translators, key},
 -- max_w, max_h (device screen), pack (optional {title, author, book_id, source_url}: also build the
 -- single-chapter EPUB in this job, so opening an uncached chapter is one worker round trip).
 function Chapter.run(ctx, payload)
@@ -69,7 +69,7 @@ function Chapter.run(ctx, payload)
     local chapter, ce = Api.run(ctx, {endpoint = "web_chapter", params = {provider_id = payload.provider_id,
         novel_id = payload.novel_id, chapter_id = payload.chapter_id}}, Trust.API)
     if not chapter then return nil, ce end
-    local selection, se = Render.select(chapter, profile, payload.allow_original == true)
+    local selection, se = Render.select(chapter, profile)
     if not selection then return nil, se end
     local http = ctx.http{origins = {}, user_agent = Trust.USER_AGENT,
         asset_test_origin = ctx.testMode() and ctx.options.test_origin or nil}

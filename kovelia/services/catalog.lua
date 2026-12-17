@@ -122,11 +122,19 @@ local function book_ref(params)
 end
 
 -- Normalizes the catalog with the work's persisted grouping state and stores the new state.
+local function same(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" then return a == b end
+    for k, v in pairs(a) do if not same(v, b[k]) then return false end end
+    for k in pairs(b) do if a[k] == nil then return false end end
+    return true
+end
+
+-- The volume state is written only when it changed: reopening a work from its cache writes nothing.
 function Catalog:_withToc(ref, detail)
     local store = self.account()
     local state = store and store:getTocState(ref.key)
     local toc = Toc.normalize(detail.toc, state)
-    if store then store:putTocState(ref.key, toc.state) end
+    if store and not same(state, toc.state) then store:putTocState(ref.key, toc.state) end
     return toc
 end
 

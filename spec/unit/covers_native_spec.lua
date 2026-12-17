@@ -32,6 +32,11 @@ return function(t)
         end
         local w, h = ImageProbe.check(webp(2400, 3400), "image/webp"); t.eq(w, 2400); t.eq(h, 3400)
         local _, _, webp_big = ImageProbe.check(webp(2900, 4215), "image/webp"); t.eq(webp_big, "COVER_TOO_LARGE")
+        local _, _, png_big = ImageProbe.check(png(3000, 3000), "image/png"); t.eq(png_big, "COVER_TOO_LARGE")
+        local function le24(n) return string.char(n % 256, math.floor(n / 256) % 256, math.floor(n / 65536) % 256) end
+        local function vp8x(flags) return "RIFF\0\0\0\0WEBPVP8X\10\0\0\0" .. string.char(flags) .. "\0\0\0" .. le24(399) .. le24(599) .. "payload" end
+        t.eq(ImageProbe.check(vp8x(0), "image/webp"), 400)
+        local _, _, anim = ImageProbe.check(vp8x(2), "image/webp"); t.eq(anim, "COVER_FORMAT")
         local tw, th = ImageProbe.check(png(1728, 2304) .. "\0\0\0\12trailing-meta", "image/png"); t.eq(tw, 1728); t.eq(th, 2304)
         local _, _, big = ImageProbe.check(webp(4200, 4200), "image/webp"); t.eq(big, "COVER_TOO_LARGE")
     end)

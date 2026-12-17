@@ -31,7 +31,9 @@ function Reading:context()
     if self.session and self.session:isVerifying() then return nil, Errors.new("ACCOUNT_CHANGED", "正在登录，请稍候") end
     local store, e = self.account()
     if not store then return nil, e or changed() end
-    return {store = store, gen = self.session and self.session.generation}
+    -- bus_gen: the worker's credentials generation; a request is refused if it changed before sending.
+    return {store = store, gen = self.session and self.session.generation,
+        bus_gen = self.bus and self.bus.sessionGeneration and self.bus:sessionGeneration() or nil}
 end
 
 function Reading:valid(ctx)
@@ -65,7 +67,7 @@ end
 
 -- The Japanese original as its own profile: reading it once never fills the Chinese profile's files.
 function Reading.originalProfile(kind)
-    return Language.effective({mode = "ja", translators = {}}, kind or "web")
+    return Language.original(kind or "web")
 end
 
 local function title_of(book)
@@ -86,9 +88,10 @@ local function source_url(ref)
     return "https://n.novelia.cc/wenku/" .. Identity.segment(ref.novel_id)
 end
 
--- foreground: the reader is waiting for the result (not prefetch, not a queued download).
-function Reading:_submit(op, payload, done, foreground)
-    return self.bus:submit(op, payload, foreground and {foreground = true} or nil, done)
+-- foreground: the reader is waiting for the result (not prefetch, not a queued download). The request
+-- leaves only under the credentials generation the operation started with.
+function Reading:_submit(ctx, op, payload, done, foreground)
+    return self.bus:submit(op, payload, {foreground = foreground == true, expected_gen = ctx.bus_gen}, done)
 end
 
 -- done(fragment, err, packed): the stored fragment or a fresh one from the worker. opts.pack asks the
@@ -98,7 +101,7 @@ function Reading:fragment(ctx, book, chapter_id, profile, opts, done)
     local ref = book.ref
     local f = self.library:fragment(ctx.store, ref.key, chapter_id, profile.key)
     if f and (f.complete or opts.accept_incomplete) then return done(f) end
-    local job = self:_submit("chapter", {provider_id = ref.provider_id, novel_id = ref.novel_id, chapter_id = chapter_id,
+    local job = self:_submit(ctx, "chapter", {provider_id = ref.provider_id, novel_id = ref.novel_id, chapter_id = chapter_id,
         profile = profile, max_w = self.screen.w, max_h = self.screen.h,
         pack = opts.pack and {title = title_of(book), author = author_of(book), book_id = ref.storage_key,
             source_url = source_url(ref)} or nil},
@@ -113,9 +116,20 @@ function Reading:fragment(ctx, book, chapter_id, profile, opts, done)
 end
 
 -- The pack request goes to the worker as a file: a long volume's manifest (paths, titles, revisions,
--- illustrations) does not fit in one 64 KiB IPC frame.
+-- illustrations) does not fit in one 64 KiB IPC frame. Paths are written relative to the account's
+-- content directory (16384 illustrations of a 256-chapter Scribe volume stay near 3 MiB).
+Reading.MANIFEST_MAX_BYTES = 16 * 1024 * 1024
+
 function Reading:_manifest(ctx, manifest)
-    local encoded, e = JsonFast.encode(manifest)
+    local base = ctx.store.root .. "/content"
+    for _, list in ipairs({manifest.chapters, manifest.assets}) do
+        for _, item in ipairs(list) do
+            if item.path:sub(1, #base + 1) ~= base .. "/" then return nil, Errors.new("INVALID_REQUEST", "合包文件不在账号目录") end
+            item.path = item.path:sub(#base + 2)
+        end
+    end
+    manifest.base = base
+    local encoded, e = JsonFast.encode(manifest, {max_bytes = Reading.MANIFEST_MAX_BYTES})
     if not encoded then return nil, e end
     self.manifest_seq = self.manifest_seq + 1
     local dir = ctx.store.root .. "/tmp"
@@ -144,7 +158,7 @@ function Reading:pack(ctx, book, profile, fragments, meta, done)
         revision = Publication.revision(profile.key, fragments), language = EPUB_LANG[profile.mode],
         source_url = source_url(book.ref), chapters = chapters, assets = assets})
     if not manifest then return done(nil, me) end
-    local job = self:_submit("pack", {manifest = manifest}, function(res, err)
+    local job = self:_submit(ctx, "pack", {manifest = manifest}, function(res, err)
         os.remove(manifest)
         if not self:valid(ctx) then return done(nil, changed()) end
         if not res then return done(nil, err) end
@@ -239,7 +253,7 @@ function Reading:openWenku(book, volume_id, opts, done)
     if not profile then return done(nil, pe) end
     local pub = self.library:findWenku(ctx.store, book.ref.key, volume_id, profile.key)
     if pub then return done(pub) end
-    self:_submit("wenku_volume", {novel_id = book.ref.novel_id, volume_id = volume_id, profile = profile}, function(res, err)
+    self:_submit(ctx, "wenku_volume", {novel_id = book.ref.novel_id, volume_id = volume_id, profile = profile}, function(res, err)
         if not self:valid(ctx) then return done(nil, changed()) end
         if not res then return done(nil, err) end
         local committed, me = self.library:commitPublication(ctx.store, {book_key = book.ref.key, kind = "wenku",

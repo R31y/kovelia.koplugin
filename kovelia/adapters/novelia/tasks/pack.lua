@@ -23,14 +23,32 @@ end
 -- payload: title, author, book_id, revision, language, source_url,
 -- chapters {{chapter_key, title, path, content_revision}}, assets {{name, path, media_type, content_revision}};
 -- or {manifest = path} of a JSON file with those fields (the parent's way: a long volume's request does
--- not fit in one IPC frame).
+-- not fit in one IPC frame), whose paths are relative to its `base` directory.
+Pack.MANIFEST_MAX_BYTES = 16 * 1024 * 1024
+
 function Pack.run(ctx, payload)
     if type(payload.manifest) == "string" then
         local f = io.open(payload.manifest, "rb")
-        local text = f and f:read("*a")
-        if f then f:close() end
-        local ok, decoded = pcall(JsonFast.decode, text or "")
-        if not ok or type(decoded) ~= "table" then return nil, Errors.new("INVALID_REQUEST", "合包清单无法读取") end
+        local size = f and f:seek("end")
+        if f then f:seek("set") end
+        if not size or size > Pack.MANIFEST_MAX_BYTES then
+            if f then f:close() end
+            return nil, Errors.new("INVALID_REQUEST", "合包清单无法读取或过大")
+        end
+        local text = f:read("*a")
+        f:close()
+        local decoded = JsonFast.decode(text or "", {max_bytes = Pack.MANIFEST_MAX_BYTES})
+        if type(decoded) ~= "table" or type(decoded.base) ~= "string" then
+            return nil, Errors.new("INVALID_REQUEST", "合包清单无法读取")
+        end
+        for _, list in ipairs({decoded.chapters or {}, decoded.assets or {}}) do
+            for _, item in ipairs(list) do
+                if type(item.path) ~= "string" or item.path:find("..", 1, true) then
+                    return nil, Errors.new("INVALID_REQUEST", "合包清单路径无效")
+                end
+                item.path = decoded.base .. "/" .. item.path
+            end
+        end
         payload = decoded
     end
     if type(payload.chapters) ~= "table" or #payload.chapters == 0 then

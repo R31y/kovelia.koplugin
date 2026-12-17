@@ -5,8 +5,10 @@
 -- The parent is the only writer: staged worker files are moved in (rename, copy across filesystems)
 -- inside the job callback, then registered in AccountDB. A family keeps its newest two revisions; an
 -- older one that is open or has KOReader metadata is archived instead of deleted. Unpinned (prefetched
--- or read-online) publications share a 128 MiB budget; fragments and illustrations no publication
--- refers to any more are removed with them.
+-- or read-online) publications share a 128 MiB budget, counted with the fragments and illustrations
+-- only they use; fragments and illustrations nothing refers to any more are removed with them. A
+-- fragment that a running operation still needs (a queued or running download, a chapter being
+-- packed) is never collected, and a failed query stops the collection.
 local Hash = require("kovelia.core.infra.hash")
 local Errors = require("kovelia.core.domain.errors")
 
@@ -23,12 +25,16 @@ local function filesystem()
 end
 
 -- opts: is_protected (function(path) -> bool: open in the reader or has KOReader metadata),
--- prefetch_budget
+-- prefetch_budget, active (function(store) -> set of Library.fragmentKey of fragments in use by running
+-- operations, or nil when it cannot tell)
 function Library.new(opts)
     opts = opts or {}
     return setmetatable({lfs = filesystem(), is_protected = opts.is_protected or Library.hasSidecar,
-        prefetch_budget = opts.prefetch_budget or Library.PREFETCH_BUDGET}, Library)
+        prefetch_budget = opts.prefetch_budget or Library.PREFETCH_BUDGET, active = opts.active}, Library)
 end
+
+local function fkey(book_key, chapter_id, profile_key) return book_key .. "\0" .. chapter_id .. "\0" .. profile_key end
+Library.fragmentKey = fkey
 
 -- KOReader metadata next to the file (book.sdr). The plugin passes a check that also covers the
 -- open document and KOReader's other sidecar locations (DocSettings).
@@ -100,9 +106,29 @@ function Library:commitFragment(store, book_key, res)
     local rec = {book_key = book_key, chapter_id = res.chapter_id, profile_key = res.profile_key,
         content_revision = res.content_revision, path = xhtml, bytes = res.bytes, title = res.title, assets = assets,
         complete = res.complete}
+    local old = store:getFragment(book_key, res.chapter_id, res.profile_key)
     local saved, e = store:putFragment(rec)
     if not saved then return fail(e) end
+    -- The replaced record's files go once no other fragment refers to them.
+    if old then
+        local maybe = {[old.path] = true}
+        for _, a in ipairs(old.assets) do maybe[a.path] = true end
+        maybe[xhtml] = nil
+        for _, a in ipairs(assets) do maybe[a.path] = nil end
+        if next(maybe) then self:_removeUnreferenced(store, maybe) end
+    end
     return rec
+end
+
+-- Removes the files of `paths` (a set) that no stored fragment refers to.
+function Library:_removeUnreferenced(store, paths)
+    local fragments = store:allFragments()
+    if not fragments then return end
+    for _, f in ipairs(fragments) do
+        paths[f.path] = nil
+        for _, a in ipairs(f.assets) do paths[a.path] = nil end
+    end
+    for path in pairs(paths) do os.remove(path) end
 end
 
 -- A stored fragment whose files are all present, or nil.
@@ -139,35 +165,77 @@ function Library:_retire(store, pub)
     return store:removePublication(pub.pub_id)
 end
 
+-- Bytes under the prefetch budget: unpinned publications and the fragments and illustrations that
+-- only they contain (each file once). nil when a query fails.
+function Library:prefetchUsage(store)
+    local pubs = store:allPublications()
+    local fragments = pubs and store:allFragments()
+    if not fragments then return nil end
+    local held, loose, total = {}, {}, 0
+    for _, p in ipairs(pubs) do
+        local kept = p.pinned or p.archived
+        if not kept then total = total + (p.bytes or 0) end
+        for _, c in ipairs(p.chapters) do (kept and held or loose)[fkey(p.book_key, c.chapter_id, p.profile_key)] = true end
+    end
+    local shared = {}
+    for _, f in ipairs(fragments) do
+        local k = fkey(f.book_key, f.chapter_id, f.profile_key)
+        if not loose[k] or held[k] then
+            shared[f.path] = true
+            for _, a in ipairs(f.assets) do shared[a.path] = true end
+        end
+    end
+    local counted = {}
+    local function add(path, bytes)
+        if not counted[path] and not shared[path] then counted[path] = true; total = total + (bytes or 0) end
+    end
+    for _, f in ipairs(fragments) do
+        local k = fkey(f.book_key, f.chapter_id, f.profile_key)
+        if loose[k] and not held[k] then
+            add(f.path, f.bytes)
+            for _, a in ipairs(f.assets) do add(a.path, a.bytes) end
+        end
+    end
+    return total
+end
+
 -- Least recently read unpinned publications go until the budget holds; `keep` (just added) and
 -- protected files stay. Fragments left without any publication go with them.
 function Library:evictPrefetch(store, keep)
-    local list, total = store:prefetchPublications()
-    local removed = false
-    for _, p in ipairs(list or {}) do
-        if total <= self.prefetch_budget then break end
+    local usage = self:prefetchUsage(store)
+    if not usage or usage <= self.prefetch_budget then return end
+    for _, p in ipairs(store:prefetchPublications() or {}) do
+        if usage <= self.prefetch_budget then break end
         if p.path ~= keep and not self.is_protected(p.path) then
             os.remove(p.path)
             store:removePublication(p.pub_id)
-            total = total - p.bytes
-            removed = true
+            self:collectFragments(store)
+            usage = self:prefetchUsage(store)
+            if not usage then return end
         end
     end
-    if removed then self:collectFragments(store) end
 end
 
--- Removes fragments that no publication of the account contains, then content files that no
--- remaining fragment refers to (the same text or illustration may serve several fragments).
+-- Removes fragments that no publication of the account contains and no running operation needs, then
+-- content files that no remaining fragment refers to (the same text or illustration may serve several
+-- fragments). Any failed query stops it: an empty answer must never read as "nothing is used".
 function Library:collectFragments(store)
-    local pubs = store:allPublications() or {}
+    local pubs = store:allPublications()
+    if not pubs then return nil end
     local used = {}
-    for _, p in ipairs(pubs) do
-        for _, c in ipairs(p.chapters) do used[p.book_key .. "\0" .. c.chapter_id .. "\0" .. p.profile_key] = true end
+    if self.active then
+        local active = self.active(store)
+        if not active then return nil end
+        for k in pairs(active) do used[k] = true end
     end
-    local fragments = store:allFragments() or {}
+    for _, p in ipairs(pubs) do
+        for _, c in ipairs(p.chapters) do used[fkey(p.book_key, c.chapter_id, p.profile_key)] = true end
+    end
+    local fragments = store:allFragments()
+    if not fragments then return nil end
     local keep_files, drop = {}, {}
     for _, f in ipairs(fragments) do
-        if used[f.book_key .. "\0" .. f.chapter_id .. "\0" .. f.profile_key] then
+        if used[fkey(f.book_key, f.chapter_id, f.profile_key)] then
             keep_files[f.path] = true
             for _, a in ipairs(f.assets) do keep_files[a.path] = true end
         else

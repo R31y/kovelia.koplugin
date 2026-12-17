@@ -93,6 +93,18 @@ local Telemetry = require("kovelia.core.infra.telemetry")
 local Epub = require("kovelia.core.infra.epub_writer")
 local ReaderPort = require("kovelia.core.koreader.reader_port")
 
+-- A document CREngine cannot load is a failure of the suite, whatever the reader state looks like.
+local load_errors = {}
+do
+    local logger = require("logger")
+    local warn = logger.warn
+    logger.warn = function(...)
+        local text = table.concat((function(...) local t = {} for i = 1, select("#", ...) do t[i] = tostring(select(i, ...)) end return t end)(...), " ")
+        if text:find("Cre error loading file", 1, true) then load_errors[#load_errors + 1] = text end
+        return warn(...)
+    end
+end
+
 local K, esj_plugin
 for _, p in ipairs(PluginLoader:loadPlugins()) do
     if p.name == "kovelia" then K = p end
@@ -349,23 +361,39 @@ local scenario = function()
     wait_until(function() return app:account():getJob(alone.job_id).state == "done" end, 60, "oversize download")
     assert(files("over") == 2, "a chapter over the budget is a book of its own")
     app.download.limits = saved_limits
-    local partial = assert(app.download:enqueue(book, {kind = "range", title = "部分", chapter_ids = {"3", "gone", "4"},
-        family_key = "partial"}))
+    -- A chapter that fails once (server error) between two that work, default family: the books never
+    -- skip it (3 and 5 are packed apart); the retry is the same job, fetches only chapter 4 and packs
+    -- 3-4-5 as one book, retiring the second one.
+    assert(app:account():deleteFragments(book.ref.key, profile.key))
+    ctl{op = "status", prefix = "/api/novel/hameln/100/chapter/4", status = 500, times = 1}
+    local spec = {kind = "range", title = "部分", chapter_ids = {"3", "4", "5"}}
+    local partial = assert(app.download:enqueue(book, spec))
+    assert(spec.family_key == nil and spec.profile == nil, "the caller's spec is not changed")
     wait_until(function() local st = app:account():getJob(partial.job_id).state; return st == "partial" or st == "failed" end, 60, "partial")
     local pj = app:account():getJob(partial.job_id)
-    assert(pj.state == "partial" and pj.progress.failed.gone and pj.progress.done["3"] and pj.progress.done["4"], "partial job")
-    assert(files("partial") == 1, "the chapters that worked are packed")
+    local family = pj.spec.family_key
+    assert(pj.state == "partial" and pj.progress.failed["4"] and pj.progress.done["3"] and pj.progress.done["5"], "partial job")
+    assert(files(family) == 2, "3 and 5 in separate books around the failed chapter: " .. files(family))
     local log_before = #server_log()
     local retry = assert(app.download:retry(book, pj))
+    assert(retry.job_id == pj.job_id, "the retry is the same job")
     wait_until(function() local st = app:account():getJob(retry.job_id).state; return st ~= "queued" and st ~= "running" end, 60, "retry")
+    assert(app:account():getJob(retry.job_id).state == "done")
     local asked = {}
     for i = log_before + 1, #server_log() do
         local path = server_log()[i].path
         local id = path:match("/chapter/([^/?]+)$")
         if id then asked[#asked + 1] = id end
     end
-    assert(#asked == 1 and asked[1] == "gone", "retry asks only for the failed chapter: " .. table.concat(asked, ","))
-    results.downloads = {budget_files = 3, oversize_files = 2, partial = "retry of 1 chapter"}
+    assert(#asked == 1 and asked[1] == "4", "retry asks only for the failed chapter: " .. table.concat(asked, ","))
+    assert(files(family) == 1, "after the retry one book holds 3-4-5: " .. files(family))
+    local same = 0
+    for _, job in ipairs(app:account():listJobs()) do if job.spec.family_key == family then same = same + 1 end end
+    assert(same == 1, "one job row for the family")
+    -- Enqueuing the same request again names the same job.
+    assert(app.download:enqueue(book, {kind = "range", title = "部分", chapter_ids = {"3", "4", "5"}}).job_id == pj.job_id)
+    wait_until(function() return app:account():getJob(pj.job_id).state == "done" end, 60, "same job again")
+    results.downloads = {budget_files = 3, oversize_files = 2, partial = "split around the failed chapter, retry of 1 chapter"}
 
     -- Account isolation (review P0-1, P0-2). A chapter entered as guest, then a sign-in inside the
     -- chapter dwell: nothing of the guest's book is written into alice's account.
@@ -430,6 +458,7 @@ local scenario = function()
     sleep(0.5)
     assert(#server_log() == foreign_log and current_file() == foreign, "turning past a foreign book's end stays in KOReader")
     UIManager:broadcastEvent(Event:new("CloseReaderMenu"))
+    assert(#load_errors == 0, "documents CREngine could not load: " .. table.concat(load_errors, " | "))
     results.store_calls_total = #calls
     ReaderUI.instance:onClose()
     bus:shutdown()

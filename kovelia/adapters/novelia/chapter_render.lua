@@ -13,9 +13,10 @@ function Render.imageUrl(text)
     return type(text) == "string" and text:match("^<图片>(%S+)%s*$") or nil
 end
 
--- chapter: Models.web_chapter result; profile: {mode, translators}; allow_original: read Japanese.
+-- chapter: Models.web_chapter result; profile: {mode, translators}. The original is read only through a
+-- profile of mode "ja" (Language.original), never by relaxing a Chinese one.
 -- Returns {paragraphs = {{original, chinese, source, image_url}}, missing, translated, original_only}.
-function Render.select(chapter, profile, allow_original)
+function Render.select(chapter, profile)
     if type(chapter) ~= "table" or type(chapter.paragraphs) ~= "table" or #chapter.paragraphs == 0 then
         return nil, Errors.new("EMPTY_CHAPTER", "章节没有可读正文")
     end
@@ -43,7 +44,7 @@ function Render.select(chapter, profile, allow_original)
         end
         out[i] = {original = original, chinese = chinese, source = source, image_url = image}
     end
-    if mode ~= "ja" and translated == 0 and not allow_original then
+    if mode ~= "ja" and translated == 0 then
         return nil, Errors.new("NO_CHAPTER_TRANSLATION", "本话没有所选译源的译文")
     end
     return {paragraphs = out, missing = missing, translated = translated, original_only = translated == 0}
