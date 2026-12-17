@@ -126,8 +126,13 @@ return function(t)
         db = assert(AccountDB.open(path, {account_key = "acct-a"}))
         assert(db:recoverInFlight())
         t.eq(db:getIntent("favorite", "w").state, "uncertain"); t.eq(db:getIntent("favorite", "w").sent_intent, nil)
+        t.eq(db:getIntent("favorite", "w").readback, true)
         t.eq(db:getIntent("progress", "p").state, "pending"); t.eq(db:getIntent("progress", "p").sent_intent, nil)
         t.eq(#db:dueIntents(os.time()), 2)
+        -- The read-back requirement survives a failed read-back that sends the intent to retry_wait.
+        t.ok(db:markInFlight("favorite", "w", id))
+        db:settleIntent("favorite", "w", id, {state = "retry_wait", retry_at = os.time() + 60, error = {code = "SERVER_ERROR"}})
+        t.eq(db:getIntent("favorite", "w").readback, true)
         db:close()
     end)
 

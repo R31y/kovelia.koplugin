@@ -252,7 +252,12 @@ function Sync:_replayProgress(store, intent, next)
     if not self:canWriteProgress() then return next(false) end
     self:_readPaused(function(paused)
         if paused == nil then
-            -- Unknown `paused`: nothing is sent and the intent keeps its state until the next trigger.
+            -- Unknown `paused`: nothing is sent and the intent keeps its state until the next trigger; a
+            -- waiting intent moves its retry time on, so the timer does not fire again at once.
+            if intent.state == "retry_wait" then
+                return settle(store, intent, {state = "retry_wait", stop = true,
+                    retry_at = self.clock() + backoff((intent.attempts or 0) + 1), error = {code = "PAUSED_UNKNOWN"}}, nil, next)
+            end
             return next(true)
         end
         if paused then
@@ -337,7 +342,10 @@ function Sync:_armTimer()
     local store = self.account()
     local at = store and store:nextRetryAt()
     if not at or not self:_canSend() then return end
-    self.timer = self.scheduler.schedule(math.max(1, at - self.clock()), function()
+    -- A retry time already past after a pass means that pass could not make progress: wait a minute.
+    local delay = at - self.clock()
+    if delay <= 0 then delay = 60 end
+    self.timer = self.scheduler.schedule(delay, function()
         self.timer = nil
         self:flush()
     end)

@@ -335,6 +335,20 @@ local scenario = function()
     wait_until(function() return server().users.alice.history["hameln/100"] == "5" end, 15, "timer replay")
     wait_until(function() return not S.running end)
     assert(#account():listOutbox() == 0 and timer_count() == 0)
+    -- A waiting intent whose `paused` read fails moves its retry time on instead of firing every second.
+    ctl{op = "status", method = "PUT", prefix = "/api/user/read-history/hameln", status = 429, retry_after = 2}
+    assert(S:recordReading(HAMELN, "4"))
+    pass_done()
+    assert(account():getIntent("progress", HAMELN.key).state == "retry_wait")
+    app.sync:resetNetworkSession()
+    ctl{op = "status", method = "GET", prefix = "/api/user/read-history/paused", status = 503}
+    wait_until(function() return #requests("GET", "/api/user/read-history/paused") > 0 and
+        account():getIntent("progress", HAMELN.key).last_error:find("PAUSED_UNKNOWN", 1, true) ~= nil end, 15, "timer pass")
+    pass_done()
+    local moved = account():getIntent("progress", HAMELN.key)
+    assert(moved.state == "retry_wait" and moved.retry_at - os.time() >= 55, "retry time moved on")
+    assert(timer_count() == 1)
+    assert(account():dropIntent("progress", HAMELN.key)); app.sync:_armTimer()
     -- 5xx backs off one minute, then doubles.
     ctl{op = "status", method = "PUT", prefix = "/api/user/read-history/hameln", status = 503}
     local t5 = os.time()
@@ -446,6 +460,18 @@ local scenario = function()
     assert(call(function(cb) app.session:login("alice", "pw-a", cb) end))
     settled()
     assert(server().users.alice.fav_web["hameln/100"] == "fb", "A's write sent once A is back")
+    -- A second sign-in while the first is verified: the worker returns to A, the failed attempt leaves A in place.
+    ctl{op = "delay", method = "GET", prefix = "/api/user/favored", seconds = 1.5}
+    local first_err
+    app.session:login("bob", "pw-b", function(_, e) first_err = e end)
+    wait_until(function() return app.session:isVerifying() end, 10, "first verification")
+    local _, second = call(function(cb) app.session:login("bob", "wrong", cb) end)
+    assert(second and second.code == "AUTH_REQUIRED" and not app.session:isVerifying())
+    wait_until(function() return first_err ~= nil end, 15, "first sign-in abandoned")
+    assert(first_err.code == "ACCOUNT_CHANGED" and app.session:accountKey() == alice_key)
+    ctl{op = "clear_log"}
+    assert(call(function(cb) C:folders(cb) end))
+    assert(requests("GET", "/api/user/favored")[1].user == "alice", "worker holds A's token again")
     print("PASS isolation: guest, A, B and signed-out offline see only their partition; A's intents wait for A, also across a direct A -> B switch")
 
     results.requests = #server().log

@@ -85,7 +85,11 @@ end
 -- the new token succeeds.
 function Session:login(username, password, done)
     self.generation = self.generation + 1
-    self.verifying = false
+    -- A sign-in still being verified is abandoned: the worker goes back to the current account first.
+    if self.verifying then
+        self.verifying = false
+        self:_syncBus()
+    end
     local gen = self.generation
     self:_failWaiters(Errors.new("ACCOUNT_CHANGED", "账号已切换"))
     self.source.session:login({username = username, password = password}, function(auth, err)

@@ -392,7 +392,8 @@ end
 -- At startup nothing can still be in flight: an interrupted request's outcome is unknown.
 function AccountDB:recoverInFlight()
     return self.db:transaction(function(d)
-        local ok, e = d:run("UPDATE sync_outbox SET state = 'uncertain', updated_at = ? WHERE state = 'in_flight';", self.clock())
+        local ok, e = d:run([[UPDATE sync_outbox SET state = 'uncertain', readback = 1, updated_at = ?
+            WHERE state = 'in_flight';]], self.clock())
         if not ok then return nil, e end
         return d:run("UPDATE sync_outbox SET sent_intent = NULL WHERE sent_intent IS NOT NULL;")
     end)
