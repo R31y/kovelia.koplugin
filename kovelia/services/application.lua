@@ -15,6 +15,7 @@ local Search = require("kovelia.services.search")
 local Library = require("kovelia.services.library")
 local Reading = require("kovelia.services.reading")
 local Download = require("kovelia.services.download")
+local Covers = require("kovelia.services.covers")
 local Identity = require("kovelia.domain.identity")
 local Language = require("kovelia.domain.language")
 
@@ -23,7 +24,8 @@ Application.__index = Application
 
 -- opts: data_dir, source (DataSource), bus (WorkerBus), scheduler {schedule, cancel}, clock,
 -- is_offline (function -> bool), screen {w, h}, is_protected (function(path) -> bool; default: a sidecar),
--- mem_mib (device memory: packaging budget)
+-- mem_mib (device memory: packaging budget), cover_memory (bytes of the image memory LRU),
+-- cover_slots, cover_key (URL -> key; tests only)
 function Application.new(opts)
     assert(type(opts.data_dir) == "string" and #opts.data_dir > 0, "Application needs a data directory")
     DataSource.validate(opts.source)
@@ -46,6 +48,10 @@ function Application.new(opts)
     self.reading = Reading.new{bus = self.bus, library = self.library, screen = opts.screen,
         settings = function() return self:languageSettings() end}
     self.download = Download.new{reading = self.reading, library = self.library, mem_mib = opts.mem_mib, clock = self.clock}
+    local scheduler = opts.scheduler or {}
+    self.covers = Covers.new{store = function() return self.global end, bus = self.bus, schedule = scheduler.schedule,
+        unschedule = scheduler.cancel, memory_budget = opts.cover_memory, max_in_flight = opts.cover_slots,
+        key_of = opts.cover_key}
     self.session:onChange(function() self:_switchAccount() end)
     self:_switchAccount()
     return self
@@ -114,11 +120,18 @@ function Application:onNetworkConnected()
     self.sync:resetNetworkSession()
     self.sync:flush()
     self.download:resume()
+    self.covers:resume()
 end
 
 function Application:onResume()
     self.sync:flush()
     self.download:resume()
+    self.covers:resume()
+end
+
+-- Suspend: the bus drops cover and prefetch jobs; the cover queue waits for resume().
+function Application:onSuspend()
+    self.covers:pause()
 end
 function Application:onOpened() self.sync:flush() end
 

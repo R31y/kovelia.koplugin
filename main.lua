@@ -41,6 +41,10 @@ function Kovelia.app()
         local Device = require("device")
         shared_app = Application.new{
             screen = {w = Device.screen:getWidth(), h = Device.screen:getHeight()},
+            -- ARCHITECTURE 9: image memory LRU 2 MiB on PW-class, 6 MiB on Scribe-class screens.
+            cover_memory = (Device.screen:getWidth() * Device.screen:getHeight() > 1600 * 2200) and 6 * 1024 * 1024
+                or 2 * 1024 * 1024,
+            cover_slots = (Device.screen:getWidth() * Device.screen:getHeight() > 1600 * 2200) and 3 or 2,
             data_dir = DataStorage:getDataDir() .. "/" .. Config.data_dir,
             source = Source.new{bus = bus},
             bus = bus,
@@ -149,6 +153,7 @@ end
 -- The reader position is written before the bus stops (ARCHITECTURE 7).
 function Kovelia:onSuspend()
     self:_reader("onSuspend")
+    if shared_app then shared_app:onSuspend() end
     if shared_bus then shared_bus:onSuspend() end
 end
 function Kovelia:onResume()

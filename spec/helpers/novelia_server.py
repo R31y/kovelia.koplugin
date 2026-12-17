@@ -90,6 +90,8 @@ def tampered(data):
 
 
 VOLUME_FILES = {}
+# Real cover samples for benchmarks are kept outside the repository (KOVELIA_COVER_DIR).
+COVER_DIR = os.environ.get("KOVELIA_COVER_DIR")
 
 state = {"users": fresh_users(), "tokens": {}, "refresh": {}, "faults": [], "log": [], "ttl": 7200, "seq": 0}
 
@@ -374,6 +376,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 else:
                     data = small_epub()
             return self.send_file(data)
+        if parts[0] == "cover" and len(parts) == 2 and COVER_DIR and parts[1].replace(".", "").isalnum():
+            path = os.path.join(COVER_DIR, parts[1])
+            if not os.path.isfile(path):
+                return 404, "no cover", None
+            with open(path, "rb") as fp:
+                return 200, fp.read(), {"Content-Type": "image/jpeg"}
         if parts[0] == "img" and len(parts) == 2:
             data = IMAGES.get(parts[1].rsplit(".", 1)[0])
             if data is None:

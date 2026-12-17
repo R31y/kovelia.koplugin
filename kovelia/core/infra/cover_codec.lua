@@ -52,9 +52,69 @@ local function decode_webp_gray(bytes)
     return gray
 end
 
+-- JPEG straight to grayscale at the largest DCT scale (1/8, 1/4, 1/2, 1) not below the target, so a
+-- 1737x2456 cover is decoded as 434x614 gray (0.27 MB) instead of a full RGB raster (12.8 MB).
+-- nil when turbojpeg cannot (CMYK, damaged data): the MuPDF path below takes it.
+local tj
+local function turbojpeg()
+    if tj ~= nil then return tj or nil end
+    tj = false
+    local ffi = require("ffi")
+    local ok = pcall(function()
+        require("ffi/turbojpeg_h")
+        pcall(ffi.cdef, "typedef struct { int num; int denom; } kvl_tjscalingfactor;")
+        pcall(ffi.cdef, "int kvl_tj3SetScalingFactor(void *handle, kvl_tjscalingfactor sf) __asm__(\"tj3SetScalingFactor\");")
+        local lib = ffi.loadlib("turbojpeg", "0.5.0", "turbojpeg", "0.4.0", "turbojpeg", "0.3.0", "turbojpeg")
+        local _ = lib.kvl_tj3SetScalingFactor
+        tj = lib
+    end)
+    return ok and tj or nil
+end
+
+local SCALES = {8, 4, 2, 1}
+local function decode_jpeg_gray(bytes, w, h, tw, th)
+    local lib = turbojpeg()
+    if not lib then return nil end
+    local ffi = require("ffi")
+    local Blitbuffer = require("ffi/blitbuffer")
+    -- From turbojpeg 3.2 tj3Init is a macro over tj3InitVersion (as in KOReader's ffi/jpeg.lua).
+    local init = pcall(function() return lib.tj3Init ~= nil end) and lib.tj3Init
+        or function(t) return lib.tj3InitVersion(t, lib.TURBOJPEG_VERSION_NUMBER) end
+    local handle = init(lib.TJINIT_DECOMPRESS)
+    if handle == nil then return nil end
+    local gray
+    local ok = pcall(function()
+        local data = ffi.cast("const unsigned char*", bytes)
+        assert(lib.tj3DecompressHeader(handle, data, #bytes) >= 0)
+        local denom = 1
+        for _, d in ipairs(SCALES) do
+            if math.ceil(w / d) >= tw and math.ceil(h / d) >= th then denom = d; break end
+        end
+        assert(lib.kvl_tj3SetScalingFactor(handle, ffi.new("kvl_tjscalingfactor", {1, denom})) == 0)
+        local sw, sh = math.ceil(w / denom), math.ceil(h / denom)
+        gray = Blitbuffer.new(sw, sh, Blitbuffer.TYPE_BB8)
+        assert(lib.tj3Decompress8(handle, data, #bytes, ffi.cast("unsigned char*", gray.data), gray.stride, lib.TJPF_GRAY) >= 0)
+    end)
+    lib.tj3Destroy(handle)
+    if not ok then
+        if gray then pcall(gray.free, gray) end
+        return nil
+    end
+    return gray
+end
+
 -- A BB8 of tw x th, owned by the caller.
-local function render_gray(bytes, mime, tw, th)
+local function render_gray(bytes, mime, tw, th, w, h)
     local Mupdf = require("ffi/mupdf")
+    if mime == "image/jpeg" and w and h then
+        local gray = decode_jpeg_gray(bytes, w, h, tw, th)
+        if gray then
+            if gray:getWidth() == tw and gray:getHeight() == th then return gray end
+            local ok, scaled = pcall(Mupdf.scaleBlitBuffer, gray, tw, th)
+            if not ok or scaled ~= gray then pcall(gray.free, gray) end
+            if ok then return scaled end
+        end
+    end
     if mime == "image/webp" then
         local gray = decode_webp_gray(bytes)
         if not gray then
@@ -90,7 +150,7 @@ function CoverCodec.encode(bytes, mime, opts)
     local tw, th = fit(w, h, opts.max_w or CoverCodec.MAX_W, opts.max_h or CoverCodec.MAX_H)
     local gray
     local ok, packed = pcall(function()
-        gray = render_gray(bytes, mime, tw, th)
+        gray = render_gray(bytes, mime, tw, th, w, h)
         return assert(ZstdBB.compressToString(gray))
     end)
     if gray then pcall(gray.free, gray) end
@@ -107,7 +167,7 @@ function CoverCodec.illustration(bytes, mime, max_w, max_h, path)
     local tw, th = fit(w, h, max_w, max_h)
     local gray
     local ok, written = pcall(function()
-        gray = render_gray(bytes, mime, tw, th)
+        gray = render_gray(bytes, mime, tw, th, w, h)
         return CoverCodec.writePng(gray, path)
     end)
     if gray then pcall(gray.free, gray) end
