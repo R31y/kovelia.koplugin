@@ -1,11 +1,11 @@
--- Novelia capabilities. Write capabilities start "unverified" and change to "verified" only after
--- scripts/write-probe.lua has passed on a real account (BENCHMARK 4); the evidence is
--- docs/capabilities.json. Unverified writes are neither offered nor sent.
+-- Novelia capabilities. Write capabilities are "verified" only after scripts/write-probe.lua has passed
+-- on a real account (BENCHMARK 4); the evidence is docs/capabilities.json (2026-12-16, both verified).
+-- Unverified writes are neither offered nor sent.
 local Capabilities = {}
 
 Capabilities.DEFAULT = {
-    progress_write = "unverified",
-    favorite_write = "unverified",
+    progress_write = "verified",
+    favorite_write = "verified",
     rank_providers = {"syosetu", "kakuyomu"},
     comments_read = true,
     wenku_progress = false,
