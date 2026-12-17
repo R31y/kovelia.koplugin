@@ -52,3 +52,4 @@ core 以复制加参数化的方式取自 ESJReader v2（`E:/aigent/esjzone.kopl
 - Stage 4：`infra/cover_codec.lua` 的 JPEG 先经 turbojpeg 以不小于目标尺寸的最大 DCT 缩放（1/8、1/4、1/2）直接解为灰度，再由 MuPDF 缩放；`tj3SetScalingFactor` 以私有结构 `kvl_tjscalingfactor` 与符号重定向 `kvl_tj3SetScalingFactor` 声明（KOReader 的 turbojpeg_h 未声明它）；失败时回退 MuPDF 全图解码。1737×2456 封面解码由 12.8 MB RGB 降为 0.27 MB 灰度。
 - Stage 4 审查修复：`worker/bus.lua` 新增 `promote(job_id)`，把已提交的后台任务改按前台节奏取结果（前台打开与进行中的预取合并时使用）。
 - Stage 4 审查修复：Worker 在 `bye`（idle、heap_recycle、rss_recycle）中报告收到的请求帧数 `requests_received`，入站缓冲还有半帧时不做退出判断；Bus 按本 epoch 的发送序号把 Worker 没收到的请求以原 job id 转交新 Worker（`_sendReq`、`_takeUnreceived`），不再结算为 `WORKER_RESTARTED`。
+- Stage 4 审查修复：`infra/image_probe.lua` 对 WebP 另设 8 Mi 像素上限（RGBA 与 BB8 同时驻留，32 + 8 MiB）；`worker/posix_ipc.lua` 新增 `readHwmKb`，Worker 的 `bye` 带 `hwm_kb`，供 P6 统计每个 Worker 的峰值。

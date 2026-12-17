@@ -7,6 +7,9 @@ ImageProbe.SOURCE_LIMIT = 16 * 1024 * 1024
 -- memory: 16 Mi pixels covers 3500x3500 Novelpia PNGs and 2900x4215 WebPs (~80 MiB peak working
 -- memory for still WebP RGBA + BB8 before freeing) while rejecting decompression bombs.
 ImageProbe.PIXEL_LIMIT = 16 * 1024 * 1024
+-- WebP holds the RGBA raster and the BB8 together: 8 Mi pixels is 32 + 8 MiB, inside the worker's
+-- 64 MiB task peak on Paperwhite-class devices.
+ImageProbe.WEBP_PIXEL_LIMIT = 8 * 1024 * 1024
 ImageProbe.SIDE_LIMIT = 8192
 
 local function u16(s,p) local a,b=s:byte(p,p+1); return b and a*256+b or 0 end
@@ -68,6 +71,7 @@ function ImageProbe.check(bytes, mime)
     if w < 1 or h < 1 or w > ImageProbe.SIDE_LIMIT or h > ImageProbe.SIDE_LIMIT or w * h > ImageProbe.PIXEL_LIMIT then
         return nil, nil, "COVER_TOO_LARGE"
     end
+    if mime == "image/webp" and w * h > ImageProbe.WEBP_PIXEL_LIMIT then return nil, nil, "COVER_TOO_LARGE" end
     return w, h
 end
 

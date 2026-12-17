@@ -170,6 +170,13 @@ function ReaderPort:attach(ui, pub)
         self.current_index = self.last_xpointer and self:_chapterIndex(ui, self.last_xpointer)
         self.ready = true
     end
+    -- The requested chapter is applied right after the ReaderReady dispatch (ReaderRolling has restored
+    -- KOReader's own position by then), before the first repaint: the first screen is the target.
+    if pending and type(ui.postReaderReadyCallback) == "table" then
+        ui:registerPostReaderReadyCallback(function()
+            if gen == self.generation and ui.document then self:_applyPending(ui) end
+        end)
+    end
     self.schedule(ReaderPort.CAPTURE_DELAY, self.capture_timer)
     return true
 end

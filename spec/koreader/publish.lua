@@ -101,6 +101,18 @@ local function worker_mem(pid)
     return out
 end
 
+-- Memory of the worker alive now (a recycled worker is replaced by the ping).
+local function live_mem()
+    local v
+    bus:submit("ping", {}, nil, function(r) v = r end)
+    local deadline = Telemetry.monotonicNow() + 15
+    while not v do
+        assert(Telemetry.monotonicNow() < deadline, "ping")
+        coroutine.yield()
+    end
+    return worker_mem(v.pid)
+end
+
 -- Kept chapter: the fragment and its illustrations copied out of staging, in pack's input shape.
 local function keeper(name)
     local kept = {}
@@ -137,6 +149,12 @@ local scenario = function()
     lfs.mkdir(staging)
     bus = Bus.new{plugin_root = root, staging_dir = staging, idle_timeout_s = 60, task_lanes = Specs.lanes(),
         worker_options = {test_origin = base}, config = {test_mode = true}}
+    -- Every worker that exits reports its peak (VmHWM) in its bye; all of them count for P6.
+    local byes = {}
+    rawset(bus, "_settleFrame", function(self, msg, ...)
+        if msg.kind == "bye" then byes[#byes + 1] = msg.payload end
+        return Bus._settleFrame(self, msg, ...)
+    end)
     local pong
     bus:submit("ping", {}, nil, function(v) pong = v end)
     wait_until(function() return pong end, 15, "worker")
@@ -185,7 +203,7 @@ local scenario = function()
     assert(big and big.width <= 600 and big.height <= 800 and big.media_type == "image/png", "large illustration scaled")
     assert(slurp(big.path):sub(1, 8) == "\137PNG\r\n\26\n")
     assert(slurp(ci.chapter.path):find("［插图未能下载］", 1, true))
-    results.worker_after_images = worker_mem(pong.pid)
+    results.worker_after_images = live_mem()
     print(string.format("PASS chapter: 10 illustrations + 1 scaled to %dx%d + 1 placeholder in %.0f ms (E6)", big.width, big.height, e6 * 1000))
 
     -- 3. pack: single chapter, three-chapter bilingual with illustrations; EPUBCheck, no error or warning.
@@ -196,7 +214,7 @@ local scenario = function()
     assert(#mv.anchors == 3 and mv.anchors[3].chapter_key == "img10" and #mv.sha256 == 64)
     local ja = pack("ja", {co.chapter}, {}, "ja")
     results.pack_three_chapters_ms = pack_s * 1000
-    results.worker_after_pack = worker_mem(pong.pid)
+    results.worker_after_pack = live_mem()
     -- A fragment changed after it was staged is refused while copying.
     local tampered = {chapter_key = "x", title = "x", path = copy(c1.chapter.path, out_dir .. "/t.xhtml"),
         content_revision = c1.chapter.content_revision}
@@ -247,7 +265,7 @@ local scenario = function()
     assert(jp and jp.code == "INVALID_REQUEST")
     local left_over = 0
     for name in lfs.dir(staging) do if name ~= "." and name ~= ".." then left_over = left_over + 1 end end
-    results.worker_after_volumes = worker_mem(pong.pid)
+    results.worker_after_volumes = live_mem()
     print("PASS wenku_volume: EPUB and TXT verified, CRC damage and web pages refused, ja refused")
 
     -- 6. P4 on the 63 MiB sample.
@@ -258,7 +276,13 @@ local scenario = function()
         assert(v, "P4 download: " .. tostring(e and e.code))
         assert(v.sha256 == want, "streamed SHA-256 matches")
         results.p4 = {bytes = v.bytes, download_ms = v.download_s * 1000, verify_ms = v.verify_s * 1000, total_ms = total * 1000,
-            members = v.members, worker = worker_mem(pong.pid)}
+            members = v.members}
+        -- BENCHMARK P4: the check after the download (v0.1: libarchive 22 ms + Lua SHA-256 558 ms on this
+        -- sample, 591 ms) at least 10x faster. SHA-256 runs inside the download stream; the read-back
+        -- pass reads the file once (bytes_read = its size).
+        results.p4.v01_after_download_ms = 591
+        results.p4.bytes_read_after_download = v.bytes
+        assert(v.verify_s * 1000 * 10 <= 591, string.format("P4 after-download check %.1f ms", v.verify_s * 1000))
         print(string.format("PASS P4: %.2f MiB, download+SHA-256 %.0f ms, read-back verify %.0f ms", v.bytes / 1048576,
             v.download_s * 1000, v.verify_s * 1000))
     end
@@ -266,7 +290,7 @@ local scenario = function()
     -- P6: the worker settles back after the heavy tasks; a ping in between shows the state between tasks.
     local settle = Telemetry.monotonicNow() + 2
     while Telemetry.monotonicNow() < settle do coroutine.yield() end
-    results.worker_settled = worker_mem(pong.pid)
+    results.worker_settled = live_mem()
     -- Back within 2 MiB of the idle heap, or replaced (heap_recycle) by a fresh worker at idle size.
     local again
     bus:submit("ping", {}, nil, function(v) again = v end)
@@ -276,17 +300,19 @@ local scenario = function()
     results.worker_final = worker_mem(again.pid)
     local heap_back = results.worker_final.anon_kib - results.worker_idle.anon_kib
     assert(heap_back <= 2048, "heap back within 2 MiB of idle: +" .. heap_back .. " KiB")
-    local peak = 0
-    for _, k in ipairs({"worker_after_images", "worker_after_pack", "worker_after_volumes"}) do
-        peak = math.max(peak, results[k].hwm_kib or 0)
+    -- Peak over every worker of the run: the ones that exited (their bye) and the one alive now.
+    local peak = assert(results.worker_final.hwm_kib, "peak of the live worker")
+    results.worker_byes = {}
+    for i, b in ipairs(byes) do
+        assert(b.hwm_kb, "bye " .. i .. " (" .. tostring(b.reason) .. ") reports its peak")
+        peak = math.max(peak, b.hwm_kb)
+        results.worker_byes[i] = {reason = b.reason, hwm_kib = b.hwm_kb}
     end
-    if results.p4 then peak = math.max(peak, results.p4.worker.hwm_kib or 0) end
     results.worker_peak_hwm_kib = peak
     assert(peak <= 64 * 1024, "task peak <= 64 MiB")
     print(string.format("PASS P6: idle %d KiB (heap %d), task peak %d KiB, afterwards heap +%d KiB%s", results.worker_idle.rss_kib,
         results.worker_idle.anon_kib, peak, heap_back,
         results.worker_recycled and (" after " .. results.worker_recycled) or ""))
-    results.worker_pid_stable = true
     bus:shutdown()
 end
 

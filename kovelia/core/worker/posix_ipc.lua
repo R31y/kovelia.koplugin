@@ -347,4 +347,14 @@ function PosixIpc.readRssKb()
     return val and tonumber(val) or nil
 end
 
+-- Peak resident set of this process (VmHWM), KiB.
+function PosixIpc.readHwmKb()
+    local f = io.open("/proc/self/status", "rb")
+    if not f then return nil end
+    local text = f:read(16384)
+    f:close()
+    local val = text and text:match("\nVmHWM:%s*(%d+)%s*kB")
+    return val and tonumber(val) or nil
+end
+
 return PosixIpc

@@ -474,7 +474,7 @@ while not shutdown_requested do
         if rss and rss > rss_recycle_kb then
             recycle_pause()
             queue_frame({kind = "bye", payload = {reason = "rss_recycle", rss_kb = rss, poll_wakeups = poll_wakeups,
-                requests_received = requests_received}})
+                requests_received = requests_received, hwm_kb = PosixIpc.readHwmKb()}})
             flush_writer()
             break
         end
@@ -482,13 +482,13 @@ while not shutdown_requested do
         if anon and anon > heap_baseline_kb + heap_margin_kb then
             recycle_pause()
             queue_frame({kind = "bye", payload = {reason = "heap_recycle", anon_kb = anon, baseline_kb = heap_baseline_kb,
-                poll_wakeups = poll_wakeups, requests_received = requests_received}})
+                poll_wakeups = poll_wakeups, requests_received = requests_received, hwm_kb = PosixIpc.readHwmKb()}})
             flush_writer()
             break
         end
         if now - last_activity >= idle_timeout_s then
             queue_frame({kind = "bye", payload = {reason = "idle", poll_wakeups = poll_wakeups,
-                requests_received = requests_received}})
+                requests_received = requests_received, hwm_kb = PosixIpc.readHwmKb()}})
             flush_writer()
             break
         end
