@@ -343,16 +343,30 @@ local scenario = function()
     app.sync:resetNetworkSession()
     ctl{op = "status", method = "GET", prefix = "/api/user/read-history/paused", status = 503}
     wait_until(function() return #requests("GET", "/api/user/read-history/paused") > 0 and
-        account():getIntent("progress", HAMELN.key).last_error:find("PAUSED_UNKNOWN", 1, true) ~= nil end, 15, "timer pass")
+        account():getIntent("progress", HAMELN.key).last_error:find("SERVER_ERROR", 1, true) ~= nil end, 15, "timer pass")
     pass_done()
     local moved = account():getIntent("progress", HAMELN.key)
     assert(moved.state == "retry_wait" and moved.retry_at - os.time() >= 55, "retry time moved on")
     assert(timer_count() == 1)
     assert(account():dropIntent("progress", HAMELN.key)); app.sync:_armTimer()
+    -- The same, when the `paused` read meets a 401 whose renewal is refused: the code stays
+    -- AUTH_REQUIRED, so the next sign-in releases the intent at once.
+    ctl{op = "status", method = "PUT", prefix = "/api/user/read-history/hameln", status = 429, retry_after = 2}
+    assert(S:recordReading(HAMELN, "1"))
+    pass_done()
+    app.sync:resetNetworkSession()
+    ctl{op = "expire_tokens"}; ctl{op = "revoke_refresh", user = "alice"}
+    wait_until(function() return app.session:isExpired() end, 15, "timer pass meets the refused renewal")
+    pass_done()
+    local auth_wait = account():getIntent("progress", HAMELN.key)
+    assert(auth_wait.state == "retry_wait" and auth_wait.last_error:find("AUTH_REQUIRED", 1, true), tostring(auth_wait.last_error))
+    assert(call(function(cb) app.session:login("alice", "pw-a", cb) end))
+    settled()
+    assert(server().users.alice.history["hameln/100"] == "1" and #account():listOutbox() == 0, "released by sign-in")
     -- 5xx backs off one minute, then doubles.
     ctl{op = "status", method = "PUT", prefix = "/api/user/read-history/hameln", status = 503}
     local t5 = os.time()
-    assert(S:recordReading(HAMELN, "1"))
+    assert(S:recordReading(HAMELN, "3"))
     settled()
     waiting = account():getIntent("progress", HAMELN.key)
     assert(waiting.state == "retry_wait" and waiting.retry_at - t5 >= 59 and waiting.retry_at - t5 <= 62, "5xx backoff")

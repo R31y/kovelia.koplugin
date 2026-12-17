@@ -250,13 +250,13 @@ end
 
 function Sync:_replayProgress(store, intent, next)
     if not self:canWriteProgress() then return next(false) end
-    self:_readPaused(function(paused)
+    self:_readPaused(function(paused, pe)
         if paused == nil then
             -- Unknown `paused`: nothing is sent and the intent keeps its state until the next trigger; a
             -- waiting intent moves its retry time on, so the timer does not fire again at once.
             if intent.state == "retry_wait" then
                 return settle(store, intent, {state = "retry_wait", stop = true,
-                    retry_at = self.clock() + backoff((intent.attempts or 0) + 1), error = {code = "PAUSED_UNKNOWN"}}, nil, next)
+                    retry_at = self.clock() + backoff((intent.attempts or 0) + 1), error = {code = pe and pe.code or "PAUSED_UNKNOWN"}}, nil, next)
             end
             return next(true)
         end
