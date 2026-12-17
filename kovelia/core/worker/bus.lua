@@ -208,7 +208,7 @@ end
 
 function Bus:_hasInteractiveInFlight()
     for _, job in pairs(self._jobs) do
-        if job.lane == "interactive" then return true end
+        if job.lane == "interactive" or job.foreground then return true end
     end
     return false
 end
@@ -598,9 +598,12 @@ function Bus:submit(op, payload, opts, on_done, on_progress)
         epoch = self._epoch,
         on_done = on_done,
         on_progress = on_progress,
+        -- The user is waiting for this job: its result is collected at the foreground pace, while the
+        -- worker still runs it in its own lane and slot.
+        foreground = opts.foreground == true,
     }
     self._in_flight = self._in_flight + 1
-    self:_schedulePoll(lane == "interactive")
+    self:_schedulePoll(lane == "interactive" or opts.foreground == true)
     return job_id
 end
 

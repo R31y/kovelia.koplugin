@@ -1,0 +1,350 @@
+-- Stage 4 native end-to-end reading in a real ReaderUI/CREngine with the production plugin (loaded by
+-- PluginLoader, as KOReader does), the production worker tasks and the loopback Novelia:
+--   E1  click a chapter -> ReaderReady -> first repaint, prefetch miss and hit
+--   E2  turn past the end into the next chapter: prefetch hit, miss; jump inside a downloaded volume
+--       (no reload); turn into the next volume (reload); turn back into the previous chapter's end
+--   E3  switch the reading language in the reader, to a profile without and with a local file
+--   P10 store calls: opening ≤ 1 lookup, menu build 0, page turns 0
+--   ARCHITECTURE 7: a manual download stays queued across suspend and finishes after resume
+--   coexistence: a foreign EPUB is never looked up or hooked (run with ESJ_SOURCE_DIR in both orders)
+-- Timings and counters go to KOVELIA_RESULT_FILE.
+-- luacheck: globals G_defaults G_reader_settings
+require("setupkoenv")
+local source = assert(os.getenv("KOVELIA_SOURCE_DIR"))
+local evidence = assert(os.getenv("KOVELIA_EVIDENCE_DIR"))
+local result_file = os.getenv("KOVELIA_RESULT_FILE")
+local esj_dir = os.getenv("ESJ_SOURCE_DIR")
+esj_dir = esj_dir ~= "" and esj_dir or nil
+local order = os.getenv("KVL_ORDER") or "kvl-first"
+package.path = source .. "/?.lua;" .. package.path
+G_defaults = require("luadefaults"):open()
+G_reader_settings = require("luasettings"):open(evidence .. "/settings.reader.lua")
+G_reader_settings:saveSetting("extra_plugin_paths", {evidence .. "/plugins"})
+G_reader_settings:saveSetting("reader_font_face", "Noto Serif CJK SC")
+local ffi = require("ffi")
+pcall(ffi.cdef, "int setenv(const char *name, const char *value, int overwrite);")
+local socket = require("socket")
+local http = require("socket.http")
+local ltn12 = require("ltn12")
+local rapidjson = require("rapidjson")
+
+-- Loopback Novelia, then the plugin's test origin (read when the bus is created).
+local port_file, pid_file = evidence .. "/novelia.port", evidence .. "/novelia.pid"
+os.execute(string.format("python3 %q %q >%q 2>&1 & echo $! > %q", source .. "/spec/helpers/novelia_server.py",
+    port_file, evidence .. "/novelia.log", pid_file))
+local port
+for _ = 1, 100 do
+    local f = io.open(port_file, "rb")
+    if f then port = tonumber(f:read("*a")); f:close() end
+    if port then break end
+    socket.sleep(0.05)
+end
+assert(port, "loopback Novelia did not start")
+local base = "http://127.0.0.1:" .. port
+ffi.C.setenv("KOVELIA_TEST_MODE", "1", 1)
+ffi.C.setenv("KOVELIA_TEST_ORIGIN", base, 1)
+local function kill_server()
+    local f = io.open(pid_file, "rb")
+    local pid = f and tonumber(f:read("*a"))
+    if f then f:close() end
+    if pid then os.execute("kill " .. pid .. " >/dev/null 2>&1") end
+end
+local function server_log()
+    local out = {}
+    local ok, code = http.request{url = base .. "/__ctl/state", sink = ltn12.sink.table(out)}
+    assert(ok and code == 200)
+    return rapidjson.decode(table.concat(out)).log
+end
+
+-- Coexistence: native layers in the requested order before PluginLoader runs either main.lua.
+if esj_dir then
+    local saved = package.path
+    package.path = source .. "/?.lua;" .. esj_dir .. "/?.lua;" .. saved
+    local first, second = "kovelia.core.", "esjzone."
+    if order == "esj-first" then first, second = second, first end
+    for _, prefix in ipairs({first, second}) do
+        for _, m in ipairs({"infra.zlib_stream", "infra.hash", "infra.telemetry", "worker.posix_ipc"}) do require(prefix .. m) end
+    end
+    package.path = saved
+end
+
+-- Application data on a Linux filesystem (the profile may sit on a Windows mount).
+local DataStorage = require("datastorage")
+local data_root = (os.getenv("KOVELIA_DATA_TMP") or "/tmp") .. "/kovelia-reader-" .. os.time() .. "-" .. math.random(1e6)
+-- KOReader keeps its own caches and sidecars under the data directory as well.
+os.execute("mkdir -p '" .. data_root .. "/cache' '" .. data_root .. "/history' '" .. data_root .. "/settings' '" .. data_root .. "/docsettings'")
+DataStorage.getDataDir = function() return data_root end
+
+local Device = require("device")
+require("document/canvascontext"):init(Device)
+require("ui/bidi").setup("zh_CN")
+require("ui/network/manager").isConnected = function() return true end
+local UIManager = require("ui/uimanager")
+local Event = require("ui/event")
+local PluginLoader = require("pluginloader")
+local ReaderUI = require("apps/reader/readerui")
+local Telemetry = require("kovelia.core.infra.telemetry")
+local Epub = require("kovelia.core.infra.epub_writer")
+local ReaderPort = require("kovelia.core.koreader.reader_port")
+
+local K, esj_plugin
+for _, p in ipairs(PluginLoader:loadPlugins()) do
+    if p.name == "kovelia" then K = p end
+    if p.name == "esjzone" then esj_plugin = p end
+end
+assert(K, "PluginLoader did not load kovelia")
+assert(not esj_dir or esj_plugin, "ESJReader installed but not loaded")
+
+local now = Telemetry.monotonicNow
+local results = {order = esj_dir and order or "kovelia-only"}
+
+-- Instrumentation: ReaderReady and the first repaint after it; store calls by name.
+local ready_seq, ready_at, paint_at = 0, nil, nil
+local original_ready = K.onReaderReady
+K.onReaderReady = function(self, ...)
+    local r = original_ready(self, ...)
+    ready_seq, ready_at, paint_at = ready_seq + 1, now(), nil
+    return r
+end
+local original_repaint = UIManager._repaint
+UIManager._repaint = function(self, ...)
+    local dirty = next(self._dirty) ~= nil
+    local r = original_repaint(self, ...)
+    if dirty and ready_at and not paint_at then paint_at = now() end
+    return r
+end
+local calls = {}
+local function count_store(store, label)
+    if not store or rawget(store, "__counted") then return end
+    rawset(store, "__counted", true)
+    local inner = store._call
+    rawset(store, "_call", function(s, name, ...)
+        calls[#calls + 1] = label .. ":" .. name
+        return inner(s, name, ...)
+    end)
+end
+local function calls_since(mark)
+    local out = {}
+    for i = mark + 1, #calls do out[#out + 1] = calls[i] end
+    return out
+end
+
+local function wait_until(pred, timeout, what)
+    local deadline = now() + (timeout or 20)
+    while not pred() do
+        assert(now() < deadline, "timed out: " .. tostring(what))
+        coroutine.yield()
+    end
+end
+local function sleep(seconds)
+    local t = now() + seconds
+    while now() < t do coroutine.yield() end
+end
+local function call(fn, what)
+    local done, v, e = false, nil, nil
+    fn(function(a, b) done, v, e = true, a, b end)
+    wait_until(function() return done end, 60, what)
+    return v, e
+end
+
+-- Starts an operation and waits until a reader is ready and painted. Returns ms to ReaderReady and
+-- to the first repaint (the text is on screen and the reader takes input).
+local function reader_open(start, what, foreign)
+    local seq = ready_seq
+    local t0 = now()
+    start()
+    wait_until(function() return ready_seq > seq and paint_at end, 60, what)
+    if not foreign then
+        local p = K.port()
+        wait_until(function() return p.ready end, 10, what .. " capture")
+    end
+    return {ready_ms = (ready_at - t0) * 1000, interactive_ms = (paint_at - t0) * 1000}
+end
+local function controller() return assert(ReaderUI.instance).kovelia.reader_controller end
+local function current_file() return ReaderUI.instance and ReaderUI.instance.document and ReaderUI.instance.document.file end
+
+local scenario = function()
+    local app = K.app()
+    local bus = K.bus()
+    count_store(app.global, "global")
+    local book = assert(call(function(cb) app.catalog:webDetail({provider_id = "hameln", novel_id = "100"}, cb) end, "detail"))
+    count_store(app:account(), "account")
+    local profile = assert(app.reading:profile(book))
+
+    -- E1 miss: nothing local; fetch, pack, open.
+    local e1_miss = reader_open(function()
+        app.reading:openChapter(book, "1", {}, function(pub, err)
+            assert(pub, err and err.message)
+            ReaderPort.open(pub, {chapter_id = "1", user = true, context = book})
+        end)
+    end, "E1 miss")
+    local p = K.port()
+    assert(p.publication.kind == "chapter" and p.publication.chapters[1].chapter_id == "1")
+    assert(controller():attached())
+    results.e1_miss = e1_miss
+
+    local mark = #calls
+    -- Chapter entry checkpoint after 2 s, then the next chapter is prefetched.
+    wait_until(function() return app.library:findChapter(book.ref.key, "2", profile.key) end, 30, "prefetch of 2")
+    local writes = calls_since(mark)
+    local wrote_progress = false
+    for _, c in ipairs(writes) do if c == "account:recordProgress" then wrote_progress = true end end
+    assert(wrote_progress, "chapter entry checkpoint written")
+
+    -- P10 page turns: no store call, no lookup.
+    local ui = ReaderUI.instance
+    -- Turns stay inside the chapter: the last page would continue into chapter 2.
+    ui.rolling:onGotoPage(1)
+    sleep(0.2)
+    local lookups
+    mark, lookups = #calls, p.stats.lookups
+    local pages = ui.document:getPageCount()
+    local turns = math.min(3, pages - 1)
+    assert(turns >= 1, "chapter 1 has more than one page")
+    for _ = 1, turns do ui.rolling:onGotoViewRel(1); sleep(0.2) end
+    assert(ReaderUI.instance == ui, "still in chapter 1")
+    results.p10_page_turns = turns
+    assert(#calls_since(mark) == 0, "page turns touch no store: " .. table.concat(calls_since(mark), ","))
+    assert(p.stats.lookups == lookups)
+    results.p10_page_turn_calls = 0
+
+    -- P10 menu: KOReader's reader menu with Kovelia's items, and the items' state functions.
+    mark = #calls
+    ui.menu:onShowMenu()
+    local items = controller():menuItems()
+    for _, it in ipairs(items[3].sub_item_table) do it.checked_func() end
+    for _, it in ipairs(items) do if it.enabled_func then it.enabled_func() end end
+    ui.menu:onCloseReaderMenu()
+    local menu_calls = calls_since(mark)
+    assert(#menu_calls == 0, "menu touches no store: " .. table.concat(menu_calls, ","))
+    results.p10_menu_calls = #menu_calls
+
+    -- E2 prefetch hit: past the end of chapter 1 into the prefetched chapter 2.
+    local prefetched = app.library:findChapter(book.ref.key, "2", profile.key)
+    ui.rolling:onGotoPercent(100)
+    sleep(0.3)
+    mark, lookups = #calls, p.stats.lookups
+    results.e2_prefetch_hit = reader_open(function() ReaderUI.instance.rolling:onGotoViewRel(1) end, "E2 hit")
+    assert(current_file() == prefetched.path, "opened the prefetched file")
+    assert(p.stats.lookups - lookups <= 1, "opening looked the file up at most once")
+    results.p10_open_lookups = p.stats.lookups - lookups
+    local open_calls = {}
+    for _, c in ipairs(calls_since(mark)) do if not c:match("recordProgress$") then open_calls[#open_calls + 1] = c end end
+    results.p10_open_calls = open_calls
+    assert(#open_calls <= 1, "opening the next chapter: at most one store query: " .. table.concat(open_calls, ","))
+
+    -- E2 prefetch miss: straight on, before chapter 2's checkpoint has prefetched chapter 3.
+    ReaderUI.instance.rolling:onGotoPercent(100)
+    results.e2_prefetch_miss = reader_open(function() ReaderUI.instance.rolling:onGotoViewRel(1) end, "E2 miss")
+    assert(p.publication.chapters[1].chapter_id == "3")
+    -- Backwards from the first page of chapter 3 lands at the end of chapter 2.
+    sleep(0.3)
+    results.e2_back = reader_open(function() ReaderUI.instance.rolling:onGotoViewRel(-1) end, "E2 back")
+    assert(p.publication.chapters[1].chapter_id == "2")
+    local back_pos = ReaderUI.instance.rolling:getLastPercent()
+    assert(back_pos and back_pos > 0.5, "entered the previous chapter at its end: " .. tostring(back_pos))
+
+    -- Downloads: volume 1 (chapters 1-5), volume 2 (illustrated and partly translated chapters).
+    local v1 = assert(app.download:enqueue(book, {kind = "volume", title = "第一卷", chapter_ids = {"1", "2", "3", "4", "5"}}))
+    -- A manual download stays queued while the device sleeps and continues afterwards.
+    UIManager:broadcastEvent(Event:new("Suspend"))
+    sleep(0.3)
+    local held = app:account():getJob(v1.job_id)
+    assert(held.state == "queued" or held.state == "done", "download kept across suspend: " .. tostring(held.state))
+    results.download_across_suspend = held.state
+    UIManager:broadcastEvent(Event:new("Resume"))
+    wait_until(function() return app:account():getJob(v1.job_id).state == "done" end, 60, "volume 1")
+    local v2 = assert(app.download:enqueue(book, {kind = "volume", title = "第二卷", chapter_ids = {"img10", "partial"}}))
+    wait_until(function() return app:account():getJob(v2.job_id).state == "done" end, 60, "volume 2")
+    local vol1 = app.library:findChapter(book.ref.key, "4", profile.key)
+    assert(vol1.pinned and vol1.kind == "volume" and #vol1.chapters == 5)
+
+    -- E2 in-volume: open chapter 4 from the volume, then the next chapter is a jump in the same file.
+    reader_open(function()
+        app.reading:openChapter(book, "4", {}, function(pub) ReaderPort.open(pub, {chapter_id = "4", user = true, context = book}) end)
+    end, "volume open")
+    assert(current_file() == vol1.path)
+    local reader_before, doc_before = ReaderUI.instance, ReaderUI.instance.document
+    local t0 = now()
+    controller():step(1)
+    wait_until(function() return p.current_index == 5 or (p:position() or {}).chapter_id == "5" end, 10, "jump")
+    results.e2_in_volume_ms = (now() - t0) * 1000
+    assert(ReaderUI.instance == reader_before and ReaderUI.instance.document == doc_before, "no reload inside a volume")
+    sleep(0.3)
+    assert(p:position().chapter_id == "5", "landed on chapter 5")
+
+    -- E2 next volume: past the end of chapter 5 opens volume 2 at the illustrated chapter.
+    ReaderUI.instance.rolling:onGotoPercent(100)
+    sleep(0.3)
+    local vol2 = app.library:findChapter(book.ref.key, "img10", profile.key)
+    results.e2_cross_volume = reader_open(function() ReaderUI.instance.rolling:onGotoViewRel(1) end, "E2 cross volume")
+    assert(current_file() == vol2.path)
+    sleep(0.3)
+    assert(p:position().chapter_id == "img10")
+
+    -- E3: the reading language changes in the reader; the chapter reopens under the new profile.
+    reader_open(function()
+        app.reading:openChapter(book, "2", {}, function(pub) ReaderPort.open(pub, {chapter_id = "2", user = true, context = book}) end)
+    end, "back to 2")
+    local old_profile = p.publication.profile_key
+    local translators = app:languageSettings().translators
+    results.e3_miss = reader_open(function() controller():switchLanguage({mode = "zh_ja", translators = translators}) end, "E3 miss")
+    assert(p.publication.profile_key ~= old_profile and p.publication.chapters[1].chapter_id == "2")
+    results.e3_hit = reader_open(function() controller():switchLanguage({mode = "zh", translators = translators}) end, "E3 hit")
+    assert(p.publication.profile_key == old_profile and current_file() == vol1.path, "back to the downloaded volume")
+    sleep(0.3)
+    assert(p:position().chapter_id == "2")
+
+    -- A chapter without translation in the selected sources is reported; nothing opens.
+    local _, nt = call(function(cb) app.reading:openChapter(book, "untranslated", {}, cb) end, "untranslated")
+    assert(nt and nt.code == "NO_CHAPTER_TRANSLATION")
+
+    -- Coexistence: a foreign EPUB is not looked up, not hooked, and its end is left to KOReader.
+    local foreign = evidence .. "/foreign.epub"
+    os.remove(foreign)
+    assert(Epub.build{path = foreign, title = "外部书", language = "zh-CN", source_url = "https://example.com/", book_id = "x",
+        revision = "1", chapters = {{chapter_key = "1", title = "外部", xhtml = string.rep("<p>外部书正文。</p>", 50)}}})
+    mark, lookups = #calls, p.stats.lookups
+    reader_open(function() ReaderUI.instance:switchDocument(foreign, true) end, "foreign", true)
+    assert(current_file() == foreign and not p.publication, "the Kovelia publication was closed")
+    assert(p.stats.lookups == lookups and #calls_since(mark) == 0, "foreign book: no lookup, no store call")
+    local fc = ReaderUI.instance.kovelia and ReaderUI.instance.kovelia.reader_controller
+    assert(not ReaderUI.instance.__kovelia_hooked and not (fc and fc:attached()), "foreign book not hooked")
+    if esj_plugin then assert(ReaderUI.instance.esjzone, "ESJReader instance present") end
+    local log_before = #server_log()
+    ReaderUI.instance.rolling:onGotoPercent(100)
+    ReaderUI.instance.rolling:onGotoViewRel(1)
+    sleep(0.5)
+    assert(#server_log() == log_before and current_file() == foreign, "turning past a foreign book's end stays in KOReader")
+    UIManager:broadcastEvent(Event:new("CloseReaderMenu"))
+    results.store_calls_total = #calls
+    ReaderUI.instance:onClose()
+    bus:shutdown()
+end
+
+local co = coroutine.create(scenario)
+local finished, failure = false, nil
+local function tick()
+    local ok, e = coroutine.resume(co)
+    if not ok then
+        local message = type(e) == "table" and ("error " .. tostring(e.code) .. ": " .. tostring(e.message)) or tostring(e)
+        failure = debug.traceback(co, message) or message
+    end
+    if not ok or coroutine.status(co) == "dead" then
+        finished = true
+        UIManager:quit(0)
+        return
+    end
+    UIManager:scheduleIn(0.01, tick)
+end
+UIManager:show(require("ui/widget/container/widgetcontainer"):new{dimen = Device.screen:getSize():copy(), covers_fullscreen = true})
+UIManager:scheduleIn(0.05, tick)
+UIManager:run()
+kill_server()
+if result_file then
+    local f = assert(io.open(result_file, "w")); f:write(rapidjson.encode(results)); f:close()
+end
+os.execute("rm -rf '" .. data_root .. "'")
+assert(finished and not failure, failure or "scenario did not finish")
+print("PASS reader: E1, E2, E3, P10, suspend and foreign books (" .. results.order .. ")")
+os.exit(0)

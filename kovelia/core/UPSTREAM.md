@@ -47,3 +47,4 @@ core 以复制加参数化的方式取自 ESJReader v2（`E:/aigent/esjzone.kopl
 - Stage 4：`infra/epub_writer.lua` 新增 `options.on_entry`（每写完一个条目回调一次，Worker 在此让出，返回假值即取消）与样式 `p.kvl-note`、`p.kvl-img`；`infra/cover_codec.lua` 新增 `CoverCodec.illustration`（插图超出设备尺寸时缩放为灰度 PNG）；`infra/http.lua` 新增仅测试模式生效的 `asset_test_origin`（回环地址替代公开图片主机），图片应答判定抽出为 `Http._assetResult`。
 - Stage 4：`worker/entry.lua` 在一批任务全部结束后执行两次完整 GC 与 `malloc_trim(0)`，使任务峰值后 RSS 回落；`ctx.http` 透传 `asset_test_origin`。
 - Stage 4：`worker/posix_ipc.lua` 新增 `readAnonKb`（`RssAnon`）；`worker/entry.lua` 记录启动后的堆基线，空闲时堆高出基线超过 `options.heap_margin_kb`（默认 2048）即以 `heap_recycle` 退出，下次请求重新启动（LuaJIT 分配器不归还已释放的段）。
+- Stage 4：`worker/bus.lua` 的 `submit` 新增 `opts.foreground`：用户正在等待的后台 lane 任务（点开章节、切换语言）按前台节奏轮询结果，Worker 端 lane 与槽位不变。

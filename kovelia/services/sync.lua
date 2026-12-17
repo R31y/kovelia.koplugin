@@ -75,13 +75,14 @@ function Sync:_failure(intent, err, wrote)
     return {state = "failed", error = brief}
 end
 
--- Local reading (Stage 4's reading service calls this when a chapter is entered and shown).
--- ref: Identity.book; returns {intent_id}. Wenku reading, prefetch and downloads never write back.
-function Sync:recordReading(ref, chapter_id, position, title)
+-- A local checkpoint. ref: Identity.book; returns {intent_id}. A website intent goes with it only when
+-- opts.intent ~= false (the reader entered the chapter); wenku reading, prefetch and downloads never
+-- write back.
+function Sync:recordReading(ref, chapter_id, position, title, opts)
     local store = self.account()
     if not store then return nil, Errors.new("ACCOUNT_CHANGED", "账号已切换") end
     local intent
-    if ref.kind == "web" and chapter_id and self:canWriteProgress() then
+    if ref.kind == "web" and chapter_id and self:canWriteProgress() and not (opts and opts.intent == false) then
         intent = {provider_id = ref.provider_id, novel_id = ref.novel_id, chapter_id = chapter_id}
     end
     local res, e = store:recordProgress({book_key = ref.key, kind = ref.kind, provider_id = ref.provider_id,

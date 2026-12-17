@@ -1,13 +1,14 @@
 -- UI composition root: one WorkerBus and one Application per KOReader process (shared by the
 -- FileManager and ReaderUI plugin instances), lifecycle events forwarded to them, and the Dispatcher
 -- actions. The Application (databases, session, sync) is built on first open, not at start-up.
--- Screens arrive in Stage 5.
+-- One ReaderPort per process follows the open document; a ReaderController per reader instance binds
+-- it. Screens arrive in Stage 5.
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local UIManager = require("ui/uimanager")
 local Config = require("kovelia.core.config")
 
 -- A process-wide bus: plugin instances come and go with documents, the worker should not.
-local shared_bus, shared_app
+local shared_bus, shared_app, shared_port, active_controller
 
 local Kovelia = WidgetContainer:extend{name = Config.namespace, is_doc_only = false}
 
@@ -22,8 +23,9 @@ function Kovelia.bus()
         shared_bus = WorkerBus.new{
             task_lanes = require("kovelia.adapters.novelia.tasks.specs").lanes(),
             staging_dir = DataStorage:getDataDir() .. "/cache/" .. Config.data_dir .. "-staging",
-            worker_options = {cover_slots = scribe and 3 or 2},
-            -- Loopback servers are allowed only for explicit development runs.
+            -- Loopback servers (KOVELIA_TEST_ORIGIN) are allowed only for explicit development runs.
+            worker_options = {cover_slots = scribe and 3 or 2,
+                test_origin = os.getenv("KOVELIA_TEST_MODE") == "1" and os.getenv("KOVELIA_TEST_ORIGIN") or nil},
             config = {test_mode = os.getenv("KOVELIA_TEST_MODE") == "1"},
         }
     end
@@ -36,7 +38,9 @@ function Kovelia.app()
         local Application = require("kovelia.services.application")
         local Source = require("kovelia.adapters.novelia.data_source")
         local bus = Kovelia.bus()
+        local Device = require("device")
         shared_app = Application.new{
+            screen = {w = Device.screen:getWidth(), h = Device.screen:getHeight()},
             data_dir = DataStorage:getDataDir() .. "/" .. Config.data_dir,
             source = Source.new{bus = bus},
             bus = bus,
@@ -49,6 +53,59 @@ function Kovelia.app()
     end
     return shared_app
 end
+
+-- Kovelia publications live under <data>/kovelia/accounts/; any other document is never looked up, so
+-- opening a foreign book costs no database query and does not start Kovelia's services.
+function Kovelia.ownsFile(path)
+    local DataStorage = require("datastorage")
+    local prefix = DataStorage:getDataDir() .. "/" .. Config.data_dir .. "/accounts/"
+    return type(path) == "string" and path:sub(1, #prefix) == prefix
+end
+
+function Kovelia.port()
+    if not shared_port then
+        local ReaderPort = require("kovelia.core.koreader.reader_port")
+        shared_port = ReaderPort.new{
+            store = function() return (Kovelia.app():account()) end,
+            on_checkpoint = function(pub, position, kind, entered)
+                local ok, e = Kovelia.app():checkpoint(pub, position, kind, entered)
+                if ok and active_controller then active_controller:afterCheckpoint(kind, position) end
+                return ok, e
+            end,
+        }
+    end
+    return shared_port
+end
+
+function Kovelia:controller()
+    if not self.reader_controller then
+        local Controller = require("kovelia.ui.reader_controller")
+        self.reader_controller = Controller.new{app = Kovelia.app(), port = Kovelia.port(), ui = self.ui}
+    end
+    return self.reader_controller
+end
+
+function Kovelia:onReaderReady()
+    local doc = self.ui and self.ui.document
+    if not (doc and Kovelia.ownsFile(doc.file)) then return end
+    local c = self:controller()
+    if c:onReaderReady() then active_controller = c end
+end
+
+function Kovelia:_reader(method)
+    local c = self.reader_controller
+    if c and c:attached() then c[method](c) end
+end
+
+function Kovelia:onPageUpdate() self:_reader("onPageUpdate") end
+function Kovelia:onPosUpdate() self:_reader("onPageUpdate") end
+function Kovelia:onCloseDocument()
+    self:_reader("onCloseDocument")
+    if active_controller == self.reader_controller then active_controller = nil end
+end
+function Kovelia:onKoveliaPendingTarget() self:_reader("onPendingTarget"); return true end
+function Kovelia:onKoveliaNextChapter() local c = self.reader_controller; if c and c:attached() then c:step(1) end; return true end
+function Kovelia:onKoveliaPrevChapter() local c = self.reader_controller; if c and c:attached() then c:step(-1) end; return true end
 
 function Kovelia:init()
     self.ui.menu:registerToMainMenu(self)
@@ -64,12 +121,22 @@ function Kovelia:onDispatcherRegisterActions()
     if not ok or not Dispatcher then return end
     Dispatcher:registerAction(dispatcher_key("open"), {category = "none", event = "KoveliaOpen",
         title = Config.display_name .. "：打开", general = true})
+    Dispatcher:registerAction(dispatcher_key("next_chapter"), {category = "none", event = "KoveliaNextChapter",
+        title = Config.display_name .. "：下一话", reader = true})
+    Dispatcher:registerAction(dispatcher_key("prev_chapter"), {category = "none", event = "KoveliaPrevChapter",
+        title = Config.display_name .. "：上一话", reader = true})
 end
 
 function Kovelia:addToMainMenu(items)
     items[Config.namespace] = {text = Config.display_name, sorting_hint = "more_tools", callback = function()
         self:onKoveliaOpen()
     end}
+    -- In a Kovelia publication: chapter navigation and the reading language, built from memory.
+    local c = self.reader_controller
+    if c and c:attached() then
+        items[Config.namespace .. "_reader"] = {text = Config.display_name .. "：本书", sorting_hint = "navi",
+            sub_item_table_func = function() return c:menuItems() end}
+    end
 end
 
 function Kovelia:onKoveliaOpen()
@@ -79,9 +146,14 @@ function Kovelia:onKoveliaOpen()
 end
 
 -- Lifecycle: forwarded only when the bus exists; nothing is started by an event.
-function Kovelia:onSuspend() if shared_bus then shared_bus:onSuspend() end end
+-- The reader position is written before the bus stops (ARCHITECTURE 7).
+function Kovelia:onSuspend()
+    self:_reader("onSuspend")
+    if shared_bus then shared_bus:onSuspend() end
+end
 function Kovelia:onResume()
     if shared_bus then shared_bus:onResume() end
+    self:_reader("onResume")
     if shared_app then shared_app:onResume() end
 end
 function Kovelia:onNetworkConnected()

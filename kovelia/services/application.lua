@@ -12,12 +12,18 @@ local Session = require("kovelia.services.session")
 local Catalog = require("kovelia.services.catalog")
 local Sync = require("kovelia.services.sync")
 local Search = require("kovelia.services.search")
+local Library = require("kovelia.services.library")
+local Reading = require("kovelia.services.reading")
+local Download = require("kovelia.services.download")
+local Identity = require("kovelia.domain.identity")
+local Language = require("kovelia.domain.language")
 
 local Application = {}
 Application.__index = Application
 
 -- opts: data_dir, source (DataSource), bus (WorkerBus), scheduler {schedule, cancel}, clock,
--- is_offline (function -> bool)
+-- is_offline (function -> bool), screen {w, h}, is_protected (function(path) -> bool; default: a sidecar),
+-- mem_mib (device memory: packaging budget)
 function Application.new(opts)
     assert(type(opts.data_dir) == "string" and #opts.data_dir > 0, "Application needs a data directory")
     DataSource.validate(opts.source)
@@ -36,6 +42,10 @@ function Application.new(opts)
     self.sync = Sync.new{source = self.source, session = self.session, catalog = self.catalog, account = current,
         clock = self.clock, scheduler = opts.scheduler, is_offline = opts.is_offline}
     self.search = Search.new{catalog = self.catalog, account = current}
+    self.library = Library.new{account = current, is_protected = opts.is_protected or Library.hasSidecar}
+    self.reading = Reading.new{bus = self.bus, library = self.library, screen = opts.screen,
+        settings = function() return self:languageSettings() end}
+    self.download = Download.new{reading = self.reading, library = self.library, mem_mib = opts.mem_mib, clock = self.clock}
     self.session:onChange(function() self:_switchAccount() end)
     self:_switchAccount()
     return self
@@ -47,6 +57,7 @@ end
 
 function Application:_openAccount(key)
     local store = SqlStore.new{root = self.data_dir .. "/accounts/" .. key, methods = AccountDB.STORE_METHODS,
+        generation_methods = AccountDB.GENERATION_METHODS,
         open = function() return AccountDB.open(self:accountPath(key), {account_key = key, clock = self.clock}) end}
     -- Nothing can be in flight after a restart; interrupted writes become uncertain.
     local ok, e = store:recoverInFlight()
@@ -73,13 +84,42 @@ function Application:account()
     return self.current, self.account_error
 end
 
+-- Read once per process: the reader menu and every chapter open consult it without a query.
+function Application:languageSettings()
+    if not self._language then self._language = Language.settings(self.global:getPref("language")) end
+    return self._language
+end
+
+function Application:setLanguageSettings(settings)
+    local ok, e = Language.validate(settings)
+    if not ok then return nil, e end
+    local value = {mode = settings.mode, translators = settings.translators}
+    local saved, se = self.global:setPref("language", value)
+    if not saved then return nil, se end
+    self._language = Language.settings(value)
+    return true
+end
+
+-- ReaderPort checkpoint: one local transaction; a website intent only when a web chapter was entered.
+function Application:checkpoint(pub, position, kind, entered)
+    local ref = Identity.fromKey(pub.book_key)
+    if not ref then return nil end
+    local chapter = position.chapter_id or (ref.kind == "web" and pub.chapters[1] and pub.chapters[1].chapter_id) or nil
+    local res, e = self.sync:recordReading(ref, chapter, position, pub.title, {intent = entered and kind == "chapter"})
+    return res ~= nil, e
+end
+
 -- Lifecycle triggers (ARCHITECTURE 6.1): network up, resume, plugin opened.
 function Application:onNetworkConnected()
     self.sync:resetNetworkSession()
     self.sync:flush()
+    self.download:resume()
 end
 
-function Application:onResume() self.sync:flush() end
+function Application:onResume()
+    self.sync:flush()
+    self.download:resume()
+end
 function Application:onOpened() self.sync:flush() end
 
 function Application:close()

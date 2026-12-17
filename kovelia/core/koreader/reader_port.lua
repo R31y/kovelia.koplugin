@@ -1,0 +1,296 @@
+-- KOReader side of reading (ARCHITECTURE 4.5, 5.2, 7): which open document is a publication, where
+-- it is, and when the position is written.
+--   * findPublication: one store query per file and publication generation, positive and negative
+--     answers cached, so page turns and menus never touch the database.
+--   * Position: {pub_id, revision, chapter_id, xpointer, spine_index}. Within one file KOReader's own
+--     sidecar restores the exact place; another file (revision, profile) is entered at the start of
+--     the requested chapter, never by a copied XPointer.
+--   * Writes: Checkpoint decides stall checkpoints; chapter entry (after `chapter_dwell` seconds in
+--     a new chapter), suspend and close are event checkpoints. Each is one on_checkpoint call (one
+--     transaction in the service), which also decides whether a website intent goes with it.
+local Checkpoint = require("kovelia.core.domain.checkpoint")
+
+local ReaderPort = {}
+ReaderPort.__index = ReaderPort
+
+ReaderPort.CHAPTER_DWELL = 2
+ReaderPort.CAPTURE_DELAY = 0.15
+ReaderPort.CACHE_SIZE = 64
+
+local pending_open = {}
+local pending_seq = 0
+
+local function ui_manager() return require("ui/uimanager") end
+
+local function monotonic()
+    local ok, Telemetry = pcall(require, "kovelia.core.infra.telemetry")
+    return ok and Telemetry.monotonicNow() or os.time()
+end
+
+-- opts: store (function -> store with findPublicationByPath and publicationGen), on_checkpoint
+-- (function(pub, position, kind, entered) -> ok, err), schedule, unschedule, clock, checkpoint (options)
+function ReaderPort.new(opts)
+    return setmetatable({store = opts.store, on_checkpoint = opts.on_checkpoint,
+        schedule = opts.schedule or function(delay, fn) ui_manager():scheduleIn(delay, fn) end,
+        unschedule = opts.unschedule or function(fn) ui_manager():unschedule(fn) end,
+        clock = opts.clock or monotonic, checkpoint_opts = opts.checkpoint, chapter_dwell = opts.chapter_dwell or ReaderPort.CHAPTER_DWELL,
+        generation = 0, _cache = {}, _cache_n = 0, _cache_gen = nil, stats = {lookups = 0, checkpoints = 0}}, ReaderPort)
+end
+
+function ReaderPort:findPublication(file)
+    if type(file) ~= "string" then return nil end
+    local store = self.store()
+    if not store then return nil end
+    local gen = store:publicationGen()
+    if self._cache_gen ~= gen then self._cache, self._cache_n, self._cache_gen = {}, 0, gen end
+    local hit = self._cache[file]
+    if hit then return hit.pub end
+    -- A file opened through ReaderPort.open carries its record: no query (P10).
+    local pending = pending_open[file]
+    local pub, e
+    if pending and pending.pub then
+        pub = pending.pub
+    else
+        self.stats.lookups = self.stats.lookups + 1
+        pub, e = store:findPublicationByPath(file)
+        if e then return nil, e end
+    end
+    if self._cache_n >= ReaderPort.CACHE_SIZE then self._cache, self._cache_n = {}, 0 end
+    self._cache[file] = {pub = pub or false}
+    self._cache_n = self._cache_n + 1
+    return pub
+end
+
+-- Opens `pub` in the reader. target: chapter_id (enter at its start), at_end (from a later chapter
+-- backwards), user (the open itself is a reading event: a chapter checkpoint follows), context (the
+-- caller's book data, kept in memory with the attached publication so menus need no query).
+function ReaderPort.open(pub, target)
+    target = target or {}
+    pending_seq = pending_seq + 1
+    pending_open[pub.path] = {id = pending_seq, chapter_id = target.chapter_id, at_end = target.at_end, user = target.user,
+        context = target.context, pub = pub}
+    local ReaderUI = require("apps/reader/readerui")
+    local current = ReaderUI.instance
+    if current and current.document then
+        if current.document.file == pub.path then
+            -- Already open: the attach that consumes the pending target is the jump itself.
+            ui_manager():nextTick(function() current:handleEvent(require("ui/event"):new("KoveliaPendingTarget")) end)
+            return true
+        end
+        -- Deferred so a page-turn event chain is never torn down underneath itself.
+        ui_manager():nextTick(function()
+            if ReaderUI.instance ~= current then return end
+            local ok = pcall(current.switchDocument, current, pub.path, true)
+            if not ok then pending_open[pub.path] = nil end
+        end)
+    else
+        ReaderUI:showReader(pub.path)
+    end
+    return true
+end
+
+function ReaderPort._pendingFor(path) return pending_open[path] end
+function ReaderPort.clearPending() pending_open = {} end
+
+function ReaderPort:_cancel()
+    for _, name in ipairs({"capture_timer", "stall_timer", "chapter_timer"}) do
+        if self[name] then self.unschedule(self[name]); self[name] = nil end
+    end
+end
+
+-- KOReader's table of contents matches the publication when it has one entry per chapter with the
+-- same titles; checked once per document.
+function ReaderPort:_toc(ui)
+    if not (ui and ui.toc) then return nil end
+    if self._toc_checked then return self._toc_valid and ui.toc.toc or nil end
+    if not ui.toc.toc and type(ui.toc.fillToc) == "function" then ui.toc:fillToc() end
+    local toc, chapters = ui.toc.toc, self.publication.chapters
+    local valid = type(toc) == "table" and #toc == #chapters
+    for i = 1, valid and #chapters or 0 do
+        if toc[i].title ~= chapters[i].title then valid = false; break end
+    end
+    self._toc_checked, self._toc_valid = true, valid
+    return valid and toc or nil
+end
+
+function ReaderPort:_xpointer(ui)
+    if ui and ui.rolling and type(ui.rolling.getLastProgress) == "function" then return ui.rolling:getLastProgress() end
+end
+
+function ReaderPort:_chapterIndex(ui, xp)
+    local chapters = self.publication.chapters
+    if #chapters <= 1 then return #chapters == 1 and 1 or nil end
+    local toc = self:_toc(ui)
+    if not toc or type(ui.toc.getTocIndexByPage) ~= "function" then return nil end
+    return ui.toc:getTocIndexByPage(xp)
+end
+
+function ReaderPort:position(ui)
+    ui = ui or self.ui
+    if not self.publication then return nil end
+    local xp = self:_xpointer(ui)
+    local index = xp and self:_chapterIndex(ui, xp)
+    local chapter = index and self.publication.chapters[index]
+    return {pub_id = self.publication.pub_id, revision = self.publication.revision, kind = self.publication.kind,
+        chapter_id = chapter and chapter.chapter_id or nil, spine_index = index, xpointer = xp}
+end
+
+function ReaderPort:attach(ui, pub)
+    self:_cancel()
+    self.generation = self.generation + 1
+    self.ui, self.publication = ui, pub
+    self._toc_checked, self._toc_valid = false, nil
+    self.suspended, self.ready = false, false
+    self.current_index, self.last_xpointer = nil, nil
+    self.checkpoint = Checkpoint.new(self.checkpoint_opts)
+    local pending = pending_open[pub.path]
+    if pending and pending.context then self.context = pending.context
+    elseif not (self.context and self.context_book == pub.book_key) then self.context = nil end
+    self.context_book = pub.book_key
+    local gen = self.generation
+    self.capture_timer = function()
+        self.capture_timer = nil
+        if gen ~= self.generation or not ui.document then return end
+        self:_applyPending(ui)
+        self.last_xpointer = self:_xpointer(ui)
+        self.current_index = self.last_xpointer and self:_chapterIndex(ui, self.last_xpointer)
+        self.ready = true
+    end
+    self.schedule(ReaderPort.CAPTURE_DELAY, self.capture_timer)
+    return true
+end
+
+-- A pending open for this file: jump to the chapter start (or the end of the book when entering
+-- backwards). A requested open counts as entering the chapter.
+function ReaderPort:_applyPending(ui)
+    local pending = pending_open[self.publication.path]
+    if not pending then return end
+    pending_open[self.publication.path] = nil
+    if pending.at_end and ui.rolling then
+        ui.rolling:onGotoPercent(100)
+    elseif pending.chapter_id then
+        self:gotoChapter(pending.chapter_id, ui)
+    end
+    if pending.user then
+        local xp = self:_xpointer(ui)
+        local index = xp and self:_chapterIndex(ui, xp)
+        if index then self:_armChapter(ui, index) end
+    end
+end
+
+function ReaderPort:onPendingTarget()
+    if self.publication and self.ui then self:_applyPending(self.ui) end
+end
+
+-- Jump within the open publication; false when the chapter is not in it.
+function ReaderPort:gotoChapter(chapter_id, ui)
+    ui = ui or self.ui
+    local pub = self.publication
+    local index = pub and pub.chapter_index and pub.chapter_index[chapter_id]
+    if not index or not (ui and ui.rolling) then return false end
+    if #pub.chapters == 1 then ui.rolling:onGotoPercent(0); return true end
+    local toc = self:_toc(ui)
+    local item = toc and toc[index]
+    if not (item and item.xpointer) then return false end
+    ui.rolling:onGotoXPointer(item.xpointer)
+    return true
+end
+
+-- Chapter id `step` chapters away inside the open publication, or nil at its edge.
+function ReaderPort:neighbor(step)
+    local pub, index = self.publication, self.current_index
+    if not (pub and index) then return nil end
+    local c = pub.chapters[index + step]
+    return c and c.chapter_id or nil
+end
+
+function ReaderPort:_write(kind, entered)
+    if not self.publication or not self.on_checkpoint then return false end
+    local position = self:position()
+    if not position then return false end
+    local t0 = monotonic()
+    local ok, e = self.on_checkpoint(self.publication, position, kind, entered == true)
+    self.stats.checkpoints = self.stats.checkpoints + 1
+    self.stats.last_ms = (monotonic() - t0) * 1000
+    if ok then self.checkpoint:written(self.clock(), kind) end
+    return ok, e
+end
+
+function ReaderPort:_armStall()
+    local due = self.checkpoint:nextDue(self.clock())
+    if self.stall_timer then self.unschedule(self.stall_timer); self.stall_timer = nil end
+    if not due then return end
+    local gen = self.generation
+    self.stall_timer = function()
+        self.stall_timer = nil
+        if gen ~= self.generation or self.suspended then return end
+        if self.checkpoint:stallDue(self.clock()) then
+            self:_write("stall")
+        else
+            self:_armStall()
+        end
+    end
+    self.schedule(math.max(0.5, due - self.clock()), self.stall_timer)
+end
+
+function ReaderPort:_armChapter(ui, index)
+    if self.chapter_timer then self.unschedule(self.chapter_timer) end
+    local gen = self.generation
+    self.chapter_timer = function()
+        self.chapter_timer = nil
+        if gen ~= self.generation or self.suspended then return end
+        local xp = self:_xpointer(ui)
+        if xp and self:_chapterIndex(ui, xp) == index then self:_write("chapter", true) end
+    end
+    self.schedule(self.chapter_dwell, self.chapter_timer)
+end
+
+-- PageUpdate / PosUpdate: no write; the position is compared once the event chain has settled.
+function ReaderPort:moved(ui)
+    if not self.publication or not self.ready or self.suspended then return false end
+    if self.capture_timer then return true end
+    local gen = self.generation
+    self.capture_timer = function()
+        self.capture_timer = nil
+        if gen ~= self.generation or not ui.document then return end
+        local xp = self:_xpointer(ui)
+        if not xp or xp == self.last_xpointer then return end
+        self.last_xpointer = xp
+        self.checkpoint:moved(self.clock())
+        self:_armStall()
+        local index = self:_chapterIndex(ui, xp)
+        if index and index ~= self.current_index then
+            self.current_index = index
+            self:_armChapter(ui, index)
+        end
+    end
+    self.schedule(0.1, self.capture_timer)
+    return true
+end
+
+function ReaderPort:suspend()
+    if self.publication and self.ready and self.checkpoint:isDirty() then self:_write("suspend") end
+    self:_cancel()
+    self.generation = self.generation + 1
+    self.suspended = true
+end
+
+function ReaderPort:resume()
+    if not self.publication then return end
+    self.suspended = false
+    self.generation = self.generation + 1
+    if self.ready then
+        self.last_xpointer = self:_xpointer(self.ui)
+    else
+        self:attach(self.ui, self.publication)
+    end
+end
+
+function ReaderPort:close()
+    if self.publication and self.ready and self.checkpoint:isDirty() then self:_write("close") end
+    self:_cancel()
+    self.generation = self.generation + 1
+    self.publication, self.ui, self.ready = nil, nil, false
+end
+
+return ReaderPort

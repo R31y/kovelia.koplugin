@@ -28,7 +28,16 @@ AccountDB.STORE_METHODS = {
     settleIntent = true, dropIntent = true, recoverInFlight = true, nextRetryAt = true, wakeAuthWaits = true,
     getSyncState = true, setBaseline = true, setConflict = true, clearConflict = true, listConflicts = true,
     getSearchHistory = true, addSearchHistory = true, clearSearchHistory = true,
+    putFragment = true, getFragment = true, fragmentStats = true, fragmentPathUsed = true, deleteFragments = true,
+    commitPublication = true, findPublicationByPath = true, getPublication = true, listPublications = true,
+    touchPublication = true, archivePublication = true, removePublication = true, prefetchPublications = true,
+    demotePrefetch = true, filePathUsed = true,
+    saveJob = true, getJob = true, listJobs = true, deleteJob = true,
 }
+
+-- Publication-changing methods: SqlStore bumps publicationGen() after each successful call, which
+-- invalidates ReaderPort's path cache.
+AccountDB.GENERATION_METHODS = {commitPublication = true, archivePublication = true, removePublication = true}
 
 local SQL = Schema.OWNER_SQL .. [[
 CREATE TABLE page_cache (
@@ -84,6 +93,49 @@ CREATE TABLE sync_state (
 CREATE TABLE counters (
     name  TEXT PRIMARY KEY,
     value INTEGER NOT NULL
+);
+CREATE TABLE fragments (
+    book_key         TEXT NOT NULL,
+    chapter_id       TEXT NOT NULL,
+    profile_key      TEXT NOT NULL,
+    content_revision TEXT NOT NULL,
+    path             TEXT NOT NULL,
+    bytes            INTEGER NOT NULL,
+    title            TEXT,
+    assets           TEXT NOT NULL,
+    complete         INTEGER NOT NULL,
+    fetched_at       INTEGER NOT NULL,
+    PRIMARY KEY (book_key, chapter_id, profile_key)
+);
+CREATE INDEX fragments_path ON fragments(path);
+CREATE TABLE publications (
+    pub_id      TEXT PRIMARY KEY,
+    book_key    TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    family_key  TEXT NOT NULL,
+    profile_key TEXT NOT NULL,
+    revision    TEXT NOT NULL,
+    path        TEXT NOT NULL UNIQUE,
+    format      TEXT NOT NULL,
+    bytes       INTEGER NOT NULL,
+    title       TEXT,
+    chapters    TEXT NOT NULL,
+    pinned      INTEGER NOT NULL,
+    archived    INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    accessed_at INTEGER NOT NULL
+);
+CREATE INDEX publications_book ON publications(book_key, profile_key);
+CREATE INDEX publications_family ON publications(book_key, kind, family_key, profile_key);
+CREATE TABLE download_jobs (
+    job_id     TEXT PRIMARY KEY,
+    book_key   TEXT NOT NULL,
+    spec       TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    progress   TEXT NOT NULL,
+    error      TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
 );
 CREATE TABLE search_history (
     kind    TEXT NOT NULL,
@@ -245,6 +297,12 @@ function AccountDB:recordProgress(progress, intent)
             progress.book_key, progress.kind, progress.provider_id, progress.novel_id, progress.title,
             progress.chapter_id, progress.position and encode(progress.position) or nil, now)
         if not ok then return nil, e end
+        -- The publication being read is the most recently used one (prefetch LRU), in the same transaction.
+        local pub_id = type(progress.position) == "table" and progress.position.pub_id
+        if type(pub_id) == "string" then
+            ok, e = d:run("UPDATE publications SET accessed_at = ? WHERE pub_id = ?;", now, pub_id)
+            if not ok then return nil, e end
+        end
         local intent_id
         if intent then
             intent_id, e = enqueue(self, d, "progress", progress.book_key, intent)
@@ -451,6 +509,193 @@ function AccountDB:listConflicts()
     local out = {}
     for i, row in ipairs(rows) do out[i] = sync_row(row) end
     return out
+end
+
+-- Chapter fragments (ARCHITECTURE 4.3): one rendered chapter per effective profile, the building block
+-- of every web-novel publication. Files are content-addressed, so equal text is stored once.
+
+function AccountDB:putFragment(f)
+    return self.db:run([[INSERT INTO fragments(book_key, chapter_id, profile_key, content_revision, path, bytes, title,
+            assets, complete, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(book_key, chapter_id, profile_key) DO UPDATE SET content_revision = excluded.content_revision,
+            path = excluded.path, bytes = excluded.bytes, title = excluded.title, assets = excluded.assets,
+            complete = excluded.complete, fetched_at = excluded.fetched_at;]],
+        f.book_key, f.chapter_id, f.profile_key, f.content_revision, f.path, f.bytes, f.title, encode(f.assets or {}),
+        f.complete and 1 or 0, f.fetched_at or self.clock())
+end
+
+local FRAGMENT_COLS = "book_key, chapter_id, profile_key, content_revision, path, bytes, title, assets, complete, fetched_at"
+local function fragment_row(row)
+    if not row then return nil end
+    return {book_key = row[1], chapter_id = row[2], profile_key = row[3], content_revision = row[4], path = row[5],
+        bytes = row[6], title = row[7], assets = decode(row[8]) or {}, complete = row[9] == 1, fetched_at = row[10]}
+end
+
+function AccountDB:getFragment(book_key, chapter_id, profile_key)
+    local row, e = self.db:queryOne("SELECT " .. FRAGMENT_COLS .. " FROM fragments WHERE book_key = ? AND chapter_id = ? AND profile_key = ?;",
+        {book_key, chapter_id, profile_key})
+    if e then return nil, e end
+    return fragment_row(row)
+end
+
+-- Chapter ids of a work held for a profile (complete ones only): the catalog's "cached" mark.
+function AccountDB:fragmentStats(book_key, profile_key)
+    local rows, e = self.db:queryAll("SELECT chapter_id FROM fragments WHERE book_key = ? AND profile_key = ? AND complete = 1;",
+        {book_key, profile_key})
+    if e then return nil, e end
+    local out = {}
+    for _, row in ipairs(rows) do out[row[1]] = true end
+    return out
+end
+
+function AccountDB:fragmentPathUsed(path)
+    local row, e = self.db:queryOne("SELECT 1 FROM fragments WHERE path = ? OR assets LIKE ? LIMIT 1;", {path, "%" .. path .. "%"})
+    if e then return nil, e end
+    return row ~= nil
+end
+
+-- Removes fragment rows of a work (all profiles, or one); returns their rows for file cleanup.
+function AccountDB:deleteFragments(book_key, profile_key)
+    local rows, e = self.db:queryAll("SELECT " .. FRAGMENT_COLS .. " FROM fragments WHERE book_key = ? AND (? IS NULL OR profile_key = ?);",
+        {book_key, profile_key, profile_key})
+    if e then return nil, e end
+    local ok, de = self.db:run("DELETE FROM fragments WHERE book_key = ? AND (? IS NULL OR profile_key = ?);", book_key, profile_key, profile_key)
+    if not ok then return nil, de end
+    local out = {}
+    for i, row in ipairs(rows) do out[i] = fragment_row(row) end
+    return out
+end
+
+-- Publications -----------------------------------------------------------------------------------
+
+local PUB_COLS = "pub_id, book_key, kind, family_key, profile_key, revision, path, format, bytes, title, chapters, pinned, archived, created_at, accessed_at"
+local function pub_row(row)
+    if not row then return nil end
+    local chapters = decode(row[11]) or {}
+    local index = {}
+    for i, c in ipairs(chapters) do index[c.chapter_id] = i end
+    return {pub_id = row[1], book_key = row[2], kind = row[3], family_key = row[4], profile_key = row[5], revision = row[6],
+        path = row[7], format = row[8], bytes = row[9], title = row[10], chapters = chapters, chapter_index = index,
+        pinned = row[12] == 1, archived = row[13] == 1, created_at = row[14], accessed_at = row[15]}
+end
+local function pub_rows(rows)
+    local out = {}
+    for i, row in ipairs(rows) do out[i] = pub_row(row) end
+    return out
+end
+
+-- Registers a publication file; a re-commit of the same file only renews it. Older revisions of the
+-- family (book, kind, family, profile) beyond the newest `keep` are returned for the caller to delete or,
+-- when protected (open, annotated), to archive (ARCHITECTURE 4.2).
+function AccountDB:commitPublication(p, keep)
+    return self.db:transaction(function(d)
+        local now = self.clock()
+        local ok, e = d:run([[INSERT INTO publications(pub_id, book_key, kind, family_key, profile_key, revision, path, format,
+                bytes, title, chapters, pinned, archived, created_at, accessed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            ON CONFLICT(pub_id) DO UPDATE SET pinned = MAX(pinned, excluded.pinned), archived = 0,
+                accessed_at = excluded.accessed_at, created_at = excluded.created_at;]],
+            p.pub_id, p.book_key, p.kind, p.family_key, p.profile_key, p.revision, p.path, p.format, p.bytes, p.title,
+            encode(p.chapters or {}), p.pinned and 1 or 0, now, now)
+        if not ok then return nil, e end
+        local rows, re = d:queryAll("SELECT " .. PUB_COLS .. [[ FROM publications
+            WHERE book_key = ? AND kind = ? AND family_key = ? AND profile_key = ? AND archived = 0 AND pub_id <> ?
+            ORDER BY created_at DESC, rowid DESC;]], {p.book_key, p.kind, p.family_key, p.profile_key, p.pub_id})
+        if re then return nil, re end
+        local old = {}
+        for i = (keep or 2), #rows do old[#old + 1] = pub_row(rows[i]) end
+        return {stale = old}
+    end)
+end
+
+function AccountDB:findPublicationByPath(path)
+    local row, e = self.db:queryOne("SELECT " .. PUB_COLS .. " FROM publications WHERE path = ?;", {path})
+    if e then return nil, e end
+    return pub_row(row)
+end
+
+function AccountDB:getPublication(pub_id)
+    local row, e = self.db:queryOne("SELECT " .. PUB_COLS .. " FROM publications WHERE pub_id = ?;", {pub_id})
+    if e then return nil, e end
+    return pub_row(row)
+end
+
+-- Readable publications of a work, newest first; profile_key nil: every profile.
+function AccountDB:listPublications(book_key, profile_key)
+    local rows, e = self.db:queryAll("SELECT " .. PUB_COLS .. [[ FROM publications
+        WHERE book_key = ? AND archived = 0 AND (? IS NULL OR profile_key = ?) ORDER BY created_at DESC, rowid DESC;]],
+        {book_key, profile_key, profile_key})
+    if e then return nil, e end
+    return pub_rows(rows)
+end
+
+function AccountDB:touchPublication(pub_id, pin)
+    return self.db:run("UPDATE publications SET accessed_at = ?, pinned = MAX(pinned, ?) WHERE pub_id = ?;",
+        self.clock(), pin and 1 or 0, pub_id)
+end
+
+function AccountDB:archivePublication(pub_id)
+    return self.db:run("UPDATE publications SET archived = 1 WHERE pub_id = ?;", pub_id)
+end
+
+function AccountDB:removePublication(pub_id)
+    return self.db:run("DELETE FROM publications WHERE pub_id = ?;", pub_id)
+end
+
+-- Prefetched (unpinned) chapter publications of every work, least recently used first, with their total.
+function AccountDB:prefetchPublications()
+    local rows, e = self.db:queryAll("SELECT " .. PUB_COLS .. [[ FROM publications
+        WHERE pinned = 0 ORDER BY accessed_at ASC, rowid ASC;]], {})
+    if e then return nil, e end
+    local list, total = pub_rows(rows), 0
+    for _, p in ipairs(list) do total = total + p.bytes end
+    return list, total
+end
+
+-- After a profile change, prefetched files of other profiles are evicted first.
+function AccountDB:demotePrefetch(keep_profile_key)
+    return self.db:run("UPDATE publications SET accessed_at = 0 WHERE pinned = 0 AND profile_key <> ?;", keep_profile_key)
+end
+
+function AccountDB:filePathUsed(path)
+    local row, e = self.db:queryOne("SELECT 1 FROM publications WHERE path = ? LIMIT 1;", {path})
+    if e then return nil, e end
+    return row ~= nil
+end
+
+-- Download jobs ----------------------------------------------------------------------------------
+
+local function job_row(row)
+    if not row then return nil end
+    return {job_id = row[1], book_key = row[2], spec = decode(row[3]), state = row[4], progress = decode(row[5]) or {},
+        error = row[6] and decode(row[6]) or nil, created_at = row[7], updated_at = row[8]}
+end
+local JOB_COLS = "job_id, book_key, spec, state, progress, error, created_at, updated_at"
+
+function AccountDB:saveJob(job)
+    local now = self.clock()
+    return self.db:run([[INSERT INTO download_jobs(job_id, book_key, spec, state, progress, error, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(job_id) DO UPDATE SET spec = excluded.spec, state = excluded.state,
+        progress = excluded.progress, error = excluded.error, updated_at = excluded.updated_at;]],
+        job.job_id, job.book_key, encode(job.spec), job.state, encode(job.progress or {}),
+        job.error and encode(job.error) or nil, job.created_at or now, now)
+end
+
+function AccountDB:getJob(job_id)
+    local row, e = self.db:queryOne("SELECT " .. JOB_COLS .. " FROM download_jobs WHERE job_id = ?;", {job_id})
+    if e then return nil, e end
+    return job_row(row)
+end
+
+function AccountDB:listJobs()
+    local rows, e = self.db:queryAll("SELECT " .. JOB_COLS .. " FROM download_jobs ORDER BY created_at, rowid;", {})
+    if e then return nil, e end
+    local out = {}
+    for i, row in ipairs(rows) do out[i] = job_row(row) end
+    return out
+end
+
+function AccountDB:deleteJob(job_id)
+    return self.db:run("DELETE FROM download_jobs WHERE job_id = ?;", job_id)
 end
 
 -- Search history -------------------------------------------------------------------------------

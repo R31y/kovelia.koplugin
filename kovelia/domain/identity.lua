@@ -27,6 +27,21 @@ function Identity.book(kind, provider_id, novel_id)
         key = key, storage_key = Hash.sha256(key)}
 end
 
+-- Inverse of Identity.book(...).key.
+function Identity.fromKey(key)
+    local parts, i = {}, 1
+    while i <= #key do
+        local len = tonumber(key:match("^(%d+):", i))
+        if not len then return nil end
+        local start = i + #tostring(len) + 1
+        parts[#parts + 1] = key:sub(start, start + len - 1)
+        i = start + len
+    end
+    if #parts ~= 3 then return nil end
+    local ok, ref = pcall(Identity.book, parts[1], parts[2] ~= "" and parts[2] or nil, parts[3])
+    return ok and ref or nil
+end
+
 function Identity.account(uid)
     assert(Identity.validId(uid), "Missing confirmed account ID")
     return Hash.sha256(Identity.pack("novelia-account", uid))
