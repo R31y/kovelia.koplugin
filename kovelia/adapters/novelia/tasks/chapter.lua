@@ -10,6 +10,8 @@ local Errors = require("kovelia.core.domain.errors")
 local Api = require("kovelia.adapters.novelia.tasks.api")
 local Render = require("kovelia.adapters.novelia.chapter_render")
 local Trust = require("kovelia.adapters.novelia.trust")
+local Pack = require("kovelia.adapters.novelia.tasks.pack")
+local Publication = require("kovelia.domain.publication")
 
 local Chapter = {}
 
@@ -56,7 +58,8 @@ local function illustration(ctx, http, url, index, payload)
 end
 
 -- payload: provider_id, novel_id, chapter_id, profile {mode, translators, key}, allow_original,
--- max_w, max_h (device screen).
+-- max_w, max_h (device screen), pack (optional {title, author, book_id, source_url}: also build the
+-- single-chapter EPUB in this job, so opening an uncached chapter is one worker round trip).
 function Chapter.run(ctx, payload)
     local profile = payload.profile
     if type(profile) ~= "table" or type(profile.mode) ~= "string" or type(profile.key) ~= "string" then
@@ -92,9 +95,26 @@ function Chapter.run(ctx, payload)
     if #xhtml > Chapter.MAX_XHTML_BYTES then return nil, Errors.new("CHAPTER_TOO_LARGE", "章节正文超过 4 MiB") end
     local path, pe = ctx.stage("chapter.xhtml", xhtml)
     if not path then return nil, pe end
-    return {provider_id = payload.provider_id, novel_id = payload.novel_id, chapter_id = payload.chapter_id,
-        profile_key = profile.key, title = Render.title(chapter, profile.mode), xhtml_path = path,
-        content_revision = Epub.digest(xhtml), xhtml_sha256 = Hash.sha256(xhtml), bytes = #xhtml, assets = assets,
+    local title = Render.title(chapter, profile.mode)
+    local revision = Epub.digest(xhtml)
+    local packed
+    if type(payload.pack) == "table" then
+        local m = payload.pack
+        local pack_assets = {}
+        for i, a in ipairs(assets) do
+            pack_assets[i] = {name = a.name, path = a.path, media_type = a.media_type, content_revision = a.content_revision}
+        end
+        local pe2
+        packed, pe2 = Pack.run(ctx, {title = (m.title or "") .. " — " .. (title or payload.chapter_id), author = m.author,
+            book_id = m.book_id, source_url = m.source_url, language = Publication.EPUB_LANG[profile.mode],
+            revision = Publication.revision(profile.key, {{chapter_id = payload.chapter_id, content_revision = revision}}),
+            chapters = {{chapter_key = payload.chapter_id, title = title, path = path, content_revision = revision}},
+            assets = pack_assets})
+        if not packed then return nil, pe2 end
+    end
+    return {pack = packed, provider_id = payload.provider_id, novel_id = payload.novel_id, chapter_id = payload.chapter_id,
+        profile_key = profile.key, title = title, xhtml_path = path,
+        content_revision = revision, xhtml_sha256 = Hash.sha256(xhtml), bytes = #xhtml, assets = assets,
         missing_paragraphs = selection.missing, missing_images = missing_images, original_only = selection.original_only,
         complete = missing_images == 0, prev_id = chapter.prev_id, next_id = chapter.next_id}
 end

@@ -5,12 +5,12 @@
 -- A chapter without a translation in the selected sources is reported, never switched silently.
 local Identity = require("kovelia.domain.identity")
 local Language = require("kovelia.domain.language")
-local Hash = require("kovelia.core.infra.hash")
+local Publication = require("kovelia.domain.publication")
 
 local Reading = {}
 Reading.__index = Reading
 
-local EPUB_LANG = {zh = "zh-CN", zh_ja = "zh-CN", ja = "ja", ja_zh = "ja"}
+local EPUB_LANG = Publication.EPUB_LANG
 
 -- opts: bus, library, settings (function -> language settings), screen {w, h}
 function Reading.new(opts)
@@ -48,18 +48,21 @@ function Reading:_submit(op, payload, done, foreground)
     return self.bus:submit(op, payload, foreground and {foreground = true} or nil, done)
 end
 
--- done(fragment, err): the stored fragment or a fresh one from the worker.
+-- done(fragment, err, packed): the stored fragment or a fresh one from the worker. opts.pack asks the
+-- worker to pack the fresh chapter alone in the same job; packed is that staged EPUB.
 function Reading:fragment(book, chapter_id, profile, opts, done)
     local ref = book.ref
     local f = self.library:fragment(ref.key, chapter_id, profile.key)
     if f and (f.complete or opts.accept_incomplete) then return done(f) end
     self:_submit("chapter", {provider_id = ref.provider_id, novel_id = ref.novel_id, chapter_id = chapter_id,
-        profile = profile, allow_original = opts.allow_original, max_w = self.screen.w, max_h = self.screen.h},
+        profile = profile, allow_original = opts.allow_original, max_w = self.screen.w, max_h = self.screen.h,
+        pack = opts.pack and {title = title_of(book), author = author_of(book), book_id = ref.storage_key,
+            source_url = source_url(ref)} or nil},
         function(res, err)
             if not res then return done(nil, err) end
             local rec, ce = self.library:commitFragment(ref.key, res)
             if not rec then return done(nil, ce) end
-            done(rec)
+            done(rec, nil, res.pack)
         end, opts.foreground)
 end
 
@@ -72,10 +75,8 @@ function Reading:pack(book, profile, fragments, meta, done)
             if not seen[a.name] then seen[a.name] = true; assets[#assets + 1] = a end
         end
     end
-    local revision_parts = {profile.key}
-    for _, f in ipairs(fragments) do revision_parts[#revision_parts + 1] = f.chapter_id .. "=" .. f.content_revision end
     self:_submit("pack", {title = meta.title, author = author_of(book), book_id = book.ref.storage_key,
-        revision = Hash.sha256(table.concat(revision_parts, "\n")):sub(1, 32), language = EPUB_LANG[profile.mode],
+        revision = Publication.revision(profile.key, fragments), language = EPUB_LANG[profile.mode],
         source_url = source_url(book.ref), chapters = chapters, assets = assets}, function(res, err)
         if not res then return done(nil, err) end
         local list = {}
@@ -109,11 +110,16 @@ function Reading:openChapter(book, chapter_id, opts, done)
         for _, w in ipairs(waiters or {}) do w(p, e, p and p.chapter_index[chapter_id]) end
     end
     local foreground = not opts.prefetch
+    local meta = {kind = "chapter", family_key = chapter_id, pinned = false, foreground = foreground}
     self:fragment(book, chapter_id, profile, {allow_original = opts.allow_original, accept_incomplete = true,
-        foreground = foreground}, function(f, fe)
+        foreground = foreground, pack = true}, function(f, fe, packed)
         if not f then return finish(nil, fe) end
-        self:pack(book, profile, {f}, {kind = "chapter", family_key = chapter_id, pinned = false, foreground = foreground,
-            title = title_of(book) .. " — " .. (f.title or chapter_id)}, finish)
+        meta.title = title_of(book) .. " — " .. (f.title or chapter_id)
+        if not packed then return self:pack(book, profile, {f}, meta, finish) end
+        local committed, ce = self.library:commitPublication({book_key = book.ref.key, kind = meta.kind, family_key = chapter_id,
+            profile_key = profile.key, title = meta.title, chapters = {{chapter_id = f.chapter_id, title = f.title}},
+            pinned = false, format = "epub"}, packed.path, packed.sha256, packed.bytes)
+        finish(committed, ce)
     end)
 end
 

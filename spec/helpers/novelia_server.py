@@ -127,6 +127,9 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    # Headers and body are separate writes; like production servers (nginx tcp_nodelay), send them at
+    # once instead of letting Nagle wait for the client's delayed ACK on a reused connection.
+    disable_nagle_algorithm = True
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):

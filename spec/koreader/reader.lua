@@ -244,6 +244,15 @@ local scenario = function()
     local back_pos = ReaderUI.instance.rolling:getLastPercent()
     assert(back_pos and back_pos > 0.5, "entered the previous chapter at its end: " .. tostring(back_pos))
 
+    -- E6: the chapter with 10 illustrations (plus one scaled, one missing), opened uncached.
+    results.e6_open_10_images = reader_open(function()
+        app.reading:openChapter(book, "img10", {}, function(pub, err)
+            assert(pub, err and err.message)
+            ReaderPort.open(pub, {chapter_id = "img10", user = true, context = book})
+        end)
+    end, "E6")
+    results.e6_bytes = p.publication.bytes
+
     -- Downloads: volume 1 (chapters 1-5), volume 2 (illustrated and partly translated chapters).
     local v1 = assert(app.download:enqueue(book, {kind = "volume", title = "第一卷", chapter_ids = {"1", "2", "3", "4", "5"}}))
     -- A manual download stays queued while the device sleeps and continues afterwards.
