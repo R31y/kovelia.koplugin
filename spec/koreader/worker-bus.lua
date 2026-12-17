@@ -199,7 +199,7 @@ scenario = function()
 
     -- 6. Wenku transport: 302 out of /api/ drops Bearer, redirect body never reaches the file.
     local expect = server_stats()
-    local vol = assert(await("wenku_volume", {path = "/api/wenku/volume"}, nil, function(v)
+    local vol = assert(await("raw_download", {path = "/api/wenku/volume"}, nil, function(v)
         assert(lfs.attributes(v.path, "size") == 4 * 1024 * 1024)
         local f = assert(io.open(v.path, "rb")); local h = Hash.newSha256()
         while true do local c = f:read(262144); if not c then break end; h:update(c) end
@@ -209,7 +209,7 @@ scenario = function()
     local st = server_stats()
     assert(vol.sha256 == expect.volume_sha256 and vol.bytes == 4 * 1024 * 1024 and vol.final_path == "/files-temp/volume.bin")
     assert(st.auth["/api/wenku/volume"] == "Bearer token-B" and st.auth["/files-temp/volume.bin"] == "", "Bearer stripped after leaving /api/")
-    local _, et = await("wenku_volume", {path = "/api/stall", timeout = 1})
+    local _, et = await("raw_download", {path = "/api/stall", timeout = 1})
     assert(et.code == "TIMEOUT", "per-request timeout " .. tostring(et.code))
     -- E7: a foreground request during a slow credentialed download costs at most 1.5x the idle latency.
     local idle_samples = {}
@@ -221,7 +221,7 @@ scenario = function()
     table.sort(idle_samples)
     local idle_ms = idle_samples[3]
     local slow_done, slow_value
-    bus:submit("wenku_volume", {path = "/api/wenku/slow"}, nil, function(v) slow_done, slow_value = true, v end)
+    bus:submit("raw_download", {path = "/api/wenku/slow"}, nil, function(v) slow_done, slow_value = true, v end)
     sleep(0.3)
     local busy_samples = {}
     for i = 1, 5 do
@@ -274,7 +274,7 @@ scenario = function()
     end, 4, function() return fg_done end)
     local bg_done, bg_value, bg_err = false, nil, nil
     results.p7_background_download = window(function()
-        bus:submit("wenku_volume", {path = "/api/wenku/trickle"}, nil, function(v, e) bg_done, bg_value, bg_err = true, v, e end)
+        bus:submit("raw_download", {path = "/api/wenku/trickle"}, nil, function(v, e) bg_done, bg_value, bg_err = true, v, e end)
     end, 6, function() return bg_done end)
     assert(bg_value and bg_value.bytes == 24 * 131072, "background download failed: " .. tostring(bg_err and bg_err.code))
     assert(results.p7_foreground.parent_hz >= 2 and results.p7_foreground.parent_hz <= 10, "foreground " .. results.p7_foreground.parent_hz)
@@ -288,7 +288,7 @@ scenario = function()
     end
     -- Suspend during a download: no parent timer until resume; the worker cancels and goes quiet.
     local susp_err
-    bus:submit("wenku_volume", {path = "/api/wenku/trickle"}, nil, function(_, e) susp_err = e end)
+    bus:submit("raw_download", {path = "/api/wenku/trickle"}, nil, function(_, e) susp_err = e end)
     sleep(0.5)
     -- 2 s: shorter than the main worker's 3 s idle exit, which counts from the suspend control frame.
     results.p7_suspended = window(function() bus:onSuspend() end, 2, nil, function() bus:onResume() end)
@@ -337,7 +337,7 @@ scenario = function()
     -- 7b. Lanes agree on both sides: a wenku download submitted without a lane is cancelled by
     -- cancelLane("background"); the foreground slot runs one interactive request at a time.
     local lane_cb = false
-    local vid = bus:submit("wenku_volume", {path = "/api/wenku/trickle"}, nil, function() lane_cb = true end)
+    local vid = bus:submit("raw_download", {path = "/api/wenku/trickle"}, nil, function() lane_cb = true end)
     sleep(0.3)
     local vdir = bus:jobDir(bus:epoch(), vid)
     assert(bus:cancelLane("background") == 1, "the download is on the background lane")

@@ -65,6 +65,9 @@ function Http.new(opts)
         last_request = opts.last_request or {},
         rate_limits = opts.rate_limits or {},
         transport = opts.transport,
+        -- Test mode only: a loopback origin that stands in for public image hosts.
+        asset_test_origin = opts.test_mode == true and type(opts.asset_test_origin) == "string"
+            and opts.asset_test_origin:match("^http://127%.0%.0%.1:%d+$") or nil,
     }, Http)
 end
 
@@ -251,7 +254,14 @@ function Http:fetchAsset(url, opts)
     local max_bytes = math.min(tonumber(opts.max_bytes) or 8388608, 16777216)
     local deadline = self.clock() + (tonumber(opts.timeout) or self.default_timeout)
     local resolve = opts.resolve or function(host) return require("socket").dns.getaddrinfo(host) end
+    local test = self.asset_test_origin
     for hop = 0, MAX_REDIRECTS do
+        if test and url:sub(1, #test + 1) == test .. "/" then
+            local r, e = self:_send{url = url, method = "GET", lane = "asset", headers = {["User-Agent"] = self.user_agent},
+                allow_gzip = false, max_bytes = max_bytes, deadline = deadline}
+            if not r then return nil, e end
+            return Http._assetResult(r, opts)
+        end
         -- Image hosts serve raw UTF-8 paths; send them percent-encoded.
         url = url:gsub("[\128-\255 ]", function(ch) return string.format("%%%02X", ch:byte()) end)
         local host, path = asset_target(url)
@@ -280,18 +290,27 @@ function Http:fetchAsset(url, opts)
             end
             return nil, ae
         else
-            local mime = (r.headers["content-type"] or ""):match("^([^;]+)")
-            local body = r.body or ""
-            local kind
-            if body:sub(1, 8) == "\137PNG\13\10\26\10" then kind = "image/png"
-            elseif body:sub(1, 3) == "\255\216\255" then kind = "image/jpeg"
-            elseif body:sub(1, 6) == "GIF87a" or body:sub(1, 6) == "GIF89a" then kind = "image/gif"
-            elseif opts.allow_webp and body:sub(1, 4) == "RIFF" and body:sub(9, 12) == "WEBP" then kind = "image/webp" end
-            -- Image hosts often label files application/octet-stream; the file signature decides.
-            if not kind or (mime and mime:match("^text/")) then return err("INVALID_ASSET", "图片格式不支持") end
-            return {body = body, mime = kind}
+            return Http._assetResult(r, opts)
         end
     end
+end
+
+-- Image hosts often label files application/octet-stream; the file signature decides.
+function Http._assetResult(r, opts)
+    if r.status ~= 200 then
+        local _, ae = err("ASSET_FAILED", "图片下载失败", r.status >= 500 or r.status == 408 or r.status == 429)
+        ae.status = r.status
+        return nil, ae
+    end
+    local mime = (r.headers["content-type"] or ""):match("^([^;]+)")
+    local body = r.body or ""
+    local kind
+    if body:sub(1, 8) == "\137PNG\13\10\26\10" then kind = "image/png"
+    elseif body:sub(1, 3) == "\255\216\255" then kind = "image/jpeg"
+    elseif body:sub(1, 6) == "GIF87a" or body:sub(1, 6) == "GIF89a" then kind = "image/gif"
+    elseif opts.allow_webp and body:sub(1, 4) == "RIFF" and body:sub(9, 12) == "WEBP" then kind = "image/webp" end
+    if not kind or (mime and mime:match("^text/")) then return err("INVALID_ASSET", "图片格式不支持") end
+    return {body = body, mime = kind}
 end
 
 return Http

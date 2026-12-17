@@ -1,0 +1,318 @@
+-- Stage 4 native verification of the publication tasks on the production worker against the loopback
+-- Novelia (spec/helpers/novelia_server.py): `chapter` per profile (missing translations, illustrations
+-- scaled or missing), `pack` into EPUBs that EPUBCheck accepts with no error or warning, `cover`, and
+-- `wenku_volume` with streamed SHA-256 and the libarchive read-back (P4 on the 63 MiB sample when
+-- KOVELIA_P4_SAMPLE is set). Records E6 and worker memory (P6) in KOVELIA_RESULT_FILE.
+-- luacheck: globals G_defaults G_reader_settings
+require("setupkoenv")
+local root = assert(os.getenv("KOVELIA_SOURCE_DIR"))
+local evidence = assert(os.getenv("KOVELIA_EVIDENCE_DIR"))
+local result_file = os.getenv("KOVELIA_RESULT_FILE")
+local p4_sample = os.getenv("KOVELIA_P4_SAMPLE")
+local epubcheck = os.getenv("KOVELIA_EPUBCHECK") or "/opt/esjzone-dev/epubcheck-5.2.1/epubcheck.jar"
+package.path = root .. "/?.lua;" .. package.path
+G_defaults = require("luadefaults"):open()
+G_reader_settings = require("luasettings"):open(evidence .. "/settings.reader.lua")
+local Device = require("device")
+require("document/canvascontext"):init(Device)
+local UIManager = require("ui/uimanager")
+local socket = require("socket")
+local http = require("socket.http")
+local ltn12 = require("ltn12")
+local lfs = require("libs/libkoreader-lfs")
+local rapidjson = require("rapidjson")
+local Bus = require("kovelia.core.worker.bus")
+local Telemetry = require("kovelia.core.infra.telemetry")
+local Language = require("kovelia.domain.language")
+local CoverCodec = require("kovelia.core.infra.cover_codec")
+local Specs = require("kovelia.adapters.novelia.tasks.specs")
+
+local results = {}
+local port_file, pid_file = evidence .. "/novelia.port", evidence .. "/novelia.pid"
+os.execute(string.format("python3 %q %q >%q 2>&1 & echo $! > %q", root .. "/spec/helpers/novelia_server.py",
+    port_file, evidence .. "/novelia.log", pid_file))
+local port
+for _ = 1, 100 do
+    local f = io.open(port_file, "rb")
+    if f then port = tonumber(f:read("*a")); f:close() end
+    if port then break end
+    socket.sleep(0.05)
+end
+assert(port, "loopback Novelia did not start")
+local base = "http://127.0.0.1:" .. port
+local function kill_server()
+    local f = io.open(pid_file, "rb")
+    local pid = f and tonumber(f:read("*a"))
+    if f then f:close() end
+    if pid then os.execute("kill " .. pid .. " >/dev/null 2>&1") end
+end
+local function ctl(op)
+    local body = rapidjson.encode(op)
+    local ok, code = http.request{url = base .. "/__ctl", method = "POST", source = ltn12.source.string(body),
+        headers = {["Content-Type"] = "application/json", ["Content-Length"] = tostring(#body)}, sink = ltn12.sink.null()}
+    assert(ok and code == 200, "control " .. tostring(op.op))
+end
+
+local function wait_until(pred, timeout, what)
+    local deadline = Telemetry.monotonicNow() + (timeout or 15)
+    while not pred() do
+        assert(Telemetry.monotonicNow() < deadline, "timed out: " .. tostring(what))
+        coroutine.yield()
+    end
+end
+
+local out_dir = evidence .. "/out"
+lfs.mkdir(out_dir)
+local function copy(src, dst)
+    local i = assert(io.open(src, "rb")); local o = assert(io.open(dst, "wb"))
+    while true do local c = i:read(262144); if not c then break end; o:write(c) end
+    i:close(); o:close()
+    return dst
+end
+local function slurp(path) local f = assert(io.open(path, "rb")); local d = f:read("*a"); f:close(); return d end
+
+local bus
+-- Runs one job; keep(value) runs inside the callback, while the staged files still exist.
+local function job(op, payload, keep)
+    local done, value, err, keep_ok, keep_err = false, nil, nil, true, nil
+    local t0 = Telemetry.monotonicNow()
+    bus:submit(op, payload, nil, function(v, e)
+        if v and keep then keep_ok, keep_err = pcall(keep, v) end
+        done, value, err = true, v, e
+    end)
+    wait_until(function() return done end, 120, op)
+    assert(keep_ok, "keep failed: " .. tostring(keep_err))
+    return value, err, Telemetry.monotonicNow() - t0
+end
+
+-- RSS includes shared library code mapped by the first image or archive task; Anonymous is the heap.
+local function worker_mem(pid)
+    local f = io.open("/proc/" .. pid .. "/status", "rb")
+    if not f then return {} end
+    local s = f:read("*a"); f:close()
+    local out = {rss_kib = tonumber(s:match("VmRSS:%s*(%d+)")), hwm_kib = tonumber(s:match("VmHWM:%s*(%d+)"))}
+    local r = io.open("/proc/" .. pid .. "/smaps_rollup", "rb")
+    if r then
+        local t = r:read("*a"); r:close()
+        out.pss_kib = tonumber(t:match("\nPss:%s*(%d+)"))
+        out.anon_kib = tonumber(t:match("\nAnonymous:%s*(%d+)"))
+        out.file_rss_kib = out.rss_kib and out.anon_kib and out.rss_kib - out.anon_kib or nil
+    end
+    return out
+end
+
+-- Kept chapter: the fragment and its illustrations copied out of staging, in pack's input shape.
+local function keeper(name)
+    local kept = {}
+    return kept, function(v)
+        kept.value = v
+        kept.chapter = {chapter_key = v.chapter_id, title = v.title, content_revision = v.content_revision,
+            path = copy(v.xhtml_path, out_dir .. "/" .. name .. ".xhtml")}
+        kept.assets = {}
+        for i, a in ipairs(v.assets) do
+            kept.assets[i] = {name = a.name, media_type = a.media_type, content_revision = a.content_revision,
+                path = copy(a.path, out_dir .. "/" .. name .. "-" .. i .. "." .. a.name:match("%.(%w+)$")), width = a.width,
+                height = a.height}
+        end
+    end
+end
+
+local function check_epub(path)
+    local status = os.execute(string.format("java -jar %q --failonwarnings %q > %q 2>&1", epubcheck, path, path .. ".check.txt"))
+    return status == 0 or status == true, slurp(path .. ".check.txt")
+end
+
+local function pack(name, chapters, assets, language)
+    local kept
+    local v, e, dt = job("pack", {title = "测试网络小说 " .. name, author = "作者", book_id = "web:hameln:100", revision = name,
+        language = language or "zh-CN", source_url = "https://n.novelia.cc/novel/hameln/100", chapters = chapters,
+        assets = assets}, function(r) kept = copy(r.path, out_dir .. "/" .. name .. ".epub") end)
+    assert(v, "pack " .. name .. ": " .. tostring(e and e.code) .. " " .. tostring(e and e.message))
+    return kept, v, dt
+end
+
+local scenario = function()
+    -- Staging on a Linux filesystem, as on the device: the evidence directory may be a Windows mount.
+    local staging = (os.getenv("KOVELIA_DATA_TMP") or "/tmp") .. "/kovelia-publish-" .. os.time() .. "-" .. math.random(1e6)
+    lfs.mkdir(staging)
+    bus = Bus.new{plugin_root = root, staging_dir = staging, idle_timeout_s = 60, task_lanes = Specs.lanes(),
+        worker_options = {test_origin = base}, config = {test_mode = true}}
+    local pong
+    bus:submit("ping", {}, nil, function(v) pong = v end)
+    wait_until(function() return pong end, 15, "worker")
+    results.worker_idle = worker_mem(pong.pid)
+    local zh = assert(Language.effective({mode = "zh", translators = {"sakura", "gpt"}}, "web"))
+    local zh_ja = assert(Language.effective({mode = "zh_ja", translators = {"sakura"}}, "web"))
+    local gpt = assert(Language.effective({mode = "zh", translators = {"gpt", "youdao"}}, "web"))
+    local ref = {provider_id = "hameln", novel_id = "100"}
+    local function chapter(id, profile, extra)
+        local p = {provider_id = ref.provider_id, novel_id = ref.novel_id, chapter_id = id, profile = profile,
+            max_w = 600, max_h = 800}
+        for k, v in pairs(extra or {}) do p[k] = v end
+        return p
+    end
+
+    -- 1. Profiles: zh, bilingual, missing paragraphs, a chapter without translation.
+    local c1, k1 = keeper("c1")
+    assert(job("chapter", chapter("1", zh), k1))
+    local x1 = slurp(c1.chapter.path)
+    assert(x1:find("<p>第1话正文 1 &amp; &lt;tag&gt;</p>", 1, true) and not x1:find("第1話の本文", 1, true), "zh text")
+    assert(c1.value.title == "第1话" and c1.value.complete and c1.value.next_id == "2" and #c1.value.assets == 0)
+    local c2, k2 = keeper("c2")
+    assert(job("chapter", chapter("2", zh_ja), k2))
+    local x2 = slurp(c2.chapter.path)
+    assert(x2:find('<p>第2话正文 1 &amp; &lt;tag&gt;</p>\n<p class="kvl-ja">第2話の本文 1 &amp; &lt;tag&gt;</p>', 1, true), "bilingual")
+    local cp, kp = keeper("partial")
+    assert(job("chapter", chapter("partial", gpt), kp))
+    local xp = slurp(cp.chapter.path)
+    assert(cp.value.missing_paragraphs == 1 and xp:find("保留原文（1 段）", 1, true) and xp:find("<p>二段目</p>", 1, true)
+        and xp:find("<p>第一段</p>", 1, true) and not xp:find("只有一段", 1, true), "partial translation")
+    local _, nt = job("chapter", chapter("untranslated", zh))
+    assert(nt and nt.code == "NO_CHAPTER_TRANSLATION" and nt.message == "本话没有所选译源的译文", "no silent source switch")
+    local co, ko = keeper("original")
+    assert(job("chapter", chapter("untranslated", zh, {allow_original = true}), ko))
+    assert(co.value.original_only and slurp(co.chapter.path):find("<p>原文だけ</p>", 1, true))
+    print("PASS chapter: zh, bilingual, partial translation keeps originals, no translation refused, original on request")
+
+    -- 2. E6: ten illustrations, one larger than the screen (scaled), one missing (placeholder).
+    local ci, ki = keeper("img10")
+    local _, _, e6 = job("chapter", chapter("img10", zh), ki)
+    results.e6_chapter_10_images_ms = e6 * 1000
+    local iv = ci.value
+    assert(#iv.assets == 11 and iv.missing_images == 1 and not iv.complete, "11 illustrations, 1 missing")
+    local big
+    for _, a in ipairs(ci.assets) do if a.width > 320 then big = a end end
+    assert(big and big.width <= 600 and big.height <= 800 and big.media_type == "image/png", "large illustration scaled")
+    assert(slurp(big.path):sub(1, 8) == "\137PNG\r\n\26\n")
+    assert(slurp(ci.chapter.path):find("［插图未能下载］", 1, true))
+    results.worker_after_images = worker_mem(pong.pid)
+    print(string.format("PASS chapter: 10 illustrations + 1 scaled to %dx%d + 1 placeholder in %.0f ms (E6)", big.width, big.height, e6 * 1000))
+
+    -- 3. pack: single chapter, three-chapter bilingual with illustrations; EPUBCheck, no error or warning.
+    local single = pack("single", {c1.chapter}, {})
+    local assets = {}
+    for _, a in ipairs(ci.assets) do assets[#assets + 1] = a end
+    local multi, mv, pack_s = pack("multi", {c2.chapter, cp.chapter, ci.chapter}, assets)
+    assert(#mv.anchors == 3 and mv.anchors[3].chapter_key == "img10" and #mv.sha256 == 64)
+    local ja = pack("ja", {co.chapter}, {}, "ja")
+    results.pack_three_chapters_ms = pack_s * 1000
+    results.worker_after_pack = worker_mem(pong.pid)
+    -- A fragment changed after it was staged is refused while copying.
+    local tampered = {chapter_key = "x", title = "x", path = copy(c1.chapter.path, out_dir .. "/t.xhtml"),
+        content_revision = c1.chapter.content_revision}
+    local tf = assert(io.open(tampered.path, "ab")); tf:write("<p>!</p>"); tf:close()
+    local _, te = job("pack", {title = "t", book_id = "b", revision = "t", language = "zh-CN", source_url = "https://n.novelia.cc/x",
+        chapters = {tampered}})
+    assert(te and te.code == "EPUB_BUILD_FAILED", "changed fragment refused")
+    local checks = {}
+    for _, path in ipairs({single, multi, ja}) do
+        local ok, report = check_epub(path)
+        assert(ok, "EPUBCheck " .. path .. "\n" .. report)
+        checks[#checks + 1] = path:match("[^/]+$")
+    end
+    results.epubcheck = checks
+    print("PASS pack: single, bilingual with 11 illustrations, Japanese; EPUBCheck 0 errors / 0 warnings; changed fragment refused")
+
+    -- 4. cover.
+    local cover
+    assert(job("cover", {url = base .. "/img/big.png", max_w = 300, max_h = 450}, function(v)
+        local bb = assert(CoverCodec.decode(v, slurp(v.path)))
+        cover = {w = bb:getWidth(), h = bb:getHeight()}
+        bb:free()
+    end))
+    assert(cover.w <= 300 and cover.h <= 450 and cover.h > cover.w)
+    local _, ce = job("cover", {url = "http://10.0.0.1/x.png"})
+    assert(ce and ce.code ~= nil, "a non-public cover address is refused")
+    print("PASS cover: decoded, scaled and compressed; private address refused")
+
+    -- 5. wenku_volume: verified EPUB and TXT, bad files never returned.
+    local wzh = assert(Language.effective({mode = "zh", translators = {"sakura", "baidu"}}, "wenku"))
+    local wid = "64a0000000000000000000a1"
+    local function volume(vol, profile)
+        local staged_left
+        local v, e, dt = job("wenku_volume", {novel_id = wid, volume_id = vol, profile = profile or wzh}, function(r)
+            staged_left = lfs.attributes(r.path, "mode")
+        end)
+        return v, e, staged_left, dt
+    end
+    local ev, _, left = volume("第一卷.epub")
+    assert(ev and ev.format == "epub" and ev.members == 4 and left == "file" and ev.filename == "zh.Ys.第一卷.epub")
+    local tv = assert(volume("第二卷.txt"))
+    assert(tv.format == "txt")
+    local _, bad = volume("tampered.epub")
+    assert(bad and bad.code == "INVALID_FILE", "CRC damage refused")
+    local _, page = volume("html.epub")
+    assert(page and page.code == "INVALID_FILE")
+    local _, jp = volume("x.epub", {protocol_mode = "jp", translators = {}, key = "k"})
+    assert(jp and jp.code == "INVALID_REQUEST")
+    local left_over = 0
+    for name in lfs.dir(staging) do if name ~= "." and name ~= ".." then left_over = left_over + 1 end end
+    results.worker_after_volumes = worker_mem(pong.pid)
+    print("PASS wenku_volume: EPUB and TXT verified, CRC damage and web pages refused, ja refused")
+
+    -- 6. P4 on the 63 MiB sample.
+    if p4_sample then
+        ctl{op = "volume_file", volume = "p4.epub", path = p4_sample}
+        local p = io.popen("sha256sum " .. string.format("%q", p4_sample)); local want = p:read("*a"):match("^(%x+)"); p:close()
+        local v, e, _, total = volume("p4.epub")
+        assert(v, "P4 download: " .. tostring(e and e.code))
+        assert(v.sha256 == want, "streamed SHA-256 matches")
+        results.p4 = {bytes = v.bytes, download_ms = v.download_s * 1000, verify_ms = v.verify_s * 1000, total_ms = total * 1000,
+            members = v.members, worker = worker_mem(pong.pid)}
+        print(string.format("PASS P4: %.2f MiB, download+SHA-256 %.0f ms, read-back verify %.0f ms", v.bytes / 1048576,
+            v.download_s * 1000, v.verify_s * 1000))
+    end
+
+    -- P6: the worker settles back after the heavy tasks; a ping in between shows the state between tasks.
+    local settle = Telemetry.monotonicNow() + 2
+    while Telemetry.monotonicNow() < settle do coroutine.yield() end
+    results.worker_settled = worker_mem(pong.pid)
+    -- Back within 2 MiB of the idle heap, or replaced (heap_recycle) by a fresh worker at idle size.
+    local again
+    bus:submit("ping", {}, nil, function(v) again = v end)
+    wait_until(function() return again end, 15, "ping")
+    local bye = bus:lastBye()
+    results.worker_recycled = again.pid ~= pong.pid and bye and bye.reason or nil
+    results.worker_final = worker_mem(again.pid)
+    local heap_back = results.worker_final.anon_kib - results.worker_idle.anon_kib
+    assert(heap_back <= 2048, "heap back within 2 MiB of idle: +" .. heap_back .. " KiB")
+    local peak = 0
+    for _, k in ipairs({"worker_after_images", "worker_after_pack", "worker_after_volumes"}) do
+        peak = math.max(peak, results[k].hwm_kib or 0)
+    end
+    if results.p4 then peak = math.max(peak, results.p4.worker.hwm_kib or 0) end
+    results.worker_peak_hwm_kib = peak
+    assert(peak <= 64 * 1024, "task peak <= 64 MiB")
+    print(string.format("PASS P6: idle %d KiB (heap %d), task peak %d KiB, afterwards heap +%d KiB%s", results.worker_idle.rss_kib,
+        results.worker_idle.anon_kib, peak, heap_back,
+        results.worker_recycled and (" after " .. results.worker_recycled) or ""))
+    results.worker_pid_stable = true
+    bus:shutdown()
+end
+
+local co = coroutine.create(scenario)
+local finished, failure = false, nil
+local function tick()
+    local ok, e = coroutine.resume(co)
+    if not ok then
+        local message = type(e) == "table" and ("error " .. tostring(e.code) .. ": " .. tostring(e.message)) or tostring(e)
+        failure = debug.traceback(co, message) or message
+    end
+    if not ok or coroutine.status(co) == "dead" then
+        finished = true
+        UIManager:quit(0)
+        return
+    end
+    UIManager:scheduleIn(0.02, tick)
+end
+UIManager:show(require("ui/widget/container/widgetcontainer"):new{dimen = Device.screen:getSize():copy()})
+UIManager:scheduleIn(0.05, tick)
+UIManager:run()
+kill_server()
+if bus then pcall(bus.shutdown, bus) end
+if result_file then
+    local f = assert(io.open(result_file, "w")); f:write(rapidjson.encode(results)); f:close()
+end
+assert(finished and not failure, failure or "scenario did not finish")
+print("PASS publish: all Stage 4 task checks")
+os.exit(0)

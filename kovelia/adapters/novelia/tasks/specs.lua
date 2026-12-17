@@ -16,6 +16,10 @@ Specs.tasks = {
     -- Requests to the authentication host may renew cookies, so they also run exclusively.
     auth = {lane = "interactive", slot = "foreground", credentials = true, exclusive = true},
     wenku_volume = {lane = "background", slot = "volume", credentials = true},
+    -- Chapter text is public: no credentials. chapter and pack share the background slot.
+    chapter = {lane = "background", slot = "background", credentials = false},
+    pack = {lane = "background", slot = "background", credentials = false},
+    cover = {lane = "cover", slot = "cover", credentials = false},
 }
 
 function Specs.lanes(extra)

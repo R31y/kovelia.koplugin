@@ -1,0 +1,129 @@
+-- Stage 4: chapter rendering per profile (ARCHITECTURE 4.2) and wenku verification on real files.
+local Render = require("kovelia.adapters.novelia.chapter_render")
+local Verify = require("kovelia.adapters.novelia.wenku_verify")
+local Epub = require("kovelia.core.infra.epub_writer")
+local Zlib = require("kovelia.core.infra.zlib_stream")
+local lfs = require("lfs")
+
+local tmp = (os.getenv("KOVELIA_TEST_TMP") or ".work/unit-native") .. "/stage4-" .. os.time() .. "-" .. math.floor(os.clock() * 1e6)
+local function mkdirs(path)
+    local acc = path:sub(1, 1) == "/" and "" or "."
+    for part in path:gmatch("[^/]+") do acc = acc .. "/" .. part; lfs.mkdir(acc) end
+end
+local function write(path, data) local f = assert(io.open(path, "wb")); f:write(data); f:close() end
+local function slurp(path) local f = assert(io.open(path, "rb")); local d = f:read("*a"); f:close(); return d end
+
+-- A STORE zip with arbitrary member names, to build archives the EPUB writer refuses to produce.
+local function u16(n) return string.char(n % 256, math.floor(n / 256) % 256) end
+local function u32(n) return u16(n % 65536) .. u16(math.floor(n / 65536)) end
+local function raw_zip(members)
+    local out, dir, offset = {}, {}, 0
+    for _, m in ipairs(members) do
+        local crc = m.crc or Zlib.crc32(0, m.data)
+        local head = "PK\3\4" .. u16(20) .. u16(0) .. u16(0) .. u16(0) .. u16(33) .. u32(crc) .. u32(#m.data)
+            .. u32(#m.data) .. u16(#m.name) .. u16(0) .. m.name
+        dir[#dir + 1] = "PK\1\2" .. u16(20) .. u16(20) .. u16(0) .. u16(0) .. u16(0) .. u16(33) .. u32(crc)
+            .. u32(#m.data) .. u32(#m.data) .. u16(#m.name) .. u16(0) .. u16(0) .. u16(0) .. u16(0) .. u32(0)
+            .. u32(offset) .. m.name
+        out[#out + 1] = head .. m.data
+        offset = offset + #head + #m.data
+    end
+    local cd = table.concat(dir)
+    return table.concat(out) .. cd .. "PK\5\6" .. u16(0) .. u16(0) .. u16(#members) .. u16(#members) .. u32(#cd)
+        .. u32(offset) .. u16(0)
+end
+local CONTAINER = '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="c.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
+local OPF = '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata/><manifest/><spine></spine></package>'
+
+return function(t)
+    mkdirs(tmp)
+    local chapter = {title_jp = "第1話", title_zh = "第1话",
+        paragraphs = {"一", "二", "", "<图片>https://img.example/a.png", "三"},
+        translations = {gpt = {"甲", "", "", "", "丙"}, youdao = {"只有一行"}, sakura = {"A", "B", "", "", ""}}}
+
+    t.test("Render: first selected translator with text wins per paragraph; mismatched translations ignored", function()
+        local s = assert(Render.select(chapter, {mode = "zh", translators = {"gpt", "youdao", "sakura"}}))
+        t.eq(s.paragraphs[1].chinese, "甲"); t.eq(s.paragraphs[2].chinese, "B"); t.eq(s.paragraphs[2].source, "sakura")
+        t.eq(s.paragraphs[5].chinese, "丙"); t.eq(s.missing, 0); t.eq(s.translated, 3)
+        t.eq(s.paragraphs[4].image_url, "https://img.example/a.png")
+        local only_youdao = assert(Render.select(chapter, {mode = "zh", translators = {"youdao", "gpt"}}))
+        t.eq(only_youdao.paragraphs[1].source, "gpt")
+    end)
+
+    t.test("Render: a paragraph without translation keeps the original; a chapter without any is refused", function()
+        local s = assert(Render.select(chapter, {mode = "zh", translators = {"sakura"}}))
+        t.eq(s.missing, 1); t.eq(s.paragraphs[5].chinese, nil)
+        local x = Render.xhtml(s, "zh", {})
+        t.ok(x:find("保留原文（1 段）", 1, true)); t.ok(x:find("<p>三</p>", 1, true))
+        local none = {paragraphs = {"原文"}, translations = {}}
+        local _, e = Render.select(none, {mode = "zh", translators = {"sakura"}})
+        t.eq(e.code, "NO_CHAPTER_TRANSLATION"); t.eq(e.message, "本话没有所选译源的译文")
+        local orig = assert(Render.select(none, {mode = "zh", translators = {"sakura"}}, true))
+        t.ok(orig.original_only)
+        t.ok(not Render.xhtml(orig, "zh", {}):find("保留原文", 1, true), "no partial notice when reading the original")
+        t.ok(Render.select(none, {mode = "ja", translators = {}}))
+    end)
+
+    t.test("Render: bilingual orders, escaping, images and placeholders", function()
+        local s = assert(Render.select({paragraphs = {"a<b", "<图片>https://x.example/1.png", "<图片>https://x.example/2.png"},
+            translations = {sakura = {"甲&乙", "", ""}}}, {mode = "zh_ja", translators = {"sakura"}}))
+        local x, missing = Render.xhtml(s, "zh_ja", {["https://x.example/1.png"] = "images/1.png"})
+        t.ok(x:find('<p>甲&amp;乙</p>\n<p class="kvl-ja">a&lt;b</p>', 1, true), x)
+        t.ok(x:find('<img src="images/1.png" alt="插图"/>', 1, true)); t.eq(missing, 1)
+        local y = Render.xhtml(s, "ja_zh", {})
+        t.ok(y:find('<p>a&lt;b</p>\n<p class="kvl-alt">甲&amp;乙</p>', 1, true))
+        t.eq(Render.title({title_jp = "J", title_zh = "Z"}, "ja"), "J"); t.eq(Render.title({title_jp = "J"}, "zh"), "J")
+    end)
+
+    t.test("Verify: a written EPUB passes; a changed byte, unsafe paths, missing spine and size limits fail", function()
+        local good = tmp .. "/good.epub"
+        assert(Epub.build{path = good, title = "T", language = "zh-CN", source_url = "https://n.novelia.cc/x", book_id = "b",
+            revision = "1", chapters = {{chapter_key = "1", title = "一", xhtml = string.rep("<p>正文</p>", 500)}}})
+        local ok = assert(Verify.file(good, "v.epub", "application/epub+zip"))
+        t.eq(ok.format, "epub"); t.ok(ok.members >= 6 and ok.expanded_bytes > 5000)
+        local data = slurp(good)
+        local i = data:find("<p>正文</p>", 1, true)
+        write(tmp .. "/crc.epub", data:sub(1, i - 1) .. "X" .. data:sub(i + 1))
+        local _, e = Verify.file(tmp .. "/crc.epub", "v.epub"); t.eq(e.code, "INVALID_FILE")
+        local base = {{name = "mimetype", data = "application/epub+zip"}, {name = "META-INF/container.xml", data = CONTAINER}}
+        local function with(extra)
+            local m = {}
+            for _, x in ipairs(base) do m[#m + 1] = x end
+            for _, x in ipairs(extra) do m[#m + 1] = x end
+            return raw_zip(m)
+        end
+        write(tmp .. "/ok.epub", with({{name = "c.opf", data = OPF}}))
+        t.ok(Verify.file(tmp .. "/ok.epub", "v.epub"))
+        write(tmp .. "/trav.epub", with({{name = "c.opf", data = OPF}, {name = "../evil.txt", data = "x"}}))
+        _, e = Verify.file(tmp .. "/trav.epub", "v.epub"); t.eq(e.message, "EPUB 包含无效路径或异常文件")
+        write(tmp .. "/abs.epub", with({{name = "c.opf", data = OPF}, {name = "/etc/x", data = "x"}}))
+        t.ok(not Verify.file(tmp .. "/abs.epub", "v.epub"))
+        write(tmp .. "/nospine.epub", with({{name = "c.opf", data = "<package></package>"}}))
+        _, e = Verify.file(tmp .. "/nospine.epub", "v.epub"); t.eq(e.message, "EPUB 缺少可读的书籍目录")
+        write(tmp .. "/badcrc.epub", with({{name = "c.opf", data = OPF, crc = 12345}}))
+        t.ok(not Verify.file(tmp .. "/badcrc.epub", "v.epub"))
+        local saved = Verify.MAX_EXPANDED_BYTES
+        Verify.MAX_EXPANDED_BYTES = 4000
+        _, e = Verify.file(good, "v.epub")
+        Verify.MAX_EXPANDED_BYTES = saved
+        t.eq(e.message, "EPUB 解压体积超过限制")
+        local cancelled
+        _, cancelled = Verify.file(good, "v.epub", nil, function() return nil end)
+        t.eq(cancelled.code, "CANCELLED")
+    end)
+
+    t.test("Verify: TXT keeps its type; pages, errors, binary and mismatched types are refused", function()
+        write(tmp .. "/a.txt", "\239\187\191第一章\n正文\n")
+        t.eq(assert(Verify.file(tmp .. "/a.txt", "卷一.txt", "text/plain")).format, "txt")
+        write(tmp .. "/b.txt", "  <!DOCTYPE html><html>")
+        t.ok(not Verify.file(tmp .. "/b.txt", "卷一.txt"))
+        write(tmp .. "/c.txt", '{"error": 1}')
+        t.ok(not Verify.file(tmp .. "/c.txt", "卷一.txt"))
+        write(tmp .. "/d.txt", "abc\1def")
+        t.ok(not Verify.file(tmp .. "/d.txt", "卷一.txt"))
+        t.ok(not Verify.file(tmp .. "/a.txt", "卷一.txt", "text/html; charset=utf-8"))
+        t.ok(not Verify.file(tmp .. "/a.txt", "卷一.epub"), "a TXT body for an EPUB volume")
+        write(tmp .. "/e.txt", "")
+        t.ok(not Verify.file(tmp .. "/e.txt", "卷一.txt"))
+    end)
+end

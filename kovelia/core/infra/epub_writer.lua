@@ -129,7 +129,8 @@ end
 
 -- Each file-backed entry is read twice: CRC/size pass, then copy pass.
 -- Only the central directory (not book contents) remains in memory.
-local function write_zip(path, entries)
+-- on_entry(i) runs after each written entry (a worker yields there); a falsy return cancels the build.
+local function write_zip(path, entries, on_entry)
     local out = io.open(path, "wb")
     if not out then return err("DISK_FULL", "Cannot create EPUB") end
     local offset, directory, used = 0, {}, {}
@@ -178,6 +179,7 @@ local function write_zip(path, entries)
                 .. u16(0) .. u16(33) .. u32(crc) .. u32(size) .. u32(size)
                 .. u16(#entry.name) .. u16(0) .. u16(0) .. u16(0) .. u16(0)
                 .. u32(0) .. u32(start) .. entry.name
+            if on_entry and not on_entry(#directory) then error("cancelled", 0) end
         end
         local start = offset
         for _, bytes in ipairs(directory) do write(bytes) end
@@ -188,6 +190,7 @@ local function write_zip(path, entries)
     local closed = out:close()
     if not succeeded or not closed then
         os.remove(path)
+        if reason == "cancelled" then return nil, {code = "CANCELLED", message = "已取消", retryable = false} end
         return err(reason == "zip64" and "BOOK_TOO_LARGE" or "EPUB_BUILD_FAILED", "EPUB could not be safely written")
     end
     return true
@@ -215,7 +218,7 @@ function Epub.build(options)
     local entries = {
         {name="mimetype", data="application/epub+zip"},
         {name="META-INF/container.xml", data='<?xml version="1.0" encoding="UTF-8"?>\n<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'},
-        {name="OEBPS/style.css",data="/* kvl-rev:" .. css_rev .. " */\nbody { line-height: 1.5; } img { max-width: 100%; max-height: 68vh; width: auto; height: auto; } pre { white-space: pre-wrap; } rt { font-size: 0.6em; } p.kvl-ja { margin-top: 0; } p.kvl-alt { margin-top: 0; font-size: 0.9em; }"},
+        {name="OEBPS/style.css",data="/* kvl-rev:" .. css_rev .. " */\nbody { line-height: 1.5; } img { max-width: 100%; max-height: 68vh; width: auto; height: auto; } pre { white-space: pre-wrap; } rt { font-size: 0.6em; } p.kvl-ja { margin-top: 0; } p.kvl-alt { margin-top: 0; font-size: 0.9em; } p.kvl-note { font-size: 0.85em; } p.kvl-img { text-align: center; text-indent: 0; }"},
     }
     local manifest, spine, nav, ncx, chapter_to_href, chapter_to_spine, published = {}, {}, {}, {}, {}, {}, {}
     local prefix = '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -261,7 +264,7 @@ function Epub.build(options)
     entries[#entries + 1] = {name="OEBPS/nav.xhtml", data=prefix .. '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="' .. lang .. '"><head><title>目录</title></head><body><nav epub:type="toc" id="toc"><h1>目录</h1><ol>' .. table.concat(nav) .. '</ol></nav></body></html>'}
     entries[#entries + 1] = {name="OEBPS/toc.ncx", data=prefix .. '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="' .. xml(id) .. '"/></head><docTitle><text>' .. xml(options.title) .. '</text></docTitle><navMap>' .. table.concat(ncx) .. '</navMap></ncx>'}
     entries[#entries + 1] = {name="OEBPS/content.opf", data=prefix .. '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="pub-id" xml:lang="' .. lang .. '"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="pub-id">' .. xml(id) .. '</dc:identifier><dc:title>' .. xml(options.title) .. '</dc:title><dc:language>' .. lang .. '</dc:language>' .. creator .. cover_meta .. '<dc:source>' .. xml(options.source_url) .. '</dc:source><meta property="dcterms:modified">2026-10-27T00:00:00Z</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="style" href="style.css" media-type="text/css"/>' .. table.concat(manifest) .. '</manifest><spine toc="ncx">' .. table.concat(spine) .. '</spine></package>'}
-    local written, failure = write_zip(options.path .. ".tmp", entries)
+    local written, failure = write_zip(options.path .. ".tmp", entries, options.on_entry)
     if not written then return nil, failure end
     if exists(options.path) or not os.rename(options.path .. ".tmp", options.path) then
         os.remove(options.path .. ".tmp")

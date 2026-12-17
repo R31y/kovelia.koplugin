@@ -99,6 +99,22 @@ function CoverCodec.encode(bytes, mime, opts)
         decoded_bytes = packed.decoded_bytes, bytes = packed.bytes}
 end
 
+-- Illustration larger than max_w x max_h: decoded once, scaled to fit and written as an 8-bit grayscale
+-- PNG at `path` (e-ink shows gray anyway). Returns {w, h} or nil, err.
+function CoverCodec.illustration(bytes, mime, max_w, max_h, path)
+    local w, h, code = ImageProbe.check(bytes, mime)
+    if not w then return fail(code) end
+    local tw, th = fit(w, h, max_w, max_h)
+    local gray
+    local ok, written = pcall(function()
+        gray = render_gray(bytes, mime, tw, th)
+        return CoverCodec.writePng(gray, path)
+    end)
+    if gray then pcall(gray.free, gray) end
+    if not ok or not written then os.remove(path); return fail("ILLUSTRATION_DECODE") end
+    return {w = tw, h = th}
+end
+
 -- A fresh BB8 owned by the caller, or nil and an error. err.corrupt is true only when the stored
 -- data itself is bad (not for transient conditions such as memory or a missing native library).
 local TRANSIENT = {OOM = true, ZSTD_UNAVAILABLE = true, BLITBUFFER_UNAVAILABLE = true}

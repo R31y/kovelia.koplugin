@@ -327,6 +327,16 @@ function PosixIpc.remapAndExec(read_fd, write_fd, argv_list)
     C._exit(127)
 end
 
+-- Anonymous resident memory (the heap), without shared library pages.
+function PosixIpc.readAnonKb()
+    local f = io.open("/proc/self/status", "rb")
+    if not f then return nil end
+    local text = f:read(16384)
+    f:close()
+    local val = text and text:match("\nRssAnon:%s*(%d+)%s*kB")
+    return val and tonumber(val) or nil
+end
+
 function PosixIpc.readRssKb()
     local f = io.open("/proc/self/status", "rb")
     if not f then return nil end

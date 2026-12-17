@@ -7,7 +7,13 @@ Control: POST /__ctl {"op": ...}; GET /__ctl/state returns users and the request
 argv: port_file
 """
 import base64
+import hashlib
 import http.server
+import io
+import os
+import struct
+import zipfile
+import zlib
 import json
 import socketserver
 import sys
@@ -20,7 +26,7 @@ lock = threading.Lock()
 
 USERS = {"alice": {"password": "pw-a", "uid": "u-alice"}, "bob": {"password": "pw-b", "uid": "u-bob"}}
 WEB = {
-    "hameln/100": {"title": "测试网络小说", "chapters": ["1", "2", "3", "4", "5"]},
+    "hameln/100": {"title": "测试网络小说", "chapters": ["1", "2", "3", "4", "5", "img10", "partial", "untranslated"]},
     "syosetu/n200": {"title": "第二部", "chapters": ["a1", "a2"]},
     "kakuyomu/300": {"title": "第三部", "chapters": ["k1"]},
 }
@@ -32,6 +38,58 @@ def fresh_users():
                    "folders_web": [{"id": "default", "title": "默认收藏夹"}, {"id": "fb", "title": "收藏夹B"}],
                    "folders_wenku": [{"id": "default", "title": "默认收藏夹"}]} for name in USERS}
 
+
+def png(w, h, shade):
+    raw = b"".join(b"\x00" + bytes([(shade + x // 8 + y // 8) % 256 for x in range(w)]) for y in range(h))
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+IMAGES = {"big": png(2400, 3200, 40)}
+for i in range(1, 11):
+    IMAGES["i%d" % i] = png(320, 240, i * 20)
+
+
+def chapter_dto(cid, base):
+    if cid == "img10":
+        paras = ["插图の前"] + ["<图片>%s/img/i%d.png" % (base, i) for i in range(1, 11)] + \
+                ["<图片>%s/img/big.png" % base, "<图片>%s/img/missing.png" % base, "插图の後"]
+        zh = ["插图之前"] + ["" for _ in range(12)] + ["插图之后"]
+        return {"titleJp": "挿絵JP", "titleZh": "插图话", "novelTitleJp": "x", "paragraphs": paras,
+                "sakuraParagraphs": zh}
+    if cid == "partial":
+        paras = ["一段目", "二段目", "", "三段目"]
+        return {"titleJp": "部分JP", "titleZh": "部分译", "novelTitleJp": "x", "paragraphs": paras,
+                "gptParagraphs": ["第一段", "", "", "第三段"], "youdaoParagraphs": ["只有一段"]}
+    if cid == "untranslated":
+        return {"titleJp": "未訳JP", "novelTitleJp": "x", "paragraphs": ["原文だけ", "まだ訳なし"]}
+    n = int(cid) if cid.isdigit() else 1
+    paras = ["第%d話の本文 %d & <tag>" % (n, i) for i in range(1, 31)]
+    return {"titleJp": "第%d話" % n, "titleZh": "第%d话" % n, "novelTitleJp": "x", "paragraphs": paras,
+            "sakuraParagraphs": ["第%d话正文 %d & <tag>" % (n, i) for i in range(1, 31)],
+            "gptParagraphs": ["GPT 第%d话 %d" % (n, i) for i in range(1, 31)],
+            "prevId": str(n - 1) if n > 1 else None, "nextId": str(n + 1) if n < 5 else None}
+
+
+def small_epub():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip")
+        z.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        z.writestr("OEBPS/content.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata/><manifest/><spine></spine></package>', zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/c1.xhtml", "<html><body><p>文库正文</p></body></html>" * 200)
+    return buf.getvalue()
+
+
+def tampered(data):
+    i = data.find(b"OEBPS/c1.xhtml")
+    i = data.find(b"<html>", i)
+    return data[:i] + b"X" + data[i + 1:] if i > 0 else data
+
+
+VOLUME_FILES = {}
 
 state = {"users": fresh_users(), "tokens": {}, "refresh": {}, "faults": [], "log": [], "ttl": 7200, "seq": 0}
 
@@ -80,14 +138,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif isinstance(body, str):
             body = body.encode()
             ctype = "text/plain; charset=utf-8"
+        headers = dict(headers or {})
         self.send_response(status)
-        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Type", headers.pop("Content-Type", ctype))
         self.send_header("Content-Length", str(len(body)))
-        for k, v in (headers or {}).items():
+        for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
         if body:
             self.wfile.write(body)
+
+    def send_file(self, data):
+        if isinstance(data, str):
+            return "stream", data, None
+        return 200, data, {"Content-Type": "application/epub+zip"}
+
+    def stream_file(self, data):
+        if True:
+            size = os.path.getsize(data)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/epub+zip")
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            with open(data, "rb") as fp:
+                while True:
+                    chunk = fp.read(1 << 20)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
 
     def user_name(self):
         auth = self.headers.get("Authorization") or ""
@@ -135,6 +213,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.close_connection = True
                 self.connection.shutdown(2)
                 return
+        if status == "stream":
+            return self.stream_file(out)
         self.reply(status, out, headers=extra)
 
     def control(self, method, path, body):
@@ -167,6 +247,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     favs.pop(c["key"], None)
                 else:
                     favs[c["key"]] = c["folder"]
+            elif op == "volume_file":
+                VOLUME_FILES[c["volume"]] = c["path"]
             elif op == "set_paused":
                 state["users"][c["user"]]["paused"] = bool(c["value"])
             elif op == "ttl":
@@ -251,8 +333,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if len(parts) == 6 and parts[4] == "chapter":
                 if parts[5] not in w["chapters"]:
                     return 500, "500: 章节不在目录中", None
-                return 200, {"titleJp": "话JP", "novelTitleJp": "x", "paragraphs": ["日本語"],
-                             "sakuraParagraphs": ["中文"]}, None
+                dto = chapter_dto(parts[5], "http://127.0.0.1:%d" % self.server.server_address[1])
+                return 200, {k: v for k, v in dto.items() if v is not None}, None
         if path == "/api/wenku":
             return 200, {"items": [wenku_outline(n, user) for n in WENKU], "pageNumber": 1}, None
         if len(parts) >= 3 and parts[:2] == ["api", "wenku"]:
@@ -261,6 +343,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return (204 if nid in WENKU else 404), b"", None
             if nid not in WENKU:
                 return 404, "小说不存在", None
+            if len(parts) == 5 and parts[3] == "file":
+                vol = parts[4]
+                if q.get("mode") == "jp" or "translations" not in urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query):
+                    return 400, "不支持的类型", None
+                return 302, b"", {"Location": "/files-temp/wenku/%s?filename=%s" % (urllib.parse.quote(vol), urllib.parse.quote(q.get("filename", "")))}
             w = WENKU[nid]
             dto = {"title": w["title"] + "JP", "titleZh": w["title"], "authors": [], "artists": [], "keywords": [],
                    "level": "一般向", "introduction": "x", "glossary": {}, "webIds": [], "volumes": [], "visited": 1,
@@ -269,6 +356,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if user and nid in user["fav_wenku"]:
                 dto["favored"] = user["fav_wenku"][nid]
             return 200, dto, None
+        if parts[:2] == ["files-temp", "wenku"] and len(parts) == 3:
+            vol = parts[2]
+            if self.headers.get("Authorization"):
+                return 400, "files-temp must not carry a token", None
+            data = VOLUME_FILES.get(vol)
+            if data is None:
+                if vol.endswith(".txt"):
+                    data = ("第一章\n" + "文库正文。\n" * 2000).encode("utf-8")
+                elif vol.startswith("tampered"):
+                    data = tampered(small_epub())
+                elif vol.startswith("html"):
+                    return 200, b"<!doctype html><html></html>", {"Content-Type": "text/html"}
+                else:
+                    data = small_epub()
+            return self.send_file(data)
+        if parts[0] == "img" and len(parts) == 2:
+            data = IMAGES.get(parts[1].rsplit(".", 1)[0])
+            if data is None:
+                return 404, "no image", None
+            return 200, data, {"Content-Type": "application/octet-stream"}
         # Signed-in only below.
         if not user:
             return need()

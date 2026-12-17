@@ -175,6 +175,7 @@ local function make_ctx(task)
             origins = opts.origins, test_mode = config.test_mode, cafile = config.cafile,
             token = task.uses_credentials and session.token or nil,
             jar = opts.jar, user_agent = opts.user_agent, timeout = opts.timeout, min_interval = opts.min_interval,
+            asset_test_origin = opts.asset_test_origin,
             pool = pool, clock = clock_now, rate_limits = rate_limits, last_request = last_request,
             is_cancelled = ctx.cancelled,
             on_wait = function(sock, want_r, want_w, deadline)
@@ -276,6 +277,18 @@ local function finish_task(task)
     last_activity = clock_now()
 end
 
+-- After the last task of a burst: return the heap to the idle size (ARCHITECTURE 9: back within 2 MiB of
+-- idle). Large decoded images and EPUB buffers are freed by the collector; glibc keeps freed pages
+-- unless asked to trim.
+local trim_ok, trim_ffi = pcall(require, "ffi")
+if trim_ok then pcall(trim_ffi.cdef, "int malloc_trim(size_t pad);") end
+local function settle_memory()
+    if active_count > 0 or #pending_queue > 0 then return end
+    collectgarbage("collect")
+    collectgarbage("collect")
+    if trim_ok then pcall(function() trim_ffi.C.malloc_trim(0) end) end
+end
+
 local function step_task(task, resume_ok, resume_err)
     local ok, yielded, err_res = coroutine.resume(task.co, resume_ok, resume_err)
     if not ok then
@@ -290,6 +303,8 @@ local function step_task(task, resume_ok, resume_err)
         else
             deliver_terminal(task.job_id, task.gen, false, err_res or {code = "WORKER_FAILED", message = "操作失败", retryable = false})
         end
+        yielded, err_res = nil, nil -- luacheck: ignore 311 (drop the result before collecting)
+        settle_memory()
         return
     end
     if type(yielded) == "table" then
@@ -426,7 +441,12 @@ local function has_any_work()
     return #pending_queue > 0 or next(active_tasks) ~= nil or pr_head <= pr_tail
 end
 
-queue_frame({kind = "hello", payload = {pid = PosixIpc.getpid(), rss_kb = PosixIpc.readRssKb()}})
+-- Heap after start-up. A heap that stays more than heap_margin_kb above it once the worker is idle
+-- (LuaJIT's allocator keeps freed segments) ends the worker; the next request starts a fresh one.
+collectgarbage("collect")
+local heap_baseline_kb = PosixIpc.readAnonKb()
+local heap_margin_kb = tonumber(options.heap_margin_kb) or 2048
+queue_frame({kind = "hello", payload = {pid = PosixIpc.getpid(), rss_kb = PosixIpc.readRssKb(), anon_kb = heap_baseline_kb}})
 flush_writer()
 
 while not shutdown_requested do
@@ -441,6 +461,13 @@ while not shutdown_requested do
         local rss = PosixIpc.readRssKb()
         if rss and rss > rss_recycle_kb then
             queue_frame({kind = "bye", payload = {reason = "rss_recycle", rss_kb = rss, poll_wakeups = poll_wakeups}})
+            flush_writer()
+            break
+        end
+        local anon = heap_baseline_kb and PosixIpc.readAnonKb()
+        if anon and anon > heap_baseline_kb + heap_margin_kb then
+            queue_frame({kind = "bye", payload = {reason = "heap_recycle", anon_kb = anon, baseline_kb = heap_baseline_kb,
+                poll_wakeups = poll_wakeups}})
             flush_writer()
             break
         end

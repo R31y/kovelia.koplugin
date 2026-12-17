@@ -18,6 +18,8 @@ Fixtures.specs = {
     -- Raw-path transport (production `api`/`auth` take endpoint IDs only).
     raw_api = {lane = "interactive", slot = "foreground", credentials = true},
     raw_auth = {lane = "interactive", slot = "foreground", credentials = true, exclusive = true},
+    -- Raw-path download (production wenku_volume takes a volume and a profile).
+    raw_download = {lane = "background", slot = "volume", credentials = true},
 }
 
 local function wait(ctx, payload)
@@ -48,6 +50,7 @@ local RUN = {
         payload.origin = Trust.AUTH
         return Transport.api(ctx, payload)
     end,
+    raw_download = Transport.download,
     slow = wait,
     slow_fg = wait,
     crash = function(ctx)
