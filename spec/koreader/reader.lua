@@ -308,6 +308,59 @@ local scenario = function()
     local _, nt = call(function(cb) app.reading:openChapter(book, "untranslated", {}, cb) end, "untranslated")
     assert(nt and nt.code == "NO_CHAPTER_TRANSLATION")
 
+    -- E3 wenku (ARCHITECTURE 4.5): a volume switches translation at its beginning; an unavailable
+    -- choice (Japanese for wenku) leaves the open volume as it is.
+    local wenku = assert(call(function(cb) app.catalog:wenkuDetail({novel_id = "64a0000000000000000000a1"}, cb) end, "wenku detail"))
+    local vol = assert(call(function(cb) app.reading:openWenku(wenku, "第一卷.epub", {}, cb) end, "wenku volume"))
+    reader_open(function() ReaderPort.open(vol, {user = true, context = wenku}) end, "wenku open")
+    assert(p.publication.kind == "wenku" and current_file() == vol.path)
+    local before_switch = current_file()
+    controller():switchLanguage({mode = "ja", translators = translators})
+    sleep(0.5)
+    assert(current_file() == before_switch and p.publication.pub_id == vol.pub_id, "Japanese for wenku keeps the open volume")
+    results.e3_wenku = reader_open(function() controller():switchLanguage({mode = "zh", translators = {"youdao"}}) end, "E3 wenku")
+    assert(p.publication.kind == "wenku" and p.publication.family_key == "第一卷.epub" and p.publication.profile_key ~= vol.profile_key)
+    assert(ReaderUI.instance.rolling.current_page == 1, "new translation opened at its beginning")
+    assert(app:setLanguageSettings({mode = "zh", translators = translators}))
+
+    -- Downloads (ARCHITECTURE 4.2): device budget slicing, a chapter over the budget alone, a partial
+    -- job whose retry asks only for the failed chapter.
+    local saved_limits = app.download.limits
+    local function files(family)
+        local n = 0
+        for _, pub in ipairs(app:account():listPublications(book.ref.key, profile.key)) do
+            if pub.family_key:sub(1, #family + 1) == family .. "#" then n = n + 1 end
+        end
+        return n
+    end
+    app.download.limits = {max_chapters = 2, max_xhtml_bytes = 64 * 1024 * 1024, max_asset_bytes = 64 * 1024 * 1024}
+    local sliced = assert(app.download:enqueue(book, {kind = "range", title = "预算", chapter_ids = {"1", "2", "3", "4", "5"},
+        family_key = "budget"}))
+    wait_until(function() return app:account():getJob(sliced.job_id).state == "done" end, 60, "sliced download")
+    assert(files("budget") == 3, "five chapters in books of two: " .. files("budget"))
+    app.download.limits = {max_chapters = 128, max_xhtml_bytes = 100, max_asset_bytes = 64 * 1024 * 1024}
+    local alone = assert(app.download:enqueue(book, {kind = "range", title = "超额", chapter_ids = {"1", "2"}, family_key = "over"}))
+    wait_until(function() return app:account():getJob(alone.job_id).state == "done" end, 60, "oversize download")
+    assert(files("over") == 2, "a chapter over the budget is a book of its own")
+    app.download.limits = saved_limits
+    local partial = assert(app.download:enqueue(book, {kind = "range", title = "部分", chapter_ids = {"3", "gone", "4"},
+        family_key = "partial"}))
+    wait_until(function() local st = app:account():getJob(partial.job_id).state; return st == "partial" or st == "failed" end, 60, "partial")
+    local pj = app:account():getJob(partial.job_id)
+    assert(pj.state == "partial" and pj.progress.failed.gone and pj.progress.done["3"] and pj.progress.done["4"], "partial job")
+    assert(files("partial") == 1, "the chapters that worked are packed")
+    local log_before = #server_log()
+    local retry = assert(app.download:retry(book, pj))
+    wait_until(function() local st = app:account():getJob(retry.job_id).state; return st ~= "queued" and st ~= "running" end, 60, "retry")
+    local asked = {}
+    for i = log_before + 1, #server_log() do
+        local path = server_log()[i].path
+        local id = path:match("/chapter/([^/?]+)$")
+        if id then asked[#asked + 1] = id end
+    end
+    assert(#asked == 1 and asked[1] == "gone", "retry asks only for the failed chapter: " .. table.concat(asked, ","))
+    results.downloads = {budget_files = 3, oversize_files = 2, partial = "retry of 1 chapter"}
+
     -- Coexistence: a foreign EPUB is not looked up, not hooked, and its end is left to KOReader.
     local foreign = evidence .. "/foreign.epub"
     os.remove(foreign)
@@ -320,11 +373,11 @@ local scenario = function()
     local fc = ReaderUI.instance.kovelia and ReaderUI.instance.kovelia.reader_controller
     assert(not ReaderUI.instance.__kovelia_hooked and not (fc and fc:attached()), "foreign book not hooked")
     if esj_plugin then assert(ReaderUI.instance.esjzone, "ESJReader instance present") end
-    local log_before = #server_log()
+    local foreign_log = #server_log()
     ReaderUI.instance.rolling:onGotoPercent(100)
     ReaderUI.instance.rolling:onGotoViewRel(1)
     sleep(0.5)
-    assert(#server_log() == log_before and current_file() == foreign, "turning past a foreign book's end stays in KOReader")
+    assert(#server_log() == foreign_log and current_file() == foreign, "turning past a foreign book's end stays in KOReader")
     UIManager:broadcastEvent(Event:new("CloseReaderMenu"))
     results.store_calls_total = #calls
     ReaderUI.instance:onClose()

@@ -21,9 +21,9 @@ Bus.__index = Bus
 
 local INTERACTIVE_STEPS = {0.10, 0.25, 0.50}
 local BACKGROUND_STEPS = {0.50, 1.00}
--- First look after a foreground submission: short jobs (a chapter from a nearby server) are often done
--- by then. One extra wake-up per job; the pace afterwards stays INTERACTIVE_STEPS.
-local FOREGROUND_FIRST = 0.03
+-- First looks after a foreground submission: short jobs (a chapter, its illustrations) are often done
+-- by then. At most two extra wake-ups per job; the pace afterwards stays INTERACTIVE_STEPS.
+local FOREGROUND_EARLY = {0.03, 0.06}
 local DEFAULT_MAX_IN_FLIGHT = 32
 local bus_instance_seq = 0
 
@@ -231,11 +231,10 @@ function Bus:_schedulePoll(reset_backoff)
         self:_stopTimer()
         return
     end
-    if reset_backoff then self._poll_step = 1 end
+    if reset_backoff then self._poll_step, self._poll_early = 1, 1 end
     local steps = self:_hasInteractiveInFlight() and INTERACTIVE_STEPS or BACKGROUND_STEPS
-    local delay = reset_backoff and FOREGROUND_FIRST or steps[math.min(self._poll_step, #steps)]
+    local delay = self._poll_early and FOREGROUND_EARLY[self._poll_early] or steps[math.min(self._poll_step, #steps)]
     local now = monotonic()
-    local early = reset_backoff == true
     if self._poll_timer then
         -- A new foreground job must not wait behind a long background poll interval.
         if not reset_backoff or (self._poll_due or 0) <= now + delay then return end
@@ -248,7 +247,6 @@ function Bus:_schedulePoll(reset_backoff)
         self:_pollOnce()
     end
     self._poll_due = now + delay
-    self._poll_early = early
     self._schedule(delay, self._poll_timer)
 end
 
@@ -1023,10 +1021,14 @@ function Bus:_pollOnce()
     -- 4. Update adaptive timer state before running callbacks.
     if self:isRunning() and self._epoch == poll_epoch then
         if self:_needsPoll() then
-            -- The early foreground look does not count as a backoff step.
-            if received_any then self._poll_step = 1
-            elseif not self._poll_early then self._poll_step = self._poll_step + 1 end
-            self._poll_early = false
+            -- The early foreground looks do not count as backoff steps.
+            if received_any then
+                self._poll_step, self._poll_early = 1, nil
+            elseif self._poll_early then
+                self._poll_early = self._poll_early < #FOREGROUND_EARLY and self._poll_early + 1 or nil
+            else
+                self._poll_step = self._poll_step + 1
+            end
             self:_schedulePoll(false)
         else
             self:_stopTimer()

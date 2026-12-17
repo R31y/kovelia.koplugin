@@ -193,6 +193,12 @@ function ReaderPort:gotoChapter(chapter_id, ui)
     local item = toc and toc[index]
     if not (item and item.xpointer) then return false end
     ui.rolling:onGotoXPointer(item.xpointer)
+    -- The next jump counts from here at once (a second tap must not use the chapter before this one);
+    -- entering the chapter is a reading event like any other chapter change.
+    if self.ready and index ~= self.current_index then
+        self.current_index = index
+        self:_armChapter(ui, index)
+    end
     return true
 end
 

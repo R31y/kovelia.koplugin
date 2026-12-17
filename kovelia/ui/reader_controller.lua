@@ -45,7 +45,9 @@ function Controller:_hook()
         if not self:attached() or self.port.publication.kind == "wenku" then return false end
         return self:step(1)
     end
-    table.insert(ui, 2, listener)
+    -- Inserted after the ReaderReady dispatch: inserting into ReaderUI while it walks its children would
+    -- shift them and deliver the event to this plugin a second time.
+    ui_manager():nextTick(function() if ui.document then table.insert(ui, 2, listener) end end)
     local rolling = ui.rolling
     if rolling then
         local original = rolling.onGotoViewRel
@@ -65,11 +67,15 @@ function Controller:book(done)
     if self.port.context then return done(self.port.context) end
     local pub = self.port.publication
     local ref = pub and Identity.fromKey(pub.book_key)
-    if not ref or ref.kind ~= "web" then return done(nil) end
-    self.app.catalog:webDetail({provider_id = ref.provider_id, novel_id = ref.novel_id}, function(book)
+    if not ref then return done(nil) end
+    local function keep(book)
         if book and self.port.publication == pub then self.port.context = book end
         done(book)
-    end, {max_age = math.huge})
+    end
+    if ref.kind == "wenku" then
+        return self.app.catalog:wenkuDetail({novel_id = ref.novel_id}, keep, {max_age = math.huge})
+    end
+    self.app.catalog:webDetail({provider_id = ref.provider_id, novel_id = ref.novel_id}, keep, {max_age = math.huge})
 end
 
 -- Next (1) or previous (-1) chapter: inside the open file a jump, otherwise another publication.
@@ -127,18 +133,34 @@ function Controller:afterCheckpoint(kind, position)
     end)
 end
 
--- Language or translators changed while reading: the current chapter reopens under the new profile at
--- its start (ARCHITECTURE 4.5). The previous file stays readable if the new one cannot be made.
+-- Language or translators changed while reading (ARCHITECTURE 4.5). A web chapter reopens under the
+-- new profile at its start. A wenku volume opens in the new translation at its beginning (positions do
+-- not carry across translations of a volume). Whatever cannot be made leaves the open file as it is.
 function Controller:switchLanguage(settings)
     local ok, e = self.app:setLanguageSettings(settings)
     if not ok then return notice(e and e.message or "设置无效") end
     if not self:attached() then return end
+    local pub = self.port.publication
     local position = self.port:position()
     local chapter = position and position.chapter_id
     self:book(function(book)
         if not book then return notice("没有本书的目录，请从详情页重新打开。") end
         self.app.reading:profileChanged(book)
+        if pub.kind == "wenku" then return self:_switchVolume(book, pub) end
         if chapter then self:openChapter(book, chapter, nil) end
+    end)
+end
+
+function Controller:_switchVolume(book, pub)
+    local profile, pe = self.app.reading:profile(book)
+    if not profile then return notice((pe and pe.message or "所选语言不可用") .. "，仍在阅读当前译本。") end
+    if profile.key == pub.profile_key then return end
+    self.busy = true
+    self.app.reading:openWenku(book, pub.family_key, {profile = profile}, function(target, err)
+        self.busy = false
+        if not target then return notice((err and err.message or "切换失败") .. "，仍在阅读当前译本。") end
+        ReaderPort.open(target, {user = true, context = book})
+        notice("已切换译本，已回到本卷开头。")
     end)
 end
 
