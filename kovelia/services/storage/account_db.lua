@@ -29,6 +29,7 @@ AccountDB.STORE_METHODS = {
     getSyncState = true, setBaseline = true, setConflict = true, clearConflict = true, listConflicts = true,
     getSearchHistory = true, addSearchHistory = true, clearSearchHistory = true,
     putFragment = true, getFragment = true, fragmentStats = true, fragmentPathUsed = true, deleteFragments = true,
+    deleteFragment = true, allFragments = true, allPublications = true,
     commitPublication = true, findPublicationByPath = true, getPublication = true, listPublications = true,
     touchPublication = true, archivePublication = true, removePublication = true, prefetchPublications = true,
     demotePrefetch = true, filePathUsed = true,
@@ -123,7 +124,8 @@ CREATE TABLE publications (
     pinned      INTEGER NOT NULL,
     archived    INTEGER NOT NULL DEFAULT 0,
     created_at  INTEGER NOT NULL,
-    accessed_at INTEGER NOT NULL
+    accessed_at INTEGER NOT NULL,
+    seq         INTEGER NOT NULL
 );
 CREATE INDEX publications_book ON publications(book_key, profile_key);
 CREATE INDEX publications_family ON publications(book_key, kind, family_key, profile_key);
@@ -566,6 +568,19 @@ function AccountDB:deleteFragments(book_key, profile_key)
     return out
 end
 
+function AccountDB:deleteFragment(book_key, chapter_id, profile_key)
+    return self.db:run("DELETE FROM fragments WHERE book_key = ? AND chapter_id = ? AND profile_key = ?;",
+        book_key, chapter_id, profile_key)
+end
+
+function AccountDB:allFragments()
+    local rows, e = self.db:queryAll("SELECT " .. FRAGMENT_COLS .. " FROM fragments;", {})
+    if not rows then return nil, e end
+    local out = {}
+    for i, row in ipairs(rows) do out[i] = fragment_row(row) end
+    return out
+end
+
 -- Publications -----------------------------------------------------------------------------------
 
 local PUB_COLS = "pub_id, book_key, kind, family_key, profile_key, revision, path, format, bytes, title, chapters, pinned, archived, created_at, accessed_at"
@@ -590,16 +605,18 @@ end
 function AccountDB:commitPublication(p, keep)
     return self.db:transaction(function(d)
         local now = self.clock()
+        -- seq orders commits, re-commits included: second-resolution times and rowids cannot.
         local ok, e = d:run([[INSERT INTO publications(pub_id, book_key, kind, family_key, profile_key, revision, path, format,
-                bytes, title, chapters, pinned, archived, created_at, accessed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                bytes, title, chapters, pinned, archived, created_at, accessed_at, seq)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM publications))
             ON CONFLICT(pub_id) DO UPDATE SET pinned = MAX(pinned, excluded.pinned), archived = 0,
-                accessed_at = excluded.accessed_at, created_at = excluded.created_at;]],
+                accessed_at = excluded.accessed_at, created_at = excluded.created_at, seq = excluded.seq;]],
             p.pub_id, p.book_key, p.kind, p.family_key, p.profile_key, p.revision, p.path, p.format, p.bytes, p.title,
             encode(p.chapters or {}), p.pinned and 1 or 0, now, now)
         if not ok then return nil, e end
         local rows, re = d:queryAll("SELECT " .. PUB_COLS .. [[ FROM publications
             WHERE book_key = ? AND kind = ? AND family_key = ? AND profile_key = ? AND archived = 0 AND pub_id <> ?
-            ORDER BY created_at DESC, rowid DESC;]], {p.book_key, p.kind, p.family_key, p.profile_key, p.pub_id})
+            ORDER BY seq DESC;]], {p.book_key, p.kind, p.family_key, p.profile_key, p.pub_id})
         if re then return nil, re end
         local old = {}
         for i = (keep or 2), #rows do old[#old + 1] = pub_row(rows[i]) end
@@ -622,9 +639,16 @@ end
 -- Readable publications of a work, newest first; profile_key nil: every profile.
 function AccountDB:listPublications(book_key, profile_key)
     local rows, e = self.db:queryAll("SELECT " .. PUB_COLS .. [[ FROM publications
-        WHERE book_key = ? AND archived = 0 AND (? IS NULL OR profile_key = ?) ORDER BY created_at DESC, rowid DESC;]],
+        WHERE book_key = ? AND archived = 0 AND (? IS NULL OR profile_key = ?) ORDER BY seq DESC;]],
         {book_key, profile_key, profile_key})
     if e then return nil, e end
+    return pub_rows(rows)
+end
+
+-- Every publication, archived ones included (they keep their fragments' content alive).
+function AccountDB:allPublications()
+    local rows, e = self.db:queryAll("SELECT " .. PUB_COLS .. " FROM publications;", {})
+    if not rows then return nil, e end
     return pub_rows(rows)
 end
 

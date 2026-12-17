@@ -327,6 +327,48 @@ scenario = function()
     end
     results.p7_idle = idle
     idle_bus:shutdown()
+
+    -- A worker that recycles itself while requests are still in the pipe: a task leaves its heap high;
+    -- the worker sends the result, decides to recycle and (test_recycle_pause_ms) waits 2 s before its
+    -- bye, longer than the parent's slowest interactive poll step.
+    -- Three requests (40 KB each, more than the pipe holds) submitted from the result callback are
+    -- never read by it; they move to the next worker under their own job ids and complete once.
+    local recycle_bus = Bus.new{plugin_root = root, staging_dir = staging, idle_timeout_s = 30,
+        bootstrap_module = "spec.helpers.stage2_bootstrap", task_lanes = LANES,
+        worker_options = {test_origin = "http://127.0.0.1:" .. port, heap_margin_kb = 256, test_recycle_pause_ms = 2000},
+        config = {test_mode = true}}
+    bus = recycle_bus
+    local first = assert(await("ping", {}))
+    local resubmits0 = Telemetry.snapshot().counters.worker_resubmits or 0
+    local big_done, echoes, calls = false, {}, {}
+    local submitted = 0
+    bus:submit("hog", {seconds = 0.3}, nil, function(v, e)
+        big_done = v ~= nil and not e
+        for i = 1, 3 do
+            local value = string.rep(tostring(i), 40000)
+            local id = bus:submit("echo", {value = value}, nil, function(ev, ee)
+                calls[i] = (calls[i] or 0) + 1
+                echoes[i] = {ok = ev ~= nil and ev.echo == value, code = ee and ee.code}
+            end)
+            if id then submitted = submitted + 1 end
+        end
+    end)
+    wait_until(function() return big_done and echoes[1] and echoes[2] and echoes[3] end, 30, "recycled worker requests")
+    assert(submitted == 3)
+    sleep(0.3)
+    for i = 1, 3 do
+        assert(calls[i] == 1 and echoes[i].ok, string.format("request %d settled once and right (%s, %s)", i,
+            tostring(calls[i]), tostring(echoes[i].code)))
+    end
+    local bye = assert(bus:lastBye(), "the first worker said bye")
+    local moved = (Telemetry.snapshot().counters.worker_resubmits or 0) - resubmits0
+    assert(bye.reason == "heap_recycle" or bye.reason == "rss_recycle", "recycled for its memory: " .. tostring(bye.reason))
+    assert(moved >= 1, "requests left in the pipe moved to the next worker")
+    local next_pong = assert(await("ping", {}))
+    assert(next_pong.pid ~= first.pid)
+    results.recycle_handoff = {moved = moved, requests_received = bye.requests_received}
+    print(string.format("PASS worker: memory recycle (%s) with %d requests in the pipe, all moved and settled once", bye.reason, moved))
+    recycle_bus:shutdown()
     bus = main_bus
     print(string.format("PASS P7: foreground %.1f Hz (worker %.1f/s), background download %.1f Hz (worker %.1f/s), "
         .. "suspended 0 callbacks (worker %d in %.0f s), idle %.0f s: 0 callbacks, worker %s wake-ups",

@@ -39,12 +39,14 @@ function Kovelia.app()
         local Source = require("kovelia.adapters.novelia.data_source")
         local bus = Kovelia.bus()
         local Device = require("device")
+        -- Device class by screen: Scribe-class (1 GiB) or PW-class (512 MiB) budgets (ARCHITECTURE 4.3, 9).
+        local scribe = Device.screen:getWidth() * Device.screen:getHeight() > 1600 * 2200
         shared_app = Application.new{
             screen = {w = Device.screen:getWidth(), h = Device.screen:getHeight()},
-            -- ARCHITECTURE 9: image memory LRU 2 MiB on PW-class, 6 MiB on Scribe-class screens.
-            cover_memory = (Device.screen:getWidth() * Device.screen:getHeight() > 1600 * 2200) and 6 * 1024 * 1024
-                or 2 * 1024 * 1024,
-            cover_slots = (Device.screen:getWidth() * Device.screen:getHeight() > 1600 * 2200) and 3 or 2,
+            mem_mib = scribe and 1024 or 512,
+            cover_memory = scribe and 6 * 1024 * 1024 or 2 * 1024 * 1024,
+            cover_slots = scribe and 3 or 2,
+            is_protected = Kovelia.isProtected,
             data_dir = DataStorage:getDataDir() .. "/" .. Config.data_dir,
             source = Source.new{bus = bus},
             bus = bus,
@@ -54,8 +56,21 @@ function Kovelia.app()
             },
             is_offline = function() return bus:isNetworkDown() end,
         }
+        -- The open document belongs to the previous account after a switch: the reader stops writing for it.
+        shared_app:onAccountChange(function() if shared_port then shared_port:accountChanged() end end)
     end
     return shared_app
+end
+
+-- A file that must not be deleted when its revision or prefetch slot is retired: open in the reader,
+-- about to be opened, or with KOReader metadata (annotations, position) in any sidecar location.
+function Kovelia.isProtected(path)
+    local ReaderUI = require("apps/reader/readerui")
+    local current = ReaderUI.instance and ReaderUI.instance.document and ReaderUI.instance.document.file
+    if current == path then return true end
+    if require("kovelia.core.koreader.reader_port").isPending(path) then return true end
+    local ok, has = pcall(function() return require("docsettings"):hasSidecarFile(path) end)
+    return ok and has == true
 end
 
 -- Kovelia publications live under <data>/kovelia/accounts/; any other document is never looked up, so

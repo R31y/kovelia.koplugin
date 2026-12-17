@@ -479,6 +479,7 @@ function Bus:_ensureStarted()
     PosixIpc.setCloexec(wfd, true)
 
     self._epoch = next_epoch
+    self._reqs_sent = 0
     self._pid = pid
     self._read_fd = rfd
     self._write_fd = wfd
@@ -583,31 +584,81 @@ function Bus:submit(op, payload, opts, on_done, on_progress)
     for k, v in pairs(payload or {}) do req_payload[k] = v end
     req_payload.lane = lane
 
-    local ok, err = self:_send({
-        kind = "req",
-        job_id = job_id,
+    local job = {
+        lane = lane,
         gen = self._session_gen,
         op = op,
         payload = req_payload,
-    })
-    if not ok then
-        if on_done then on_done(nil, err) end
-        return nil, err
-    end
-
-    self._jobs[job_id] = {
-        lane = lane,
-        gen = self._session_gen,
-        epoch = self._epoch,
         on_done = on_done,
         on_progress = on_progress,
         -- The user is waiting for this job: its result is collected at the foreground pace, while the
         -- worker still runs it in its own lane and slot.
         foreground = opts.foreground == true,
     }
-    self._in_flight = self._in_flight + 1
-    self:_schedulePoll(lane == "interactive" or opts.foreground == true)
+    local ok, err = self:_sendReq(job_id, job)
+    if not ok then
+        if on_done then on_done(nil, err) end
+        return nil, err
+    end
     return job_id
+end
+
+-- Sends a request of the current worker epoch and registers the job; job.sent is its position among
+-- this worker's requests (compared with the count a worker reports when it exits).
+function Bus:_sendReq(job_id, job)
+    local ok, err = self:_send({kind = "req", job_id = job_id, gen = job.gen, op = job.op, payload = job.payload})
+    if not ok then return nil, err end
+    self._reqs_sent = (self._reqs_sent or 0) + 1
+    job.epoch, job.sent = self._epoch, self._reqs_sent
+    self._jobs[job_id] = job
+    self._in_flight = self._in_flight + 1
+    self:_schedulePoll(job.lane == "interactive" or job.foreground)
+    return true
+end
+
+-- A worker that exited by itself (idle, heap or RSS recycle) reports how many requests it received;
+-- later requests were still in the pipe and never ran. They move to a new worker under the same job
+-- id instead of failing. Returns the deferred callback item that resubmits them, or nil.
+function Bus:_takeUnreceived(bye, epoch)
+    local received = type(bye) == "table" and tonumber(bye.requests_received)
+    if not received then return nil end
+    local list = {}
+    for job_id, job in pairs(self._jobs) do
+        -- At most twice per job: a worker that keeps exiting before reading must not loop forever.
+        if job.epoch == epoch and (job.sent or 0) > received and job.gen == self._session_gen
+            and (job.resubmits or 0) < 2 then
+            job.resubmits = (job.resubmits or 0) + 1
+            list[#list + 1] = {id = job_id, job = job}
+            self._jobs[job_id] = nil
+            self._in_flight = math.max(0, self._in_flight - 1)
+        end
+    end
+    if #list == 0 then return nil end
+    table.sort(list, function(a, b) return a.job.sent < b.job.sent end)
+    Telemetry.count("worker_resubmits", #list)
+    return {fn = function()
+        for _, item in ipairs(list) do
+            local job = item.job
+            local ok, err
+            if job.gen ~= self._session_gen then
+                ok, err = nil, {code = "ACCOUNT_CHANGED", message = "账号已切换", retryable = false}
+            else
+                local started, se = self:_ensureStarted()
+                if started then ok, err = self:_sendReq(item.id, job) else ok, err = nil, se end
+            end
+            if not ok and job.on_done then pcall(job.on_done, nil, err, {}) end
+        end
+    end}
+end
+
+-- A submitted background-lane job the user now waits for: its result is collected at the foreground
+-- pace from here on (the worker side is unchanged).
+function Bus:promote(job_id)
+    local job = self._jobs[job_id]
+    if not job or job.foreground then return false end
+    job.foreground = true
+    self:_schedulePoll(true)
+    return true
 end
 
 function Bus:cancel(job_id)
@@ -1014,8 +1065,10 @@ function Bus:_pollOnce()
     -- 3. Settle teardown BEFORE invoking any callbacks so re-entrant submits see clean state.
     if disconnect and self._epoch == poll_epoch then
         local msg = disconnect == "bye" and "后台进程已回收" or "后台进程连接中断，请重试"
+        local resubmit = disconnect == "bye" and self:_takeUnreceived(self._last_bye, poll_epoch) or nil
         local td_cbs = self:_teardownDetached("WORKER_RESTARTED", msg, true, kill_child)
         for i = 1, #td_cbs do deferred_cbs[#deferred_cbs + 1] = td_cbs[i] end
+        if resubmit then deferred_cbs[#deferred_cbs + 1] = resubmit end
     end
 
     -- 4. Update adaptive timer state before running callbacks.

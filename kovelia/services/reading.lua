@@ -1,33 +1,76 @@
--- Reading (ARCHITECTURE 4.2-4.5): the publication to open for a chapter or a wenku volume under the
--- reader's effective profile. A web chapter comes from a downloaded volume when there is one;
--- otherwise its fragment is fetched (worker `chapter`), stored, and packed alone (worker `pack`).
--- Prefetch prepares the next chapter the same way, unpinned, under the account's prefetch budget.
--- A chapter without a translation in the selected sources is reported, never switched silently.
+-- Reading (ARCHITECTURE 4.2-4.6): the publication to open for a chapter or a wenku volume under an
+-- effective profile. A web chapter comes from a downloaded volume when there is one; otherwise its
+-- fragment is fetched and packed alone in the same worker job. Prefetch prepares the next chapter the
+-- same way, unpinned, under the account's prefetch budget. A chapter without a translation in the
+-- selected sources is reported, never switched silently.
+-- Every operation is bound to the account it started in (its store and the session generation): a
+-- result that arrives after a sign-in, sign-out or account switch is dropped, never written into the
+-- account that is current then. While a sign-in is being verified no operation starts.
 local Identity = require("kovelia.domain.identity")
 local Language = require("kovelia.domain.language")
 local Publication = require("kovelia.domain.publication")
+local Errors = require("kovelia.core.domain.errors")
+local JsonFast = require("kovelia.core.infra.json_fast")
 
 local Reading = {}
 Reading.__index = Reading
 
 local EPUB_LANG = Publication.EPUB_LANG
 
--- opts: bus, library, settings (function -> language settings), screen {w, h}
+local function changed() return Errors.new("ACCOUNT_CHANGED", "账号已切换，操作已取消") end
+
+-- opts: bus, library, account (function -> AccountDB store), session, settings (function -> language
+-- settings), screen {w, h}
 function Reading.new(opts)
-    return setmetatable({bus = opts.bus, library = opts.library, settings = opts.settings,
-        screen = opts.screen or {w = 1264, h = 1680}, inflight = {}}, Reading)
+    return setmetatable({bus = opts.bus, library = opts.library, account = opts.account, session = opts.session,
+        settings = opts.settings, screen = opts.screen or {w = 1264, h = 1680}, inflight = {}, manifest_seq = 0}, Reading)
 end
 
--- book: {ref, detail, toc} as Catalog returns it.
-function Reading:profile(book)
+-- The account an operation belongs to, or nil and why none can start now.
+function Reading:context()
+    if self.session and self.session:isVerifying() then return nil, Errors.new("ACCOUNT_CHANGED", "正在登录，请稍候") end
+    local store, e = self.account()
+    if not store then return nil, e or changed() end
+    return {store = store, gen = self.session and self.session.generation}
+end
+
+function Reading:valid(ctx)
+    return ctx ~= nil and self.account() == ctx.store
+        and (not self.session or (self.session.generation == ctx.gen and not self.session:isVerifying()))
+end
+
+-- After an account change: in-flight merges belong to the old account; their results are dropped.
+function Reading:reset()
+    self.inflight = {}
+end
+
+-- book: {ref, detail, toc} as Catalog returns it. volume_id: the wenku volume (its own translation
+-- counts decide). settings: candidate settings instead of the saved ones.
+function Reading:profile(book, volume_id, settings)
     local kind = book.ref.kind
-    local available = kind == "web" and Language.availableFromCounts(book.detail.counts or {}) or nil
-    return Language.effective(self.settings(), kind, available)
+    local available
+    if kind == "web" then
+        available = Language.availableFromCounts(book.detail.counts or {})
+    elseif volume_id then
+        for _, v in ipairs(book.detail.volumes or {}) do
+            if v.volume_id == volume_id then
+                local known = false
+                for _, n in pairs(v.counts or {}) do if type(n) == "number" then known = true end end
+                if known then available = Language.availableFromCounts(v.counts) end
+            end
+        end
+    end
+    return Language.effective(settings or self.settings(), kind, available)
+end
+
+-- The Japanese original as its own profile: reading it once never fills the Chinese profile's files.
+function Reading.originalProfile(kind)
+    return Language.effective({mode = "ja", translators = {}}, kind or "web")
 end
 
 local function title_of(book)
     local d = book.detail
-    return d.title_zh or d.title_jp or "未命名作品"
+    return d.title_zh or (d.title_jp ~= "" and d.title_jp) or "未命名作品"
 end
 
 local function author_of(book)
@@ -49,81 +92,123 @@ function Reading:_submit(op, payload, done, foreground)
 end
 
 -- done(fragment, err, packed): the stored fragment or a fresh one from the worker. opts.pack asks the
--- worker to pack the fresh chapter alone in the same job; packed is that staged EPUB.
-function Reading:fragment(book, chapter_id, profile, opts, done)
+-- worker to pack the fresh chapter alone in the same job; packed is that staged EPUB. opts.on_job(id)
+-- learns the worker job.
+function Reading:fragment(ctx, book, chapter_id, profile, opts, done)
     local ref = book.ref
-    local f = self.library:fragment(ref.key, chapter_id, profile.key)
+    local f = self.library:fragment(ctx.store, ref.key, chapter_id, profile.key)
     if f and (f.complete or opts.accept_incomplete) then return done(f) end
-    self:_submit("chapter", {provider_id = ref.provider_id, novel_id = ref.novel_id, chapter_id = chapter_id,
-        profile = profile, allow_original = opts.allow_original, max_w = self.screen.w, max_h = self.screen.h,
+    local job = self:_submit("chapter", {provider_id = ref.provider_id, novel_id = ref.novel_id, chapter_id = chapter_id,
+        profile = profile, max_w = self.screen.w, max_h = self.screen.h,
         pack = opts.pack and {title = title_of(book), author = author_of(book), book_id = ref.storage_key,
             source_url = source_url(ref)} or nil},
         function(res, err)
+            if not self:valid(ctx) then return done(nil, changed()) end
             if not res then return done(nil, err) end
-            local rec, ce = self.library:commitFragment(ref.key, res)
+            local rec, ce = self.library:commitFragment(ctx.store, ref.key, res)
             if not rec then return done(nil, ce) end
             done(rec, nil, res.pack)
         end, opts.foreground)
+    if opts.on_job and job then opts.on_job(job) end
 end
 
--- fragments: stored fragment records in reading order. meta: kind, family_key, pinned, title.
-function Reading:pack(book, profile, fragments, meta, done)
+-- The pack request goes to the worker as a file: a long volume's manifest (paths, titles, revisions,
+-- illustrations) does not fit in one 64 KiB IPC frame.
+function Reading:_manifest(ctx, manifest)
+    local encoded, e = JsonFast.encode(manifest)
+    if not encoded then return nil, e end
+    self.manifest_seq = self.manifest_seq + 1
+    local dir = ctx.store.root .. "/tmp"
+    self.library:_mkdir(dir)
+    local path = string.format("%s/pack-%d-%d.json", dir, os.time(), self.manifest_seq)
+    local f = io.open(path, "wb")
+    if not f then return nil, Errors.new("DISK_FULL", "无法写入合包清单") end
+    local ok = f:write(encoded)
+    if not f:close() or not ok then os.remove(path); return nil, Errors.new("DISK_FULL", "无法写入合包清单") end
+    return path
+end
+
+-- fragments: stored fragment records in reading order. meta: kind, family_key, pinned, title, foreground.
+function Reading:pack(ctx, book, profile, fragments, meta, done)
     local chapters, assets, seen = {}, {}, {}
     for i, f in ipairs(fragments) do
         chapters[i] = {chapter_key = f.chapter_id, title = f.title, path = f.path, content_revision = f.content_revision}
         for _, a in ipairs(f.assets) do
-            if not seen[a.name] then seen[a.name] = true; assets[#assets + 1] = a end
+            if not seen[a.name] then
+                seen[a.name] = true
+                assets[#assets + 1] = {name = a.name, path = a.path, media_type = a.media_type, content_revision = a.content_revision}
+            end
         end
     end
-    self:_submit("pack", {title = meta.title, author = author_of(book), book_id = book.ref.storage_key,
+    local manifest, me = self:_manifest(ctx, {title = meta.title, author = author_of(book), book_id = book.ref.storage_key,
         revision = Publication.revision(profile.key, fragments), language = EPUB_LANG[profile.mode],
-        source_url = source_url(book.ref), chapters = chapters, assets = assets}, function(res, err)
+        source_url = source_url(book.ref), chapters = chapters, assets = assets})
+    if not manifest then return done(nil, me) end
+    local job = self:_submit("pack", {manifest = manifest}, function(res, err)
+        os.remove(manifest)
+        if not self:valid(ctx) then return done(nil, changed()) end
         if not res then return done(nil, err) end
         local list = {}
         for i, f in ipairs(fragments) do list[i] = {chapter_id = f.chapter_id, title = f.title} end
-        local pub, ce = self.library:commitPublication({book_key = book.ref.key, kind = meta.kind, family_key = meta.family_key,
-            profile_key = profile.key, title = meta.title, chapters = list, pinned = meta.pinned, format = "epub"},
-            res.path, res.sha256, res.bytes)
+        local pub, ce = self.library:commitPublication(ctx.store, {book_key = book.ref.key, kind = meta.kind,
+            family_key = meta.family_key, profile_key = profile.key, title = meta.title, chapters = list, pinned = meta.pinned,
+            format = "epub"}, res.path, res.sha256, res.bytes)
         if not pub then return done(nil, ce) end
         done(pub)
     end, meta.foreground)
+    if not job then os.remove(manifest) end
+    if meta.on_job and job then meta.on_job(job) end
 end
 
--- done(pub, err, spine_index). opts: allow_original, prefetch, profile (override).
+-- done(pub, err, spine_index). opts: prefetch, profile (override; Reading.originalProfile for the
+-- Japanese original).
 function Reading:openChapter(book, chapter_id, opts, done)
     opts = opts or {}
+    local ctx, ce = self:context()
+    if not ctx then return done(nil, ce) end
     local profile, pe = opts.profile, nil
     if not profile then profile, pe = self:profile(book) end
     if not profile then return done(nil, pe) end
-    local pub, index = self.library:findChapter(book.ref.key, chapter_id, profile.key)
+    local pub, index = self.library:findChapter(ctx.store, book.ref.key, chapter_id, profile.key)
     -- Its access time is renewed by the reading checkpoint, not by a write here (P10).
     if pub then return done(pub, nil, index) end
+    local foreground = not opts.prefetch
     local key = book.ref.key .. "\0" .. chapter_id .. "\0" .. profile.key
-    if self.inflight[key] then
-        table.insert(self.inflight[key], done)
+    local entry = self.inflight[key]
+    if entry then
+        entry.waiters[#entry.waiters + 1] = done
+        -- The reader now waits for what started as a prefetch: collect it at the foreground pace.
+        if foreground and not entry.foreground then
+            entry.foreground = true
+            if entry.job then self.bus:promote(entry.job) end
+        end
         return
     end
-    self.inflight[key] = {done}
+    entry = {waiters = {done}, foreground = foreground}
+    self.inflight[key] = entry
     local function finish(p, e)
-        local waiters = self.inflight[key]
-        self.inflight[key] = nil
-        for _, w in ipairs(waiters or {}) do w(p, e, p and p.chapter_index[chapter_id]) end
+        if self.inflight[key] == entry then self.inflight[key] = nil end
+        for _, w in ipairs(entry.waiters) do
+            local ok, we = pcall(w, p, e, p and p.chapter_index[chapter_id])
+            if not ok then io.stderr:write("kovelia: reading waiter failed: ", tostring(we), "\n") end
+        end
     end
-    local foreground = not opts.prefetch
-    local meta = {kind = "chapter", family_key = chapter_id, pinned = false, foreground = foreground}
-    self:fragment(book, chapter_id, profile, {allow_original = opts.allow_original, accept_incomplete = true,
-        foreground = foreground, pack = true}, function(f, fe, packed)
+    local function on_job(job) entry.job = job end
+    self:fragment(ctx, book, chapter_id, profile, {accept_incomplete = true, foreground = foreground, pack = true,
+        on_job = on_job}, function(f, fe, packed)
         if not f then return finish(nil, fe) end
-        meta.title = title_of(book) .. " — " .. (f.title or chapter_id)
-        if not packed then return self:pack(book, profile, {f}, meta, finish) end
-        local committed, ce = self.library:commitPublication({book_key = book.ref.key, kind = meta.kind, family_key = chapter_id,
-            profile_key = profile.key, title = meta.title, chapters = {{chapter_id = f.chapter_id, title = f.title}},
-            pinned = false, format = "epub"}, packed.path, packed.sha256, packed.bytes)
-        finish(committed, ce)
+        local meta = {kind = "chapter", family_key = chapter_id, pinned = false, foreground = entry.foreground,
+            title = title_of(book) .. " — " .. (f.title or chapter_id), on_job = on_job}
+        if not packed then return self:pack(ctx, book, profile, {f}, meta, finish) end
+        local committed, me = self.library:commitPublication(ctx.store, {book_key = book.ref.key, kind = meta.kind,
+            family_key = chapter_id, profile_key = profile.key, title = meta.title,
+            chapters = {{chapter_id = f.chapter_id, title = f.title}}, pinned = false, format = "epub"},
+            packed.path, packed.sha256, packed.bytes)
+        finish(committed, me)
     end)
 end
 
--- The chapter after `chapter_id` in catalog order, or nil.
+-- The chapter `step` places away from `chapter_id` in catalog order, or nil.
 function Reading.neighbor(book, chapter_id, step)
     local chapters = book.toc and book.toc.chapters or {}
     for i, c in ipairs(chapters) do
@@ -142,31 +227,35 @@ function Reading:prefetchNext(book, chapter_id, done)
     end)
 end
 
--- done(pub, err). A wenku volume for the effective wenku profile, downloaded and verified once.
+-- done(pub, err). A wenku volume for the effective profile of that volume, downloaded and verified once.
+-- opts: profile (override), ctx (an operation's account binding).
 function Reading:openWenku(book, volume_id, opts, done)
     opts = opts or {}
+    local ctx, ce = opts.ctx, nil
+    if not ctx then ctx, ce = self:context() end
+    if not ctx then return done(nil, ce) end
     local profile, pe = opts.profile, nil
-    if not profile then profile, pe = self:profile(book) end
+    if not profile then profile, pe = self:profile(book, volume_id) end
     if not profile then return done(nil, pe) end
-    local pub = self.library:findWenku(book.ref.key, volume_id, profile.key)
+    local pub = self.library:findWenku(ctx.store, book.ref.key, volume_id, profile.key)
     if pub then return done(pub) end
     self:_submit("wenku_volume", {novel_id = book.ref.novel_id, volume_id = volume_id, profile = profile}, function(res, err)
+        if not self:valid(ctx) then return done(nil, changed()) end
         if not res then return done(nil, err) end
-        local committed, ce = self.library:commitPublication({book_key = book.ref.key, kind = "wenku", family_key = volume_id,
-            profile_key = profile.key, title = title_of(book) .. " — " .. volume_id, chapters = {}, pinned = true,
-            format = res.format}, res.path, res.sha256, res.bytes)
-        if not committed then return done(nil, ce) end
+        local committed, me = self.library:commitPublication(ctx.store, {book_key = book.ref.key, kind = "wenku",
+            family_key = volume_id, profile_key = profile.key, title = title_of(book) .. " — " .. volume_id, chapters = {},
+            pinned = true, format = res.format}, res.path, res.sha256, res.bytes)
+        if not committed then return done(nil, me) end
         done(committed)
-    end)
+    end, opts.foreground)
 end
 
 -- After a language or translator change: other profiles' prefetched files go first.
-function Reading:profileChanged(book)
-    local profile = self:profile(book)
-    local store = self.library.account()
+function Reading:profileChanged(profile)
+    local store = self.account()
     if profile and store then store:demotePrefetch(profile.key) end
-    return profile
 end
 
 Reading.EPUB_LANG = EPUB_LANG
+Reading.title = title_of
 return Reading

@@ -4,6 +4,7 @@
 local Hash = require("kovelia.core.infra.hash")
 local Epub = require("kovelia.core.infra.epub_writer")
 local Errors = require("kovelia.core.domain.errors")
+local JsonFast = require("kovelia.core.infra.json_fast")
 
 local Pack = {}
 
@@ -20,8 +21,18 @@ local function sha256_file(path)
 end
 
 -- payload: title, author, book_id, revision, language, source_url,
--- chapters {{chapter_key, title, path, content_revision}}, assets {{name, path, media_type, content_revision}}
+-- chapters {{chapter_key, title, path, content_revision}}, assets {{name, path, media_type, content_revision}};
+-- or {manifest = path} of a JSON file with those fields (the parent's way: a long volume's request does
+-- not fit in one IPC frame).
 function Pack.run(ctx, payload)
+    if type(payload.manifest) == "string" then
+        local f = io.open(payload.manifest, "rb")
+        local text = f and f:read("*a")
+        if f then f:close() end
+        local ok, decoded = pcall(JsonFast.decode, text or "")
+        if not ok or type(decoded) ~= "table" then return nil, Errors.new("INVALID_REQUEST", "合包清单无法读取") end
+        payload = decoded
+    end
     if type(payload.chapters) ~= "table" or #payload.chapters == 0 then
         return nil, Errors.new("INVALID_REQUEST", "没有可打包的章节")
     end

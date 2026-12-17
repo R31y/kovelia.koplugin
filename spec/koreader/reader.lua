@@ -49,6 +49,12 @@ local function kill_server()
     if f then f:close() end
     if pid then os.execute("kill " .. pid .. " >/dev/null 2>&1") end
 end
+local function ctl(op)
+    local body = rapidjson.encode(op)
+    local ok, code = http.request{url = base .. "/__ctl", method = "POST", source = ltn12.source.string(body),
+        headers = {["Content-Type"] = "application/json", ["Content-Length"] = tostring(#body)}, sink = ltn12.sink.null()}
+    assert(ok and code == 200, "control " .. tostring(op.op))
+end
 local function server_log()
     local out = {}
     local ok, code = http.request{url = base .. "/__ctl/state", sink = ltn12.sink.table(out)}
@@ -185,7 +191,7 @@ local scenario = function()
 
     local mark = #calls
     -- Chapter entry checkpoint after 2 s, then the next chapter is prefetched.
-    wait_until(function() return app.library:findChapter(book.ref.key, "2", profile.key) end, 30, "prefetch of 2")
+    wait_until(function() return app.library:findChapter(app:account(), book.ref.key, "2", profile.key) end, 30, "prefetch of 2")
     local writes = calls_since(mark)
     local wrote_progress = false
     for _, c in ipairs(writes) do if c == "account:recordProgress" then wrote_progress = true end end
@@ -220,7 +226,7 @@ local scenario = function()
     results.p10_menu_calls = #menu_calls
 
     -- E2 prefetch hit: past the end of chapter 1 into the prefetched chapter 2.
-    local prefetched = app.library:findChapter(book.ref.key, "2", profile.key)
+    local prefetched = app.library:findChapter(app:account(), book.ref.key, "2", profile.key)
     ui.rolling:onGotoPercent(100)
     sleep(0.3)
     mark, lookups = #calls, p.stats.lookups
@@ -265,7 +271,7 @@ local scenario = function()
     wait_until(function() return app:account():getJob(v1.job_id).state == "done" end, 60, "volume 1")
     local v2 = assert(app.download:enqueue(book, {kind = "volume", title = "第二卷", chapter_ids = {"img10", "partial"}}))
     wait_until(function() return app:account():getJob(v2.job_id).state == "done" end, 60, "volume 2")
-    local vol1 = app.library:findChapter(book.ref.key, "4", profile.key)
+    local vol1 = app.library:findChapter(app:account(), book.ref.key, "4", profile.key)
     assert(vol1.pinned and vol1.kind == "volume" and #vol1.chapters == 5)
 
     -- E2 in-volume: open chapter 4 from the volume, then the next chapter is a jump in the same file.
@@ -285,7 +291,7 @@ local scenario = function()
     -- E2 next volume: past the end of chapter 5 opens volume 2 at the illustrated chapter.
     ReaderUI.instance.rolling:onGotoPercent(100)
     sleep(0.3)
-    local vol2 = app.library:findChapter(book.ref.key, "img10", profile.key)
+    local vol2 = app.library:findChapter(app:account(), book.ref.key, "img10", profile.key)
     results.e2_cross_volume = reader_open(function() ReaderUI.instance.rolling:onGotoViewRel(1) end, "E2 cross volume")
     assert(current_file() == vol2.path)
     sleep(0.3)
@@ -361,15 +367,60 @@ local scenario = function()
     assert(#asked == 1 and asked[1] == "gone", "retry asks only for the failed chapter: " .. table.concat(asked, ","))
     results.downloads = {budget_files = 3, oversize_files = 2, partial = "retry of 1 chapter"}
 
+    -- Account isolation (review P0-1, P0-2). A chapter entered as guest, then a sign-in inside the
+    -- chapter dwell: nothing of the guest's book is written into alice's account.
+    local guest_store = app:account()
+    reader_open(function()
+        app.reading:openChapter(book, "3", {}, function(pub) ReaderPort.open(pub, {chapter_id = "3", user = true, context = book}) end)
+    end, "guest chapter 3")
+    assert(p.chapter_timer, "chapter dwell armed")
+    assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "sign-in"))
+    local alice_store = app:account()
+    assert(alice_store ~= guest_store and not p.publication, "the reader no longer writes for the guest's file")
+    sleep(3)
+    assert(alice_store:getProgress(book.ref.key) == nil, "no guest position in alice's account")
+    for _, item in ipairs(alice_store:listOutbox() or {}) do assert(item.target ~= book.ref.key, "no guest intent for alice") end
+    -- A download of alice's that is in flight when she signs out: its results are dropped, nothing goes
+    -- into the guest's partition, and no further chapter is requested.
+    ctl{op = "delay", prefix = "/api/novel/hameln/100/chapter/", seconds = 1.5, times = 3}
+    local iso = assert(app.download:enqueue(book, {kind = "range", title = "隔离", chapter_ids = {"3", "4", "5"}, family_key = "iso"}))
+    sleep(0.4)
+    app.session:logout()
+    local out_mark = #server_log()
+    local guest_after = app:account()
+    sleep(4)
+    local later = {}
+    for i = out_mark + 1, #server_log() do
+        local path = server_log()[i].path
+        -- Chapter 3 was sent before the sign-out (the server logs a delayed request when it answers).
+        if path:find("/chapter/", 1, true) and not path:find("/chapter/3", 1, true) then later[#later + 1] = path end
+    end
+    assert(#later == 0, "no further chapter requested after sign-out: " .. table.concat(later, ","))
+    assert(guest_after:getJob(iso.job_id) == nil, "alice's job is not in the guest's account")
+    for _, pub in ipairs(guest_after:listPublications(book.ref.key) or {}) do
+        assert(not pub.family_key:find("^iso"), "no file of alice's job in the guest's account")
+    end
+    assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "sign-in again"))
+    local alice_again = app:account()
+    local kept = alice_again:getJob(iso.job_id)
+    assert(kept and kept.state ~= "done", "alice's job stays hers, unfinished")
+    assert(alice_again:getFragment(book.ref.key, "3", profile.key) == nil, "a result that arrived after the switch was dropped")
+    app.session:logout()
+    ctl{op = "reset"}
+    results.account_isolation = {requests_after_signout = #later}
+    print("PASS reader: account switch drops the previous account's reading and download work")
+
     -- Coexistence: a foreign EPUB is not looked up, not hooked, and its end is left to KOReader.
     local foreign = evidence .. "/foreign.epub"
     os.remove(foreign)
     assert(Epub.build{path = foreign, title = "外部书", language = "zh-CN", source_url = "https://example.com/", book_id = "x",
         revision = "1", chapters = {{chapter_key = "1", title = "外部", xhtml = string.rep("<p>外部书正文。</p>", 50)}}})
+    -- The download queue looks for more work on the tick after a job ends.
+    sleep(0.2)
     mark, lookups = #calls, p.stats.lookups
     reader_open(function() ReaderUI.instance:switchDocument(foreign, true) end, "foreign", true)
     assert(current_file() == foreign and not p.publication, "the Kovelia publication was closed")
-    assert(p.stats.lookups == lookups and #calls_since(mark) == 0, "foreign book: no lookup, no store call")
+    assert(p.stats.lookups == lookups and #calls_since(mark) == 0, "foreign book: no lookup, no store call: " .. tostring(p.stats.lookups - lookups) .. " " .. table.concat(calls_since(mark), ","))
     local fc = ReaderUI.instance.kovelia and ReaderUI.instance.kovelia.reader_controller
     assert(not ReaderUI.instance.__kovelia_hooked and not (fc and fc:attached()), "foreign book not hooked")
     if esj_plugin then assert(ReaderUI.instance.esjzone, "ESJReader instance present") end

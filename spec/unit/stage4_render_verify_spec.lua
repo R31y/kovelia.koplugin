@@ -112,6 +112,37 @@ return function(t)
         t.eq(cancelled.code, "CANCELLED")
     end)
 
+    t.test("Verify: elements only in comments do not count; metadata is bounded in total; large members yield", function()
+        local base = {{name = "mimetype", data = "application/epub+zip"}}
+        local function epub(container, opfs)
+            local m = {base[1], {name = "META-INF/container.xml", data = container}}
+            for _, o in ipairs(opfs) do m[#m + 1] = o end
+            return raw_zip(m)
+        end
+        write(tmp .. "/c1.epub", epub("<!-- " .. CONTAINER .. " -->", {{name = "c.opf", data = OPF}}))
+        t.ok(not Verify.file(tmp .. "/c1.epub", "v.epub"), "rootfile inside a comment")
+        write(tmp .. "/c2.epub", epub(CONTAINER, {{name = "c.opf",
+            data = '<package xmlns="http://www.idpf.org/2007/opf"><metadata/><!-- <spine/> --></package>'}}))
+        t.ok(not Verify.file(tmp .. "/c2.epub", "v.epub"), "spine inside a comment")
+        write(tmp .. "/c3.epub", epub(CONTAINER, {{name = "c.opf", data = '<package xmlns="urn:other"><spine/></package>'}}))
+        t.ok(not Verify.file(tmp .. "/c3.epub", "v.epub"), "package outside the OPF namespace")
+        write(tmp .. "/c4.epub", epub(CONTAINER, {{name = "c.opf",
+            data = '<opf:package xmlns:opf="http://www.idpf.org/2007/opf"><opf:spine/></opf:package>'}}))
+        t.ok(Verify.file(tmp .. "/c4.epub", "v.epub"), "prefixed OPF elements")
+        local opfs = {{name = "c.opf", data = OPF}}
+        for i = 1, 4 do opfs[#opfs + 1] = {name = "x" .. i .. ".opf", data = string.rep("x", 3000)} end
+        write(tmp .. "/meta.epub", epub(CONTAINER, opfs))
+        local saved = Verify.MAX_METADATA_TOTAL
+        Verify.MAX_METADATA_TOTAL = 8000
+        local _, me = Verify.file(tmp .. "/meta.epub", "v.epub")
+        Verify.MAX_METADATA_TOTAL = saved
+        t.eq(me and me.message, "EPUB 元数据过大")
+        write(tmp .. "/big.epub", epub(CONTAINER, {{name = "c.opf", data = OPF}, {name = "big.bin", data = string.rep("b", 2 * 1024 * 1024)}}))
+        local yields = 0
+        assert(Verify.file(tmp .. "/big.epub", "v.epub", nil, function() yields = yields + 1; return true end))
+        t.ok(yields >= 8 + 4, "yields inside a 2 MiB member: " .. yields)
+    end)
+
     t.test("Verify: TXT keeps its type; pages, errors, binary and mismatched types are refused", function()
         write(tmp .. "/a.txt", "\239\187\191第一章\n正文\n")
         t.eq(assert(Verify.file(tmp .. "/a.txt", "卷一.txt", "text/plain")).format, "txt")
@@ -123,6 +154,8 @@ return function(t)
         t.ok(not Verify.file(tmp .. "/d.txt", "卷一.txt"))
         t.ok(not Verify.file(tmp .. "/a.txt", "卷一.txt", "text/html; charset=utf-8"))
         t.ok(not Verify.file(tmp .. "/a.txt", "卷一.epub"), "a TXT body for an EPUB volume")
+        write(tmp .. "/late.txt", string.rep("正文。\n", 2000) .. "\1")
+        t.ok(not Verify.file(tmp .. "/late.txt", "卷一.txt"), "a control byte after the first 4096 bytes")
         write(tmp .. "/e.txt", "")
         t.ok(not Verify.file(tmp .. "/e.txt", "卷一.txt"))
     end)

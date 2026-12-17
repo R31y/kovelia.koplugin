@@ -1,8 +1,12 @@
--- Files of the current account (ARCHITECTURE 4.2, 4.3): chapter fragments and illustrations stored by
--- content, publication files by identity. The parent is the only writer: staged worker files are moved
--- in (rename, copy across filesystems) inside the job callback, then registered in AccountDB. A family
--- keeps its newest two revisions; an older one that is open or annotated is archived instead of
--- deleted. Unpinned (prefetched or read-online) publications share a 128 MiB budget per account.
+-- Files of one account (ARCHITECTURE 4.2, 4.3, 4.6): chapter fragments and illustrations stored by
+-- content, publication files by identity. Every method takes the account's store explicitly: the
+-- caller binds an operation to the account it started in, so a result arriving after a switch can
+-- never be written into another account's partition.
+-- The parent is the only writer: staged worker files are moved in (rename, copy across filesystems)
+-- inside the job callback, then registered in AccountDB. A family keeps its newest two revisions; an
+-- older one that is open or has KOReader metadata is archived instead of deleted. Unpinned (prefetched
+-- or read-online) publications share a 128 MiB budget; fragments and illustrations no publication
+-- refers to any more are removed with them.
 local Hash = require("kovelia.core.infra.hash")
 local Errors = require("kovelia.core.domain.errors")
 
@@ -18,23 +22,19 @@ local function filesystem()
     return lfs
 end
 
--- opts: account (function -> AccountDB store), is_protected (function(path) -> bool: annotations or
--- open in the reader), prefetch_budget
+-- opts: is_protected (function(path) -> bool: open in the reader or has KOReader metadata),
+-- prefetch_budget
 function Library.new(opts)
-    return setmetatable({account = opts.account, lfs = filesystem(), is_protected = opts.is_protected or function() return false end,
+    opts = opts or {}
+    return setmetatable({lfs = filesystem(), is_protected = opts.is_protected or Library.hasSidecar,
         prefetch_budget = opts.prefetch_budget or Library.PREFETCH_BUDGET}, Library)
 end
 
--- Default protection: a KOReader sidecar next to the file (book.sdr) holds annotations or position.
+-- KOReader metadata next to the file (book.sdr). The plugin passes a check that also covers the
+-- open document and KOReader's other sidecar locations (DocSettings).
 function Library.hasSidecar(path)
     local lfs = filesystem()
     return lfs.attributes((path:gsub("%.[^./]+$", "")) .. ".sdr", "mode") == "directory"
-end
-
-function Library:_root()
-    local store = self.account()
-    if not store then return nil, Errors.new("ACCOUNT_CHANGED", "账号已切换") end
-    return store.root, store
 end
 
 function Library:_mkdir(path)
@@ -53,22 +53,23 @@ local function copy(src, dst)
     if not o then i:close(); return false end
     local ok = true
     while true do
-        local chunk = i:read(262144)
-        if not chunk then break end
+        local chunk, re = i:read(262144)
+        if not chunk then ok = ok and re == nil; break end
         if not o:write(chunk) then ok = false; break end
     end
     i:close()
-    if not o:close() or not ok then os.remove(tmp); return false end
-    return os.rename(tmp, dst) and true or false
+    if not o:close() or not ok or not os.rename(tmp, dst) then os.remove(tmp); return false end
+    return true
 end
 
--- Moves a staged file to `dst`. An existing `dst` with the same name already holds the same content
--- (names are content hashes or identities), so the staged copy is dropped.
+-- Moves a staged file to `dst`. Returns true, created: an existing `dst` already holds the same
+-- content (names are content hashes or identities), so the staged copy is dropped and created is
+-- false; a rollback may only remove what this call created.
 function Library:_place(src, dst)
-    if self.lfs.attributes(dst, "mode") == "file" then os.remove(src); return true end
+    if self.lfs.attributes(dst, "mode") == "file" then os.remove(src); return true, false end
     if not self:_mkdir(dst:match("^(.*)/[^/]+$")) then return false end
-    if os.rename(src, dst) then return true end
-    if copy(src, dst) then os.remove(src); return true end
+    if os.rename(src, dst) then return true, true end
+    if copy(src, dst) then os.remove(src); return true, true end
     return false
 end
 
@@ -77,49 +78,58 @@ function Library:exists(path)
 end
 
 -- res: `chapter` task result (staged). Returns the fragment record in pack's chapter shape.
-function Library:commitFragment(book_key, res)
-    local root, store = self:_root()
-    if not root then return nil, store end
+function Library:commitFragment(store, book_key, res)
+    local root = store.root
+    local created = {}
+    local function fail(e)
+        for _, path in ipairs(created) do os.remove(path) end
+        return nil, e
+    end
     local xhtml = root .. "/content/fragments/" .. res.xhtml_sha256 .. ".xhtml"
-    if not self:_place(res.xhtml_path, xhtml) then return nil, Errors.new("DISK_FULL", "无法保存章节内容") end
+    local ok, new = self:_place(res.xhtml_path, xhtml)
+    if not ok then return fail(Errors.new("DISK_FULL", "无法保存章节内容")) end
+    if new then created[#created + 1] = xhtml end
     local assets = {}
     for i, a in ipairs(res.assets or {}) do
         local dst = root .. "/content/assets/" .. a.sha256 .. "." .. a.name:match("%.(%w+)$")
-        if not self:_place(a.path, dst) then return nil, Errors.new("DISK_FULL", "无法保存插图") end
+        ok, new = self:_place(a.path, dst)
+        if not ok then return fail(Errors.new("DISK_FULL", "无法保存插图")) end
+        if new then created[#created + 1] = dst end
         assets[i] = {name = a.name, path = dst, media_type = a.media_type, content_revision = a.content_revision, bytes = a.bytes}
     end
     local rec = {book_key = book_key, chapter_id = res.chapter_id, profile_key = res.profile_key,
         content_revision = res.content_revision, path = xhtml, bytes = res.bytes, title = res.title, assets = assets,
         complete = res.complete}
-    local ok, e = store:putFragment(rec)
-    if not ok then return nil, e end
+    local saved, e = store:putFragment(rec)
+    if not saved then return fail(e) end
     return rec
 end
 
 -- A stored fragment whose files are all present, or nil.
-function Library:fragment(book_key, chapter_id, profile_key)
-    local store = self.account()
-    local f = store and store:getFragment(book_key, chapter_id, profile_key)
+function Library:fragment(store, book_key, chapter_id, profile_key)
+    local f = store:getFragment(book_key, chapter_id, profile_key)
     if not f or not self:exists(f.path) then return nil end
     for _, a in ipairs(f.assets) do if not self:exists(a.path) then return nil end end
     return f
 end
 
--- meta: book_key, kind (chapter | volume | custom | wenku), family_key, profile_key, title, chapters
+-- meta: book_key, kind (chapter | volume | range | wenku), family_key, profile_key, title, chapters
 -- {{chapter_id, title}}, pinned, format. staged: worker file; sha256: its digest.
-function Library:commitPublication(meta, staged, sha256, bytes)
-    local root, store = self:_root()
-    if not root then return nil, store end
+function Library:commitPublication(store, meta, staged, sha256, bytes)
     local format = meta.format or "epub"
     local pub_id = Hash.sha256(table.concat({meta.book_key, meta.kind, meta.family_key, meta.profile_key, sha256}, "\0")):sub(1, 40)
-    local path = root .. "/files/" .. pub_id .. "." .. format
-    if not self:_place(staged, path) then return nil, Errors.new("DISK_FULL", "无法保存书籍文件") end
+    local path = store.root .. "/files/" .. pub_id .. "." .. format
+    local placed, created = self:_place(staged, path)
+    if not placed then return nil, Errors.new("DISK_FULL", "无法保存书籍文件") end
     local res, e = store:commitPublication({pub_id = pub_id, book_key = meta.book_key, kind = meta.kind,
         family_key = meta.family_key, profile_key = meta.profile_key, revision = sha256, path = path, format = format,
         bytes = bytes, title = meta.title, chapters = meta.chapters, pinned = meta.pinned}, Library.KEEP_REVISIONS)
-    if not res then os.remove(path); return nil, e end
+    if not res then
+        if created then os.remove(path) end
+        return nil, e
+    end
     for _, old in ipairs(res.stale) do self:_retire(store, old) end
-    if not meta.pinned then self:evictPrefetch(path) end
+    if not meta.pinned then self:evictPrefetch(store, path) end
     return store:getPublication(pub_id)
 end
 
@@ -129,27 +139,53 @@ function Library:_retire(store, pub)
     return store:removePublication(pub.pub_id)
 end
 
--- Least recently used unpinned publications go until the budget holds; `keep` (just added or open)
--- and protected files stay.
-function Library:evictPrefetch(keep)
-    local store = self.account()
-    if not store then return end
+-- Least recently read unpinned publications go until the budget holds; `keep` (just added) and
+-- protected files stay. Fragments left without any publication go with them.
+function Library:evictPrefetch(store, keep)
     local list, total = store:prefetchPublications()
+    local removed = false
     for _, p in ipairs(list or {}) do
         if total <= self.prefetch_budget then break end
         if p.path ~= keep and not self.is_protected(p.path) then
             os.remove(p.path)
             store:removePublication(p.pub_id)
             total = total - p.bytes
+            removed = true
         end
     end
+    if removed then self:collectFragments(store) end
+end
+
+-- Removes fragments that no publication of the account contains, then content files that no
+-- remaining fragment refers to (the same text or illustration may serve several fragments).
+function Library:collectFragments(store)
+    local pubs = store:allPublications() or {}
+    local used = {}
+    for _, p in ipairs(pubs) do
+        for _, c in ipairs(p.chapters) do used[p.book_key .. "\0" .. c.chapter_id .. "\0" .. p.profile_key] = true end
+    end
+    local fragments = store:allFragments() or {}
+    local keep_files, drop = {}, {}
+    for _, f in ipairs(fragments) do
+        if used[f.book_key .. "\0" .. f.chapter_id .. "\0" .. f.profile_key] then
+            keep_files[f.path] = true
+            for _, a in ipairs(f.assets) do keep_files[a.path] = true end
+        else
+            drop[#drop + 1] = f
+        end
+    end
+    for _, f in ipairs(drop) do
+        if store:deleteFragment(f.book_key, f.chapter_id, f.profile_key) then
+            if not keep_files[f.path] then os.remove(f.path) end
+            for _, a in ipairs(f.assets) do if not keep_files[a.path] then os.remove(a.path) end end
+        end
+    end
+    return #drop
 end
 
 -- Publication to open for a chapter under a profile: a pinned download first, then the newest
 -- single-chapter file. Returns pub, spine index.
-function Library:findChapter(book_key, chapter_id, profile_key)
-    local store = self.account()
-    if not store then return nil end
+function Library:findChapter(store, book_key, chapter_id, profile_key)
     local best, best_rank
     for _, p in ipairs(store:listPublications(book_key, profile_key) or {}) do
         local idx = p.chapter_index[chapter_id]
@@ -161,9 +197,7 @@ function Library:findChapter(book_key, chapter_id, profile_key)
     if best then return best, best.chapter_index[chapter_id] end
 end
 
-function Library:findWenku(book_key, volume_id, profile_key)
-    local store = self.account()
-    if not store then return nil end
+function Library:findWenku(store, book_key, volume_id, profile_key)
     for _, p in ipairs(store:listPublications(book_key, profile_key) or {}) do
         if p.kind == "wenku" and p.family_key == volume_id and self:exists(p.path) then return p end
     end

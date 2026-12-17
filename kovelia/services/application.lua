@@ -44,17 +44,36 @@ function Application.new(opts)
     self.sync = Sync.new{source = self.source, session = self.session, catalog = self.catalog, account = current,
         clock = self.clock, scheduler = opts.scheduler, is_offline = opts.is_offline}
     self.search = Search.new{catalog = self.catalog, account = current}
-    self.library = Library.new{account = current, is_protected = opts.is_protected or Library.hasSidecar}
-    self.reading = Reading.new{bus = self.bus, library = self.library, screen = opts.screen,
-        settings = function() return self:languageSettings() end}
-    self.download = Download.new{reading = self.reading, library = self.library, mem_mib = opts.mem_mib, clock = self.clock}
+    self.library = Library.new{is_protected = opts.is_protected or Library.hasSidecar}
+    self.reading = Reading.new{bus = self.bus, library = self.library, account = current, session = self.session,
+        screen = opts.screen, settings = function() return self:languageSettings() end}
     local scheduler = opts.scheduler or {}
+    self.download = Download.new{reading = self.reading, library = self.library, bus = self.bus, mem_mib = opts.mem_mib,
+        clock = self.clock, schedule = scheduler.schedule, load_book = function(key, done) self:cachedBook(key, done) end}
+    self.account_listeners = {}
     self.covers = Covers.new{store = function() return self.global end, bus = self.bus, schedule = scheduler.schedule,
         unschedule = scheduler.cancel, memory_budget = opts.cover_memory, max_in_flight = opts.cover_slots,
         key_of = opts.cover_key}
+    -- Read once: the reader menu and every chapter open consult it without a query (P10).
+    self._language = Language.settings(self.global:getPref("language"))
     self.session:onChange(function() self:_switchAccount() end)
     self:_switchAccount()
     return self
+end
+
+-- fn() after every account change (sign-in, sign-out, another account, a sign-in being verified).
+function Application:onAccountChange(fn)
+    self.account_listeners[#self.account_listeners + 1] = fn
+end
+
+-- A work's data from the current account's cache only (no network): resuming queued downloads.
+function Application:cachedBook(book_key, done)
+    local ref = Identity.fromKey(book_key)
+    if not ref then return done(nil) end
+    if ref.kind == "wenku" then
+        return self.catalog:wenkuDetail({novel_id = ref.novel_id}, done, {max_age = math.huge, cache_only = true})
+    end
+    self.catalog:webDetail({provider_id = ref.provider_id, novel_id = ref.novel_id}, done, {max_age = math.huge, cache_only = true})
 end
 
 function Application:accountPath(key)
@@ -79,6 +98,12 @@ function Application:_switchAccount()
         local store, e = self:_openAccount(key)
         if store then self.current = store else self.account_error = e end
     end
+    -- Work of the previous account (or of the account before a sign-in) stops here: its pending
+    -- results are void, the reader stops writing positions for it.
+    self.reading:reset()
+    self.download:reset()
+    for _, fn in ipairs(self.account_listeners) do fn() end
+    if self.current and not self.session:isVerifying() then self.download:pump() end
     -- A new sign-in (also to the same account) releases intents that were waiting for it.
     if self.current and self.session:isSignedIn() then self.current:wakeAuthWaits() end
     self.sync:resetNetworkSession()
@@ -90,9 +115,7 @@ function Application:account()
     return self.current, self.account_error
 end
 
--- Read once per process: the reader menu and every chapter open consult it without a query.
 function Application:languageSettings()
-    if not self._language then self._language = Language.settings(self.global:getPref("language")) end
     return self._language
 end
 
@@ -107,7 +130,13 @@ function Application:setLanguageSettings(settings)
 end
 
 -- ReaderPort checkpoint: one local transaction; a website intent only when a web chapter was entered.
+-- A publication of another account (the reader still shows it after a switch) writes nothing.
 function Application:checkpoint(pub, position, kind, entered)
+    local store = self.current
+    if not store or self.session:isVerifying() or type(pub.path) ~= "string"
+        or pub.path:sub(1, #store.root + 1) ~= store.root .. "/" then
+        return nil
+    end
     local ref = Identity.fromKey(pub.book_key)
     if not ref then return nil end
     local chapter = position.chapter_id or (ref.kind == "web" and pub.chapters[1] and pub.chapters[1].chapter_id) or nil

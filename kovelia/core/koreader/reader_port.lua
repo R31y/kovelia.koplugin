@@ -37,12 +37,16 @@ function ReaderPort.new(opts)
         generation = 0, _cache = {}, _cache_n = 0, _cache_gen = nil, stats = {lookups = 0, checkpoints = 0}}, ReaderPort)
 end
 
+-- Cached per store and publication generation: every account's store counts its own generations, so
+-- the store itself is part of the key.
 function ReaderPort:findPublication(file)
     if type(file) ~= "string" then return nil end
     local store = self.store()
     if not store then return nil end
     local gen = store:publicationGen()
-    if self._cache_gen ~= gen then self._cache, self._cache_n, self._cache_gen = {}, 0, gen end
+    if self._cache_gen ~= gen or self._cache_store ~= store then
+        self._cache, self._cache_n, self._cache_gen, self._cache_store = {}, 0, gen, store
+    end
     local hit = self._cache[file]
     if hit then return hit.pub end
     -- A file opened through ReaderPort.open carries its record: no query (P10).
@@ -61,14 +65,21 @@ function ReaderPort:findPublication(file)
     return pub
 end
 
--- Opens `pub` in the reader. target: chapter_id (enter at its start), at_end (from a later chapter
--- backwards), user (the open itself is a reading event: a chapter checkpoint follows), context (the
+-- Opens `pub` in the reader. target: chapter_id (enter at its start), at_end (with chapter_id: at the
+-- end of that chapter, entering backwards), at_start (the beginning of the file, whatever KOReader
+-- restored), user (the open itself is a reading event: a chapter checkpoint follows), context (the
 -- caller's book data, kept in memory with the attached publication so menus need no query).
+-- Returns the request id.
 function ReaderPort.open(pub, target)
     target = target or {}
     pending_seq = pending_seq + 1
-    pending_open[pub.path] = {id = pending_seq, chapter_id = target.chapter_id, at_end = target.at_end, user = target.user,
-        context = target.context, pub = pub}
+    local id = pending_seq
+    pending_open[pub.path] = {id = id, chapter_id = target.chapter_id, at_end = target.at_end, at_start = target.at_start,
+        user = target.user, context = target.context, pub = pub}
+    local function drop()
+        local p = pending_open[pub.path]
+        if p and p.id == id then pending_open[pub.path] = nil end
+    end
     local ReaderUI = require("apps/reader/readerui")
     local current = ReaderUI.instance
     if current and current.document then
@@ -79,15 +90,17 @@ function ReaderPort.open(pub, target)
         end
         -- Deferred so a page-turn event chain is never torn down underneath itself.
         ui_manager():nextTick(function()
-            if ReaderUI.instance ~= current then return end
+            if ReaderUI.instance ~= current then return drop() end
             local ok = pcall(current.switchDocument, current, pub.path, true)
-            if not ok then pending_open[pub.path] = nil end
+            if not ok then drop() end
         end)
     else
         ReaderUI:showReader(pub.path)
     end
-    return true
+    return id
 end
+
+function ReaderPort.isPending(path) return pending_open[path] ~= nil end
 
 function ReaderPort._pendingFor(path) return pending_open[path] end
 function ReaderPort.clearPending() pending_open = {} end
@@ -141,7 +154,8 @@ function ReaderPort:attach(ui, pub)
     self.ui, self.publication = ui, pub
     self._toc_checked, self._toc_valid = false, nil
     self.suspended, self.ready = false, false
-    self.current_index, self.last_xpointer = nil, nil
+    self.current_index, self.last_xpointer, self._chapter_pending = nil, nil, nil
+    self.attached_store = self.store()
     self.checkpoint = Checkpoint.new(self.checkpoint_opts)
     local pending = pending_open[pub.path]
     if pending and pending.context then self.context = pending.context
@@ -167,9 +181,11 @@ function ReaderPort:_applyPending(ui)
     if not pending then return end
     pending_open[self.publication.path] = nil
     if pending.at_end and ui.rolling then
-        ui.rolling:onGotoPercent(100)
+        self:_gotoChapterEnd(pending.chapter_id, ui)
     elseif pending.chapter_id then
         self:gotoChapter(pending.chapter_id, ui)
+    elseif pending.at_start and ui.rolling then
+        ui.rolling:onGotoPercent(0)
     end
     if pending.user then
         local xp = self:_xpointer(ui)
@@ -202,6 +218,21 @@ function ReaderPort:gotoChapter(chapter_id, ui)
     return true
 end
 
+-- The last page of a chapter (the end of the file for its last or only chapter).
+function ReaderPort:_gotoChapterEnd(chapter_id, ui)
+    local pub = self.publication
+    local index = chapter_id and pub.chapter_index and pub.chapter_index[chapter_id]
+    local toc = index and index < #pub.chapters and self:_toc(ui)
+    local next_item = toc and toc[index + 1]
+    local doc = ui.document
+    if next_item and next_item.xpointer and doc and type(doc.getPageFromXPointer) == "function"
+        and type(ui.rolling.onGotoPage) == "function" then
+        local page = doc:getPageFromXPointer(next_item.xpointer)
+        if page and page > 1 then return ui.rolling:onGotoPage(page - 1) end
+    end
+    ui.rolling:onGotoPercent(100)
+end
+
 -- Chapter id `step` chapters away inside the open publication, or nil at its edge.
 function ReaderPort:neighbor(step)
     local pub, index = self.publication, self.current_index
@@ -212,6 +243,8 @@ end
 
 function ReaderPort:_write(kind, entered)
     if not self.publication or not self.on_checkpoint then return false end
+    -- Never on behalf of another account than the one the document was opened in.
+    if self.store() ~= self.attached_store then return false end
     local position = self:position()
     if not position then return false end
     local t0 = monotonic()
@@ -274,8 +307,24 @@ function ReaderPort:moved(ui)
     return true
 end
 
+-- The position right now, also when the last page turn's capture has not run yet.
+function ReaderPort:_settle()
+    local ui = self.ui
+    local xp = ui and ui.document and self:_xpointer(ui)
+    if not xp or xp == self.last_xpointer then return end
+    self.last_xpointer = xp
+    self.checkpoint:moved(self.clock())
+    local index = self:_chapterIndex(ui, xp)
+    if index then self.current_index = index end
+end
+
 function ReaderPort:suspend()
-    if self.publication and self.ready and self.checkpoint:isDirty() then self:_write("suspend") end
+    if self.publication and self.ready then
+        self:_settle()
+        -- A chapter entered less than chapter_dwell ago is entered again after the wake-up.
+        if self.chapter_timer then self._chapter_pending = self.current_index end
+        if self.checkpoint:isDirty() then self:_write("suspend") end
+    end
     self:_cancel()
     self.generation = self.generation + 1
     self.suspended = true
@@ -286,17 +335,34 @@ function ReaderPort:resume()
     self.suspended = false
     self.generation = self.generation + 1
     if self.ready then
-        self.last_xpointer = self:_xpointer(self.ui)
+        self:_settle()
+        if self._chapter_pending then
+            self:_armChapter(self.ui, self._chapter_pending)
+            self._chapter_pending = nil
+        end
     else
         self:attach(self.ui, self.publication)
     end
 end
 
 function ReaderPort:close()
-    if self.publication and self.ready and self.checkpoint:isDirty() then self:_write("close") end
+    if self.publication and self.ready then
+        self:_settle()
+        if self.checkpoint:isDirty() then self:_write("close") end
+    end
     self:_cancel()
     self.generation = self.generation + 1
     self.publication, self.ui, self.ready = nil, nil, false
+end
+
+-- Another account became current: the open document (if any) belongs to the previous one. Nothing
+-- of it is written any more; pending opens and cached lookups are dropped.
+function ReaderPort:accountChanged()
+    self:_cancel()
+    self.generation = self.generation + 1
+    self.publication, self.ready, self.context, self.context_book = nil, false, nil, nil
+    self._cache, self._cache_n, self._cache_gen, self._cache_store = {}, 0, nil, nil
+    pending_open = {}
 end
 
 return ReaderPort

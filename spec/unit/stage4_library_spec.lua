@@ -39,43 +39,43 @@ return function(t)
     t.test("Library: a family keeps its newest two revisions; an older protected one is archived, not deleted", function()
         local store = account()
         local protected = {}
-        local lib = Library.new{account = function() return store end, is_protected = function(p) return protected[p] end}
+        local lib = Library.new{is_protected = function(p) return protected[p] end}
         local gen0 = store:publicationGen()
-        now = 1001; local r1 = assert(lib:commitPublication(meta("v1"), staged("a1"), "sha-a1", 100))
-        now = 1002; local r2 = assert(lib:commitPublication(meta("v1"), staged("a2"), "sha-a2", 100))
+        now = 1001; local r1 = assert(lib:commitPublication(store, meta("v1"), staged("a1"), "sha-a1", 100))
+        now = 1002; local r2 = assert(lib:commitPublication(store, meta("v1"), staged("a2"), "sha-a2", 100))
         assert(store:publicationGen() > gen0, "a commit changes the publication generation")
-        now = 1003; local r3 = assert(lib:commitPublication(meta("v1"), staged("a3"), "sha-a3", 100))
+        now = 1003; local r3 = assert(lib:commitPublication(store, meta("v1"), staged("a3"), "sha-a3", 100))
         t.ok(not exists(r1.path) and store:getPublication(r1.pub_id) == nil, "oldest revision deleted")
         t.ok(exists(r2.path) and exists(r3.path))
         protected[r2.path] = true
-        now = 1004; local r4 = assert(lib:commitPublication(meta("v1"), staged("a4"), "sha-a4", 100))
+        now = 1004; local r4 = assert(lib:commitPublication(store, meta("v1"), staged("a4"), "sha-a4", 100))
         local kept = store:getPublication(r2.pub_id)
         t.ok(kept and kept.archived and exists(r2.path), "protected revision archived, file kept")
         local readable = store:listPublications("web:hameln:1", "p1")
         t.eq(#readable, 2); t.eq(readable[1].pub_id, r4.pub_id); t.eq(readable[2].pub_id, r3.pub_id)
         -- Another family or profile is not counted against this one.
-        assert(lib:commitPublication(meta("v2"), staged("b1"), "sha-b1", 100))
-        assert(lib:commitPublication(meta("v1", "p2"), staged("c1"), "sha-c1", 100))
+        assert(lib:commitPublication(store, meta("v2"), staged("b1"), "sha-b1", 100))
+        assert(lib:commitPublication(store, meta("v1", "p2"), staged("c1"), "sha-c1", 100))
         t.ok(exists(r3.path) and exists(r4.path))
     end)
 
     t.test("Library: the same content is one file; a re-commit only renews it", function()
         local store = account()
-        local lib = Library.new{account = function() return store end}
-        local a = assert(lib:commitPublication(meta("v1"), staged("same", "X"), "sha-same", 1))
-        local b = assert(lib:commitPublication(meta("v1"), staged("same2", "X"), "sha-same", 1))
+        local lib = Library.new{}
+        local a = assert(lib:commitPublication(store, meta("v1"), staged("same", "X"), "sha-same", 1))
+        local b = assert(lib:commitPublication(store, meta("v1"), staged("same2", "X"), "sha-same", 1))
         t.eq(a.pub_id, b.pub_id); t.eq(#store:listPublications("web:hameln:1", "p1"), 1)
         t.ok(not exists(tmp .. "/stage-same2"), "the duplicate staged file is dropped")
     end)
 
     t.test("Library: unpinned files share the prefetch budget, least recently read first; other profiles go first", function()
         local store = account()
-        local lib = Library.new{account = function() return store end, prefetch_budget = 250}
+        local lib = Library.new{prefetch_budget = 250}
         local function chapter(id, profile, at)
             now = at
             local m = {book_key = "web:hameln:1", kind = "chapter", family_key = id, profile_key = profile, title = id,
                 chapters = {{chapter_id = id, title = id}}, pinned = false, format = "epub"}
-            return assert(lib:commitPublication(m, staged(id .. profile, string.rep("x", 100)), "sha-" .. id .. profile, 100))
+            return assert(lib:commitPublication(store, m, staged(id .. profile, string.rep("x", 100)), "sha-" .. id .. profile, 100))
         end
         local c1 = chapter("1", "p1", 2001)
         local c2 = chapter("2", "p1", 2002)
@@ -87,7 +87,7 @@ return function(t)
         t.ok(exists(c1.path) and not exists(c2.path) and exists(c3.path), "least recently read evicted")
         -- A pinned download is never part of the budget.
         now = 2005
-        local pinned = assert(lib:commitPublication(meta("v9"), staged("pin", string.rep("p", 400)), "sha-pin", 400))
+        local pinned = assert(lib:commitPublication(store, meta("v9"), staged("pin", string.rep("p", 400)), "sha-pin", 400))
         t.ok(exists(pinned.path))
         -- After a profile change the other profile's prefetched files go first, however recent.
         now = 2006
@@ -100,31 +100,72 @@ return function(t)
 
     t.test("Library: fragments and illustrations are stored by content; a missing file is not offered", function()
         local store = account()
-        local lib = Library.new{account = function() return store end}
+        local lib = Library.new{}
         local x = staged("frag", "<p>正文</p>")
         local img = staged("img", "PNGDATA")
         local res = {xhtml_path = x, xhtml_sha256 = string.rep("a", 64), chapter_id = "7", profile_key = "p1",
             content_revision = "00000000-b", bytes = 11, title = "第七话", complete = true,
             assets = {{name = "images/abc.png", path = img, sha256 = string.rep("b", 64), media_type = "image/png",
                 content_revision = "00000000-7", bytes = 7}}}
-        local rec = assert(lib:commitFragment("web:hameln:1", res))
+        local rec = assert(lib:commitFragment(store, "web:hameln:1", res))
         t.ok(rec.path:find("/content/fragments/" .. string.rep("a", 64) .. ".xhtml", 1, true))
         t.ok(rec.assets[1].path:find("/content/assets/" .. string.rep("b", 64) .. ".png", 1, true))
-        t.ok(lib:fragment("web:hameln:1", "7", "p1"))
+        t.ok(lib:fragment(store, "web:hameln:1", "7", "p1"))
         os.remove(rec.assets[1].path)
-        t.eq(lib:fragment("web:hameln:1", "7", "p1"), nil)
+        t.eq(lib:fragment(store, "web:hameln:1", "7", "p1"), nil)
+    end)
+
+    t.test("Library: a failed re-commit of an existing file keeps the file", function()
+        local store = account()
+        local lib = Library.new{}
+        local a = assert(lib:commitPublication(store, meta("v1"), staged("keep1", "K"), "sha-keep", 1))
+        store:retire()
+        local again, e = lib:commitPublication(store, meta("v1"), staged("keep2", "K"), "sha-keep", 1)
+        t.eq(again, nil); t.ok(e ~= nil)
+        t.ok(exists(a.path), "the committed file is still there")
+    end)
+
+    t.test("Library: evicted prefetch takes its fragments and unshared illustrations along", function()
+        local store = account()
+        local lib = Library.new{prefetch_budget = 150}
+        local shared_img = staged("shared-img", "SHARED")
+        local function frag(id, img_name, img_path)
+            return assert(lib:commitFragment(store, "web:hameln:1", {xhtml_path = staged("fx" .. id, "<p>" .. id .. "</p>"),
+                xhtml_sha256 = string.rep(id, 64):sub(1, 64), chapter_id = id, profile_key = "p1", content_revision = "r" .. id,
+                bytes = 9, title = id, complete = true, assets = {{name = "images/" .. img_name .. ".png", path = img_path,
+                sha256 = string.rep(img_name, 64):sub(1, 64), media_type = "image/png", content_revision = "c", bytes = 6}}}))
+        end
+        local f1 = frag("1", "s", shared_img)
+        local f2 = frag("2", "s", staged("shared-img2", "SHARED"))
+        local f3 = frag("3", "u", staged("own-img", "OWN"))
+        local function chapter(id, at)
+            now = at
+            return assert(lib:commitPublication(store, {book_key = "web:hameln:1", kind = "chapter", family_key = id,
+                profile_key = "p1", title = id, chapters = {{chapter_id = id, title = id}}, pinned = false},
+                staged("pub" .. id, string.rep("x", 100)), "sha-pub" .. id, 100))
+        end
+        chapter("1", 4001)
+        now = 4002
+        assert(lib:commitPublication(store, {book_key = "web:hameln:1", kind = "volume", family_key = "v", profile_key = "p1",
+            title = "v", chapters = {{chapter_id = "2", title = "2"}}, pinned = true}, staged("vol2", "V"), "sha-vol2", 1))
+        chapter("3", 4003)
+        t.eq(lib:fragment(store, "web:hameln:1", "1", "p1"), nil, "fragment of the evicted chapter removed")
+        t.ok(not exists(f1.path))
+        t.ok(exists(f2.assets[1].path), "an illustration still used by chapter 2 stays")
+        t.ok(lib:fragment(store, "web:hameln:1", "2", "p1"), "a fragment of a pinned download stays")
+        t.ok(lib:fragment(store, "web:hameln:1", "3", "p1") and exists(f3.assets[1].path))
     end)
 
     t.test("Library: a downloaded volume is preferred to a single-chapter file for the same chapter", function()
         local store = account()
-        local lib = Library.new{account = function() return store end}
+        local lib = Library.new{}
         now = 3001
-        assert(lib:commitPublication({book_key = "web:hameln:1", kind = "chapter", family_key = "2", profile_key = "p1", title = "2",
+        assert(lib:commitPublication(store, {book_key = "web:hameln:1", kind = "chapter", family_key = "2", profile_key = "p1", title = "2",
             chapters = {{chapter_id = "2", title = "二"}}, pinned = false}, staged("single"), "sha-single", 10))
         now = 3002
-        local vol = assert(lib:commitPublication(meta("v1"), staged("vol"), "sha-vol", 10))
-        local pub, index = lib:findChapter("web:hameln:1", "2", "p1")
+        local vol = assert(lib:commitPublication(store, meta("v1"), staged("vol"), "sha-vol", 10))
+        local pub, index = lib:findChapter(store, "web:hameln:1", "2", "p1")
         t.eq(pub.pub_id, vol.pub_id); t.eq(index, 2)
-        t.eq(lib:findChapter("web:hameln:1", "2", "p2"), nil, "another profile has no file")
+        t.eq(lib:findChapter(store, "web:hameln:1", "2", "p2"), nil, "another profile has no file")
     end)
 end

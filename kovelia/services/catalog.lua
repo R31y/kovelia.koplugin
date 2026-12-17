@@ -45,7 +45,7 @@ function Catalog.historyFirstPageKey()
     return Catalog.cacheKey("history", {page = 0})
 end
 
--- spec: {endpoint, params, kind, book_key, call = function(done), max_age}
+-- spec: {endpoint, params, kind, book_key, call = function(done), max_age, cache_only (never the network)}
 function Catalog:_fetch(spec, done)
     local store = self.account()
     local key = Catalog.cacheKey(spec.endpoint, spec.params)
@@ -55,6 +55,7 @@ function Catalog:_fetch(spec, done)
     if cached and max_age and now - (cached.fetched_at or 0) <= max_age then
         return done(cached.value, nil, {cached = true, fetched_at = cached.fetched_at})
     end
+    if spec.cache_only then return done(nil, Errors.new("NOT_CACHED", "本机没有缓存")) end
     local account = store and store:accountKey()
     self.session:call(spec.call, function(value, err)
         local current = self.account()
@@ -135,7 +136,7 @@ function Catalog:webDetail(params, done, opts)
     if not ok then return done(nil, Errors.new("INVALID_REQUEST", "作品标识无效")) end
     local p = {provider_id = params.provider_id, novel_id = params.novel_id}
     self:_fetch({endpoint = "web_detail", params = p, kind = "detail", book_key = ref.key,
-        max_age = opts and opts.max_age, call = list_call(self, "catalog", "webDetail", p)},
+        max_age = opts and opts.max_age, cache_only = opts and opts.cache_only, call = list_call(self, "catalog", "webDetail", p)},
         function(detail, err, meta)
             if not detail then return done(nil, err) end
             local toc = self:_withToc(ref, detail)
@@ -151,7 +152,7 @@ function Catalog:wenkuDetail(params, done, opts)
     if not ok then return done(nil, Errors.new("INVALID_REQUEST", "作品标识无效")) end
     local p = {novel_id = params.novel_id}
     self:_fetch({endpoint = "wenku_detail", params = p, kind = "detail", book_key = ref.key,
-        max_age = opts and opts.max_age, call = list_call(self, "catalog", "wenkuDetail", p)},
+        max_age = opts and opts.max_age, cache_only = opts and opts.cache_only, call = list_call(self, "catalog", "wenkuDetail", p)},
         function(detail, err, meta)
             if not detail then return done(nil, err) end
             done({ref = ref, detail = detail}, nil, meta)

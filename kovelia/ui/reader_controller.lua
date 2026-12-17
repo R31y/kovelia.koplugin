@@ -1,14 +1,22 @@
--- Reader integration (ARCHITECTURE 4.5, 7): binds one ReaderUI to the shared ReaderPort, turns past the
--- ends of a publication into the neighbouring chapter (opened from the catalog order), prefetches
+-- Reader integration (ARCHITECTURE 4.5, 4.6, 7): binds one ReaderUI to the shared ReaderPort, turns past
+-- the ends of a publication into the neighbouring chapter (opened from the catalog order), prefetches
 -- the next chapter once the reader has entered one, and switches language or translators in place.
 -- Book data comes with the open request or, for a file opened from KOReader's own history, from the
 -- account cache the first time it is needed.
+-- Each navigation is an operation: only the current one may clear `busy`, report and open its target,
+-- and only while the same publication is still open in this reader. A changed language or translator
+-- order is saved once its target file exists; when it cannot be made the reader and the settings stay
+-- as they were.
 local ReaderPort = require("kovelia.core.koreader.reader_port")
 local Reading = require("kovelia.services.reading")
 local Identity = require("kovelia.domain.identity")
+local Language = require("kovelia.domain.language")
 
 local Controller = {}
 Controller.__index = Controller
+
+local NAMES = {sakura = "Sakura", gpt = "GPT", youdao = "有道", baidu = "百度"}
+local MODES = {{"zh", "中文"}, {"zh_ja", "中文 + 日文对照"}, {"ja_zh", "日文 + 中文对照"}, {"ja", "日文原文"}}
 
 local function ui_manager() return require("ui/uimanager") end
 
@@ -18,11 +26,27 @@ end
 
 -- opts: app (Application), port (shared ReaderPort), ui (ReaderUI)
 function Controller.new(opts)
-    return setmetatable({app = opts.app, port = opts.port, ui = opts.ui, busy = false}, Controller)
+    return setmetatable({app = opts.app, port = opts.port, ui = opts.ui, busy = false, op = nil, op_seq = 0}, Controller)
 end
 
 function Controller:attached()
     return self.port.publication ~= nil and self.port.ui == self.ui
+end
+
+function Controller:_begin()
+    self.op_seq = self.op_seq + 1
+    local op = {id = self.op_seq, pub = self.port.publication}
+    self.op, self.busy = op, true
+    return op
+end
+
+-- The operation still owns the reader: nothing newer started and its publication is still open here.
+function Controller:_live(op)
+    return self.op == op and self:attached() and self.port.publication == op.pub
+end
+
+function Controller:_end(op)
+    if self.op == op then self.op, self.busy = nil, false end
 end
 
 function Controller:onReaderReady()
@@ -62,14 +86,16 @@ function Controller:_hook()
     end
 end
 
--- Book data for the attached publication: in memory, or the cached detail (no network).
+-- Book data for the attached publication: in memory, or the cached detail (no network). done(nil) when
+-- the publication changed meanwhile.
 function Controller:book(done)
     if self.port.context then return done(self.port.context) end
     local pub = self.port.publication
     local ref = pub and Identity.fromKey(pub.book_key)
     if not ref then return done(nil) end
     local function keep(book)
-        if book and self.port.publication == pub then self.port.context = book end
+        if self.port.publication ~= pub then return done(nil) end
+        if book then self.port.context = book end
         done(book)
     end
     if ref.kind == "wenku" then
@@ -78,51 +104,90 @@ function Controller:book(done)
     self.app.catalog:webDetail({provider_id = ref.provider_id, novel_id = ref.novel_id}, keep, {max_age = math.huge})
 end
 
--- Next (1) or previous (-1) chapter: inside the open file a jump, otherwise another publication.
+-- Next (1) or previous (-1) chapter: a jump inside the open file when it holds the catalog neighbour,
+-- otherwise another publication. A file that lacks the neighbour (a range packed while a chapter was
+-- missing) is not trusted for the order.
 function Controller:step(step)
     if not self:attached() or self.busy then return true end
+    local position = self.port:position()
+    local from = position and position.chapter_id
     local inside = self.port:neighbor(step)
+    local context = self.port.context
+    if inside and context and from then
+        local expected = Reading.neighbor(context, from, step)
+        if expected and expected ~= inside then inside = nil end
+    end
     if inside then
         self.port:gotoChapter(inside)
         return true
     end
-    local position = self.port:position()
-    local from = position and position.chapter_id
     if not from then return false end
-    self.busy = true
+    local op = self:_begin()
     self:book(function(book)
-        if not book then self.busy = false; notice("没有本书的目录，请从详情页打开下一话。"); return end
+        if not self:_live(op) then return self:_end(op) end
+        if not book then self:_end(op); return notice("没有本书的目录，请从详情页打开下一话。") end
         local target = Reading.neighbor(book, from, step)
         if not target then
-            self.busy = false
-            notice(step > 0 and "已经是最后一话。" or "已经是第一话。")
-            return
+            self:_end(op)
+            return notice(step > 0 and "已经是最后一话。" or "已经是第一话。")
         end
-        self:openChapter(book, target, {at_end = step < 0})
+        self:_open(op, book, target, {at_end = step < 0})
     end)
     return true
 end
 
--- Opens a chapter of `book` under the current settings; reports a missing translation with the
--- choice to read the original.
-function Controller:openChapter(book, chapter_id, target, opts)
-    self.busy = true
+-- Opens a chapter of `book` (under opts.profile, or the saved settings). on_opened runs once the file
+-- exists and is being opened.
+function Controller:_open(op, book, chapter_id, target, opts, on_opened)
     self.app.reading:openChapter(book, chapter_id, opts, function(pub, err)
-        self.busy = false
+        if not self:_live(op) then return self:_end(op) end
+        self:_end(op)
         if not pub then return self:_failed(book, chapter_id, target, err) end
+        if on_opened then on_opened() end
         ReaderPort.open(pub, {chapter_id = chapter_id, at_end = target and target.at_end, user = true, context = book})
     end)
 end
 
-function Controller:_failed(book, chapter_id, target, err)
-    if err and err.code == "NO_CHAPTER_TRANSLATION" then
-        local ConfirmBox = require("ui/widget/confirmbox")
-        ui_manager():show(ConfirmBox:new{text = "本话没有所选译源的译文。\n可以阅读日文原文，或在设置中改用其他译源。",
-            ok_text = "读日文原文", cancel_text = "取消",
-            ok_callback = function() self:openChapter(book, chapter_id, target, {allow_original = true}) end})
-        return
+function Controller:openChapter(book, chapter_id, target, opts)
+    if not self:attached() then return end
+    self:_open(self:_begin(), book, chapter_id, target, opts)
+end
+
+-- Translators of the work that have text and are not first in the current order.
+local function alternatives(book, settings)
+    local available = Language.availableFromCounts(book.detail and book.detail.counts or {})
+    local out = {}
+    for _, name in ipairs(Language.TRANSLATORS) do
+        if available[name] and name ~= settings.translators[1] then out[#out + 1] = name end
     end
-    notice((err and err.message) or "章节打开失败，请重试。")
+    return out
+end
+
+local function with_first(settings, name)
+    local list = {name}
+    for _, t in ipairs(settings.translators) do if t ~= name then list[#list + 1] = t end end
+    return {mode = settings.mode, translators = list}
+end
+
+function Controller:_failed(book, chapter_id, target, err)
+    if not (err and err.code == "NO_CHAPTER_TRANSLATION") then
+        return notice((err and err.message) or "章节打开失败，请重试。")
+    end
+    local settings = self.app:languageSettings()
+    local dialog
+    local buttons = {{{text = "读日文原文", callback = function()
+        ui_manager():close(dialog)
+        self:openChapter(book, chapter_id, target, {profile = Reading.originalProfile("web")})
+    end}}}
+    for _, name in ipairs(alternatives(book, settings)) do
+        buttons[#buttons + 1] = {{text = "改用 " .. (NAMES[name] or name), callback = function()
+            ui_manager():close(dialog)
+            self:switchLanguage(with_first(settings, name))
+        end}}
+    end
+    buttons[#buttons + 1] = {{text = "取消", callback = function() ui_manager():close(dialog) end}}
+    dialog = require("ui/widget/buttondialog"):new{title = "本话没有所选译源的译文", buttons = buttons}
+    ui_manager():show(dialog)
 end
 
 -- After a chapter checkpoint: prepare the next chapter while the reader reads this one.
@@ -133,40 +198,49 @@ function Controller:afterCheckpoint(kind, position)
     end)
 end
 
--- Language or translators changed while reading (ARCHITECTURE 4.5). A web chapter reopens under the
--- new profile at its start. A wenku volume opens in the new translation at its beginning (positions do
--- not carry across translations of a volume). Whatever cannot be made leaves the open file as it is.
+-- Language or translator order changed while reading. A web chapter reopens under the new profile at
+-- its start; a wenku volume opens in the new translation at its beginning (positions do not carry across
+-- translations of a volume). The settings are saved only once the target file exists.
 function Controller:switchLanguage(settings)
-    local ok, e = self.app:setLanguageSettings(settings)
-    if not ok then return notice(e and e.message or "设置无效") end
-    if not self:attached() then return end
+    local valid, ve = Language.validate(settings)
+    if not valid then return notice(ve and ve.message or "设置无效") end
+    local candidate = Language.settings(settings)
+    if not self:attached() then return self.app:setLanguageSettings(candidate) end
+    if self.busy then return end
     local pub = self.port.publication
     local position = self.port:position()
     local chapter = position and position.chapter_id
+    local op = self:_begin()
     self:book(function(book)
-        if not book then return notice("没有本书的目录，请从详情页重新打开。") end
-        self.app.reading:profileChanged(book)
-        if pub.kind == "wenku" then return self:_switchVolume(book, pub) end
-        if chapter then self:openChapter(book, chapter, nil) end
+        if not self:_live(op) then return self:_end(op) end
+        if not book then self:_end(op); return notice("没有本书的目录，请从详情页重新打开。") end
+        local volume = pub.kind == "wenku" and pub.family_key or nil
+        local profile, pe = self.app.reading:profile(book, volume, candidate)
+        if not profile then
+            self:_end(op)
+            return notice((pe and pe.message or "所选语言不可用") .. "，仍在阅读当前版本。")
+        end
+        local function commit()
+            self.app:setLanguageSettings(candidate)
+            self.app.reading:profileChanged(profile)
+        end
+        if profile.key == pub.profile_key then self:_end(op); return commit() end
+        if pub.kind ~= "wenku" then
+            if not chapter then self:_end(op); return commit() end
+            return self:_open(op, book, chapter, nil, {profile = profile}, commit)
+        end
+        self.app.reading:openWenku(book, volume, {profile = profile, foreground = true}, function(target, err)
+            if not self:_live(op) then return self:_end(op) end
+            self:_end(op)
+            if not target then return notice((err and err.message or "切换失败") .. "，仍在阅读当前译本。") end
+            commit()
+            ReaderPort.open(target, {at_start = true, user = true, context = book})
+            notice("已切换译本，已回到本卷开头。")
+        end)
     end)
 end
 
-function Controller:_switchVolume(book, pub)
-    local profile, pe = self.app.reading:profile(book)
-    if not profile then return notice((pe and pe.message or "所选语言不可用") .. "，仍在阅读当前译本。") end
-    if profile.key == pub.profile_key then return end
-    self.busy = true
-    self.app.reading:openWenku(book, pub.family_key, {profile = profile}, function(target, err)
-        self.busy = false
-        if not target then return notice((err and err.message or "切换失败") .. "，仍在阅读当前译本。") end
-        ReaderPort.open(target, {user = true, context = book})
-        notice("已切换译本，已回到本卷开头。")
-    end)
-end
-
-local MODES = {{"zh", "中文"}, {"zh_ja", "中文 + 日文对照"}, {"ja_zh", "日文 + 中文对照"}, {"ja", "日文原文"}}
-
--- Reader menu (P10: built from memory — the attached publication and the cached settings).
+-- Reader menu (P10: built from memory — the attached publication and the settings snapshot).
 function Controller:menuItems()
     local items = {
         {text = "上一话", enabled_func = function() return self:attached() end, callback = function() self:step(-1) end},
@@ -181,14 +255,25 @@ function Controller:menuItems()
                 self:switchLanguage({mode = m[1], translators = s.translators})
             end}
     end
-    items[#items + 1] = {text = "阅读语言", sub_item_table = modes, separator = true}
+    items[#items + 1] = {text = "阅读语言", sub_item_table = modes}
+    local first = {}
+    for _, name in ipairs(Language.TRANSLATORS) do
+        first[#first + 1] = {text = NAMES[name] or name, radio = true,
+            checked_func = function() return self.app:languageSettings().translators[1] == name end,
+            callback = function() self:switchLanguage(with_first(self.app:languageSettings(), name)) end}
+    end
+    items[#items + 1] = {text = "优先译源", sub_item_table = first, separator = true}
     return items
 end
 
 function Controller:onPageUpdate() if self:attached() then self.port:moved(self.ui) end end
 function Controller:onSuspend() if self:attached() then self.port:suspend() end end
 function Controller:onResume() if self:attached() then self.port:resume() end end
-function Controller:onCloseDocument() if self:attached() then self.port:close() end end
+function Controller:onCloseDocument()
+    if self:attached() then self.port:close() end
+    self.op, self.busy = nil, false
+end
 function Controller:onPendingTarget() if self:attached() then self.port:onPendingTarget() end end
 
+Controller.withFirst = with_first
 return Controller

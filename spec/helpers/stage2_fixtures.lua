@@ -9,6 +9,7 @@ local Fixtures = {}
 Fixtures.specs = {
     echo = {lane = "interactive"},
     big = {lane = "interactive"},
+    hog = {lane = "interactive"},
     stage_file = {lane = "interactive"},
     slow = {lane = "background", slot = "background"},
     slow_fg = {lane = "interactive", slot = "foreground"},
@@ -39,6 +40,16 @@ local RUN = {
         local items = {}
         for i = 1, tonumber(payload.count) or 4000 do items[i] = {id = i, title = "第 " .. i .. " 话 合成标题"} end
         return {items = items}
+    end,
+    -- Runs for `seconds` without ever yielding, so requests sent meanwhile stay unread in the pipe, and
+    -- keeps what it allocated: the worker's heap stays above its start and it recycles once idle.
+    hog = function(_, payload)
+        local deadline, kept = Telemetry.monotonicNow() + (tonumber(payload.seconds) or 0.5), {}
+        while Telemetry.monotonicNow() < deadline do
+            for _ = 1, 1000 do kept[#kept + 1] = {#kept, "x" .. #kept} end
+        end
+        Fixtures.retained = kept
+        return {items = #kept}
     end,
     stage_file = function(ctx, payload)
         local path, e = ctx.stage("payload.bin", string.rep("k", tonumber(payload.bytes) or 1024))

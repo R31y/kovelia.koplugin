@@ -70,6 +70,9 @@ local pr_head, pr_tail = 1, 0
 local exclusive_busy = false
 local slot_active = {}
 local last_activity = clock_now()
+-- Request frames received from the parent; reported in every bye, so the parent can resubmit the
+-- requests that were still in the pipe when the worker decided to exit.
+local requests_received = 0
 local shutdown_requested = false
 local shutdown_reason = nil
 local poll_wakeups = 0
@@ -410,6 +413,7 @@ local function handle_message(msg)
     elseif msg.kind == "cancel" then
         if msg.job_id then cancel_all(function(item) return item.job_id == msg.job_id end, "CANCELLED") end
     elseif msg.kind == "req" then
+        requests_received = requests_received + 1
         -- Exact generation match: no request runs under mismatched credentials.
         if msg.gen == nil or msg.gen ~= current_gen then
             deliver_terminal(msg.job_id, msg.gen, false, lifecycle_error("ACCOUNT_CHANGED"))
@@ -446,6 +450,13 @@ end
 collectgarbage("collect")
 local heap_baseline_kb = PosixIpc.readAnonKb()
 local heap_margin_kb = tonumber(options.heap_margin_kb) or 2048
+
+-- Test mode only: a pause between the decision to recycle and the bye, so a test can place requests
+-- in the pipe that this worker will never read (the parent must hand them to the next worker).
+local function recycle_pause()
+    local ms = config.test_mode == true and tonumber(options.test_recycle_pause_ms) or nil
+    if ms and ms > 0 then PosixIpc.poll({{fd = FD_OUT, events = 0}}, ms) end
+end
 queue_frame({kind = "hello", payload = {pid = PosixIpc.getpid(), rss_kb = PosixIpc.readRssKb(), anon_kb = heap_baseline_kb}})
 flush_writer()
 
@@ -457,22 +468,27 @@ while not shutdown_requested do
     local now = clock_now()
     pool:evictExpired(now)
 
-    if not has_any_work() and not writer:hasPending() then
+    -- A partly received request means the parent is sending: no exit decision now.
+    if not has_any_work() and not writer:hasPending() and reader:bufferedBytes() == 0 then
         local rss = PosixIpc.readRssKb()
         if rss and rss > rss_recycle_kb then
-            queue_frame({kind = "bye", payload = {reason = "rss_recycle", rss_kb = rss, poll_wakeups = poll_wakeups}})
+            recycle_pause()
+            queue_frame({kind = "bye", payload = {reason = "rss_recycle", rss_kb = rss, poll_wakeups = poll_wakeups,
+                requests_received = requests_received}})
             flush_writer()
             break
         end
         local anon = heap_baseline_kb and PosixIpc.readAnonKb()
         if anon and anon > heap_baseline_kb + heap_margin_kb then
+            recycle_pause()
             queue_frame({kind = "bye", payload = {reason = "heap_recycle", anon_kb = anon, baseline_kb = heap_baseline_kb,
-                poll_wakeups = poll_wakeups}})
+                poll_wakeups = poll_wakeups, requests_received = requests_received}})
             flush_writer()
             break
         end
         if now - last_activity >= idle_timeout_s then
-            queue_frame({kind = "bye", payload = {reason = "idle", poll_wakeups = poll_wakeups}})
+            queue_frame({kind = "bye", payload = {reason = "idle", poll_wakeups = poll_wakeups,
+                requests_received = requests_received}})
             flush_writer()
             break
         end
