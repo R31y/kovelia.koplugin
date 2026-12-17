@@ -122,6 +122,8 @@ function Controller:step(step)
         if expected and expected ~= inside then inside = nil end
     end
     if inside then
+        -- The jump is the newest navigation: an open still on its way for an earlier one is void.
+        ReaderPort.voidOpens()
         self.port:gotoChapter(inside)
         return true
     end

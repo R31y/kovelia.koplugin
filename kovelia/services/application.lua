@@ -17,6 +17,7 @@ local Reading = require("kovelia.services.reading")
 local Download = require("kovelia.services.download")
 local Covers = require("kovelia.services.covers")
 local Identity = require("kovelia.domain.identity")
+local Errors = require("kovelia.core.domain.errors")
 local Language = require("kovelia.domain.language")
 
 local Application = {}
@@ -70,8 +71,8 @@ function Application.new(opts)
         screen = opts.screen, settings = function() return self:languageSettings() end}
     local scheduler = opts.scheduler or {}
     self.download = Download.new{reading = self.reading, library = self.library, bus = self.bus, mem_mib = opts.mem_mib,
-        clock = self.clock, schedule = scheduler.schedule}
-    self.account_listeners = {}
+        clock = self.clock, schedule = scheduler.schedule, unschedule = scheduler.cancel}
+    self.account_listeners, self.revert_listeners = {}, {}
     self.covers = Covers.new{store = function() return self.global end, bus = self.bus, schedule = scheduler.schedule,
         unschedule = scheduler.cancel, memory_budget = opts.cover_memory, max_in_flight = opts.cover_slots,
         key_of = opts.cover_key}
@@ -138,7 +139,14 @@ end
 function Application:_resumeWork()
     self.reading:reset()
     self.download:reset()
-    if self.current and not self.session:isVerifying() then self.download:pump() end
+    if self.current and not self.session:isTransitioning() then self.download:pump() end
+    self.sync:flush()
+    for _, fn in ipairs(self.revert_listeners) do fn() end
+end
+
+-- fn() after a sign-in failed and the previous account stays (work it postponed may resume).
+function Application:onLoginReverted(fn)
+    self.revert_listeners[#self.revert_listeners + 1] = fn
 end
 
 -- initial: called from new(). Resuming queued downloads and sync then waits start_delay, so opening a
@@ -171,7 +179,7 @@ function Application:_switchAccount(initial)
 end
 
 function Application:_afterSwitch()
-    if self.current and not self.session:isVerifying() then self.download:pump() end
+    if self.current and not self.session:isTransitioning() then self.download:pump() end
     -- A new sign-in (also to the same account) releases intents that were waiting for it.
     local store = self:_recoveredAccount()
     if store and self.session:isSignedIn() then store:wakeAuthWaits() end
@@ -201,12 +209,13 @@ end
 
 -- ReaderPort checkpoint: one local transaction; a website intent only when a web chapter was entered.
 -- A publication of another account (the reader still shows it after a switch) writes nothing.
+-- During a sign-in nothing is written; the caller keeps the checkpoint (VERIFYING) for afterwards.
 function Application:checkpoint(pub, position, kind, entered)
     local store = self.current
-    if not store or self.session:isVerifying() or type(pub.path) ~= "string"
-        or pub.path:sub(1, #store.root + 1) ~= store.root .. "/" then
+    if not store or type(pub.path) ~= "string" or pub.path:sub(1, #store.root + 1) ~= store.root .. "/" then
         return nil
     end
+    if self.session:isTransitioning() then return nil, Errors.new("VERIFYING", "正在登录，稍后记录阅读位置") end
     local ref = Identity.fromKey(pub.book_key)
     if not ref then return nil end
     local chapter = position.chapter_id or (ref.kind == "web" and pub.chapters[1] and pub.chapters[1].chapter_id) or nil

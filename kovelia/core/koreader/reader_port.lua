@@ -20,8 +20,37 @@ ReaderPort.CACHE_SIZE = 64
 local pending_open = {}
 local pending_seq = 0
 -- Requests belong to the account they were made in and only the latest one may switch the document.
+-- `requested` follows a request into KOReader's own deferred opening (showReader schedules
+-- doShowReader on a later tick): the guard there refuses a request that became void meanwhile.
 local account_epoch = 0
 local latest_open = 0
+local requested = {}
+
+local function request_valid(req) return req.id == latest_open and req.epoch == account_epoch end
+
+-- Installed once: KOReader's actual document opening refuses a void Kovelia request (any other file
+-- passes untouched). The reader that was closed for it is replaced by the file browser.
+local function guard_opening()
+    local ReaderUI = require("apps/reader/readerui")
+    if rawget(ReaderUI, "__kovelia_open_guard") then return end
+    rawset(ReaderUI, "__kovelia_open_guard", true)
+    local inner = ReaderUI.doShowReader
+    ReaderUI.doShowReader = function(ui, file, ...)
+        local req = requested[file]
+        if req then
+            requested[file] = nil
+            if not request_valid(req) then
+                if pending_open[file] and pending_open[file].id == req.id then pending_open[file] = nil end
+                if not ReaderUI.instance then ui:showFileManager() end
+                return
+            end
+        end
+        return inner(ui, file, ...)
+    end
+end
+
+-- A user navigation (a jump inside the open file), suspend: earlier requests to open another file are void.
+function ReaderPort.voidOpens() latest_open = -1 end
 
 local function ui_manager() return require("ui/uimanager") end
 
@@ -76,9 +105,11 @@ end
 -- Returns the request id.
 function ReaderPort.open(pub, target)
     target = target or {}
+    guard_opening()
     pending_seq = pending_seq + 1
     local id, epoch = pending_seq, account_epoch
     latest_open = id
+    requested[pub.path] = {id = id, epoch = epoch}
     pending_open[pub.path] = {id = id, chapter_id = target.chapter_id, at_end = target.at_end, at_start = target.at_start,
         user = target.user, context = target.context, pub = pub}
     local function drop()
@@ -123,6 +154,8 @@ function ReaderPort.onAccountChanged()
     account_epoch = account_epoch + 1
     pending_open = {}
 end
+
+function ReaderPort.isRequested(path) return requested[path] ~= nil end
 
 function ReaderPort:_cancel()
     for _, name in ipairs({"capture_timer", "stall_timer", "chapter_timer"}) do
@@ -284,8 +317,26 @@ function ReaderPort:_write(kind, entered)
     local ok, e = self.on_checkpoint(self.publication, position, kind, entered == true)
     self.stats.checkpoints = self.stats.checkpoints + 1
     self.stats.last_ms = (monotonic() - t0) * 1000
-    if ok then self.checkpoint:written(self.clock(), kind) end
+    if ok then
+        self.checkpoint:written(self.clock(), kind)
+        self._deferred = nil
+    elseif e and e.code == "VERIFYING" then
+        -- A sign-in is in progress: kept for when it fails (loginReverted); a switch drops it.
+        local d = self._deferred
+        self._deferred = {kind = kind, entered = (entered == true) or (d ~= nil and d.entered),
+            pub = self.publication, store = self.attached_store}
+    end
     return ok, e
+end
+
+-- The sign-in failed and this account stays: a checkpoint refused meanwhile is written now, if the
+-- same publication is still open.
+function ReaderPort:loginReverted()
+    local d = self._deferred
+    self._deferred = nil
+    if d and self.publication == d.pub and self.attached_store == d.store and self.store() == d.store and self.ready then
+        self:_write(d.kind, d.entered)
+    end
 end
 
 function ReaderPort:_armStall()
@@ -357,6 +408,7 @@ function ReaderPort:_settle()
 end
 
 function ReaderPort:suspend()
+    ReaderPort.voidOpens()
     if self.publication and self.ready then
         local crossed = self:_settle()
         -- A chapter entered less than chapter_dwell ago (or just now) is entered again after the wake-up.
@@ -396,6 +448,7 @@ end
 -- Another account became current: the open document (if any) belongs to the previous one. Nothing
 -- of it is written any more; pending opens and cached lookups are dropped.
 function ReaderPort:accountChanged()
+    self._deferred = nil
     self:_cancel()
     self.generation = self.generation + 1
     self.publication, self.ready, self.context, self.context_book = nil, false, nil, nil

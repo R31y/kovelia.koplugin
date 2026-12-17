@@ -179,7 +179,7 @@ end
 -- Replays every due intent of the current account, one at a time. A second call while running
 -- schedules one more pass.
 function Sync:_canSend()
-    return self.session:isSignedIn() and not self.session:isExpired() and not self.session:isVerifying()
+    return self.session:isSignedIn() and not self.session:isExpired() and not self.session:isTransitioning()
         and not (self.is_offline and self.is_offline())
 end
 

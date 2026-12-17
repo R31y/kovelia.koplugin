@@ -351,6 +351,24 @@ local scenario = function()
         end
         return n
     end
+    -- Books of a family (a book keeps up to two revisions of itself).
+    local function books(family)
+        local set, n = {}, 0
+        for _, pub in ipairs(app:account():listPublications(book.ref.key, profile.key)) do
+            if pub.family_key:sub(1, #family + 1) == family .. "#" and not set[pub.family_key] then set[pub.family_key] = true; n = n + 1 end
+        end
+        return n
+    end
+    local function book_with(family, ids)
+        for _, pub in ipairs(app:account():listPublications(book.ref.key, profile.key)) do
+            if pub.family_key == family .. "#1" and #pub.chapters == #ids then
+                local same = true
+                for i, id in ipairs(ids) do if pub.chapters[i].chapter_id ~= id then same = false end end
+                if same then return true end
+            end
+        end
+        return false
+    end
     app.download.limits = {max_chapters = 2, max_xhtml_bytes = 64 * 1024 * 1024, max_asset_bytes = 64 * 1024 * 1024}
     local sliced = assert(app.download:enqueue(book, {kind = "range", title = "预算", chapter_ids = {"1", "2", "3", "4", "5"},
         family_key = "budget"}))
@@ -386,7 +404,7 @@ local scenario = function()
         if id then asked[#asked + 1] = id end
     end
     assert(#asked == 1 and asked[1] == "4", "retry asks only for the failed chapter: " .. table.concat(asked, ","))
-    assert(files(family) == 1, "after the retry one book holds 3-4-5: " .. files(family))
+    assert(books(family) == 1 and book_with(family, {"3", "4", "5"}), "after the retry one book holds 3-4-5: " .. books(family))
     local same = 0
     for _, job in ipairs(app:account():listJobs()) do if job.spec.family_key == family then same = same + 1 end end
     assert(same == 1, "one job row for the family")

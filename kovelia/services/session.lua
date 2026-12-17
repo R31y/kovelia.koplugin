@@ -37,6 +37,9 @@ function Session:isSignedIn() return self.state ~= nil end
 -- While a new sign-in is verified the worker already holds the new token but the partition is still
 -- the old one; no request may run in that window.
 function Session:isVerifying() return self.verifying == true end
+-- Between sending a sign-in and its outcome (authenticating, then verifying): no request may start for
+-- either account.
+function Session:isTransitioning() return self.authenticating == true or self.verifying == true end
 -- Whether the session file could be restricted to its owner (not possible on FAT storage).
 function Session:fileProtected() return self.file_protected end
 function Session:isExpired() return self.state ~= nil and self.state.expired == true end
@@ -82,6 +85,13 @@ function Session:_reverted()
     for _, fn in ipairs(self.listeners) do fn(key, gen, "reverted") end
 end
 
+-- A new generation: renewals waiting under the previous one are settled now (their requests' answers
+-- are dropped by the generation check), never left waiting.
+function Session:_bump()
+    self.generation = self.generation + 1
+    self:_failWaiters(Errors.new("ACCOUNT_CHANGED", "账号已切换"))
+end
+
 function Session:_failWaiters(err)
     local waiters = self.waiters
     self.waiters = nil
@@ -91,16 +101,17 @@ end
 -- done(true) or done(nil, err). The account becomes usable only after an authenticated read with
 -- the new token succeeds.
 function Session:login(username, password, done)
-    self.generation = self.generation + 1
+    self:_bump()
     -- A sign-in still being verified is abandoned: the worker goes back to the current account first.
     if self.verifying then
         self.verifying = false
         self:_syncBus()
     end
+    self.authenticating = true
     local gen = self.generation
-    self:_failWaiters(Errors.new("ACCOUNT_CHANGED", "账号已切换"))
     self.source.session:login({username = username, password = password}, function(auth, err)
         if gen ~= self.generation then return done(nil, Errors.new("ACCOUNT_CHANGED", "登录已被新的操作取代")) end
+        self.authenticating = false
         if not auth then
             self:_reverted()
             return done(nil, err)
@@ -108,7 +119,7 @@ function Session:login(username, password, done)
         local candidate = {uid = auth.uid, username = username, token = auth.token, expires_at = auth.expires_at,
             cookies = auth.cookies or {}, verified = true}
         local previous = self.state
-        self.generation = self.generation + 1
+        self:_bump()
         local verify_gen = self.generation
         self.verifying = true
         self.bus:ensureSession(Identity.account(candidate.uid), verify_gen,
@@ -118,7 +129,7 @@ function Session:login(username, password, done)
             self.verifying = false
             if not folders then
                 self.state = previous
-                self.generation = self.generation + 1
+                self:_bump()
                 self:_syncBus()
                 self:_reverted()
                 return done(nil, ve)
@@ -126,7 +137,7 @@ function Session:login(username, password, done)
             local ok, pe = self:_persist(candidate)
             if not ok then
                 self.state = previous
-                self.generation = self.generation + 1
+                self:_bump()
                 self:_syncBus()
                 self:_reverted()
                 return done(nil, pe)
@@ -140,7 +151,7 @@ end
 
 function Session:logout()
     self.generation = self.generation + 1
-    self.verifying = false
+    self.verifying, self.authenticating = false, false
     self.state = nil
     self:_failWaiters(Errors.new("AUTH_REQUIRED", "已退出账号"))
     local ok, e = self.secrets:remove("session")
@@ -197,7 +208,7 @@ function Session:call(fn, done)
         if gen ~= self.generation then return done(nil, Errors.new("ACCOUNT_CHANGED", "账号已切换")) end
         done(v, e)
     end
-    if self.verifying then return done(nil, Errors.new("ACCOUNT_CHANGED", "正在登录，请稍候")) end
+    if self:isTransitioning() then return done(nil, Errors.new("ACCOUNT_CHANGED", "正在登录，请稍候")) end
     if self.state and self.state.expired then
         return done(nil, Errors.new("AUTH_REQUIRED", "登录已过期，请重新登录"))
     end

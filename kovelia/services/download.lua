@@ -9,9 +9,9 @@
 -- connection while online is a failure: a web chapter is recorded on the job, a wenku volume is tried
 -- again after 5 and 30 s, then the job fails. Retrying runs the same job: stored chapters are not
 -- fetched again. Chapters are packed in runs of consecutive successes, so a book never skips a chapter
--- that failed. When a run finishes, its books replace every earlier file of the job's family (earlier
--- revisions and books it no longer produces): retired like old revisions, so an opened or annotated
--- file is archived, never deleted.
+-- that failed. A run that fetched every chapter retires the family's books it no longer produces
+-- (like old revisions: an opened or annotated file is archived, never deleted); a partial run retires
+-- nothing.
 local Packaging = require("kovelia.core.domain.packaging")
 local Hash = require("kovelia.core.infra.hash")
 local Errors = require("kovelia.core.domain.errors")
@@ -28,10 +28,11 @@ Download.MAX_LATE_RESTARTS = 3
 local FINISHED = {done = true, failed = true, partial = true}
 
 -- opts: reading, library, bus (lifecycle state), mem_mib (device memory: packaging budget),
--- schedule (function(delay, fn)), on_change (function(job, err)), clock
+-- schedule (function(delay, fn)), unschedule (function(fn)), on_change (function(job, err)), clock
 function Download.new(opts)
     return setmetatable({reading = opts.reading, library = opts.library, bus = opts.bus,
-        schedule = opts.schedule or function(_, fn) fn() end, limits = Packaging.limits(opts.mem_mib),
+        schedule = opts.schedule or function(_, fn) fn() end, unschedule = opts.unschedule or function() end,
+        limits = Packaging.limits(opts.mem_mib),
         on_change = opts.on_change or function() end, clock = opts.clock or os.time,
         epoch = 0, running = nil, paused = false, halted = false, late_restarts = 0}, Download)
 end
@@ -76,7 +77,11 @@ end
 function Download:reset()
     self.epoch = self.epoch + 1
     self.running, self.paused, self.halted, self.late_restarts = nil, false, false, 0
+    self:_disarm()
 end
+
+-- The time a job waits for before its next attempt; kept in progress (persisted with the job).
+local function retry_at(job) return job.progress and job.progress.retry_at or 0 end
 
 -- spec: {kind = "volume" | "range", title, chapter_ids, family_key} or {kind = "wenku", volume_id, title}.
 -- The caller's table is not changed. Returns the job or nil, err.
@@ -110,12 +115,19 @@ function Download:enqueue(book, spec)
     return job
 end
 
--- Runs a finished job with failed chapters again: the same job, the same family.
+-- Runs a finished job with failed chapters again: the same job, the same family. Only a job of the
+-- current account's partition, as stored there: a job object kept from another account is refused.
 function Download:retry(_, job)
-    if job.state ~= "partial" and job.state ~= "failed" then return nil end
     local ctx, ce = self.reading:context()
     if not ctx then return nil, ce end
-    local again = ctx.store:getJob(job.job_id) or job
+    local again, ge = ctx.store:getJob(job.job_id)
+    if ge then return nil, ge end
+    if not again or again.book_key ~= job.book_key then
+        return nil, Errors.new("NOT_FOUND", "找不到该下载任务")
+    end
+    if again.state ~= "partial" and again.state ~= "failed" then
+        return nil, Errors.new("INVALID_REQUEST", "只能重试未完成的下载")
+    end
     again.state, again.error = "queued", nil
     again.progress.failed, again.progress.attempts = {}, 0
     local ok, e = ctx.store:saveJob(again)
@@ -137,9 +149,27 @@ function Download:_save(ctx, job, err)
     return true
 end
 
+-- One timer for the queue: an earlier deadline replaces a later one.
 function Download:_later(delay)
+    local due = self.clock() + delay
+    if self._timer then
+        if (self._timer_due or math.huge) <= due then return end
+        self:_disarm()
+    end
     local epoch = self.epoch
-    self.schedule(delay, function() if epoch == self.epoch then self:pump() end end)
+    local fn
+    fn = function()
+        if self._timer ~= fn then return end
+        self._timer, self._timer_due = nil, nil
+        if epoch == self.epoch then self:pump() end
+    end
+    self._timer, self._timer_due = fn, due
+    self.schedule(delay, fn)
+end
+
+function Download:_disarm()
+    if self._timer then self.unschedule(self._timer) end
+    self._timer, self._timer_due = nil, nil
 end
 
 function Download:pump()
@@ -149,11 +179,11 @@ function Download:pump()
     local now, wait = self.clock(), nil
     for _, job in ipairs(ctx.store:listJobs() or {}) do
         if job.state == "queued" or job.state == "running" then
-            if (job.retry_at or 0) <= now then
+            if retry_at(job) <= now then
                 local book = job_book(job)
                 if book then return self:_start(ctx, job, book) end
             else
-                wait = math.min(wait or math.huge, job.retry_at - now)
+                wait = math.min(wait or math.huge, retry_at(job) - now)
             end
         end
     end
@@ -164,7 +194,7 @@ end
 function Download:_start(ctx, job, book)
     local run = {ctx = ctx, epoch = self.epoch, job = job}
     self.running = run
-    job.state, job.retry_at = "running", nil
+    job.state, job.progress.retry_at = "running", nil
     if not self:_save(ctx, job) then return end
     self:_run(run, book)
 end
@@ -228,9 +258,10 @@ function Download:_wenkuFailed(run, err)
     local delay = err and err.retryable ~= false and Download.WENKU_RETRY[n]
     if not delay then return self:_finish(run, "failed", err) end
     self.running = nil
-    job.state, job.retry_at = "queued", self.clock() + delay
+    job.state, job.progress.retry_at = "queued", self.clock() + delay
     if not self:_save(run.ctx, job, err) then return end
-    self:_later(delay)
+    -- Other jobs due now run meanwhile; otherwise the timer waits for the first one due.
+    self:pump()
 end
 
 -- Consecutive successes in chapter order: a failed chapter ends a run, so no book skips it.
@@ -276,12 +307,12 @@ function Download:_run(run, book)
         if #slices == 0 then return self:_finish(run, "failed", Errors.new("NO_CHAPTER", "没有下载成功的章节")) end
         -- Packing is idempotent (equal content commits the same file), so a resumed job packs again.
         job.progress.files = 0
-        local n, made = 0, {}
+        local n = 0
         local function next_slice()
             n = n + 1
             local slice = slices[n]
             if not slice then
-                self:_retireOthers(ctx, job, made)
+                if not next(job.progress.failed) then self:_retireBeyond(ctx, job, #slices) end
                 return self:_finish(run, next(job.progress.failed) and "partial" or "done")
             end
             local list = {}
@@ -292,7 +323,6 @@ function Download:_run(run, book)
                 pinned = true, title = self.reading.title(book) .. " — " .. title}, function(pub, err)
                 if not self:_current(run) then return end
                 if not pub then return self:_stop(run, err) end
-                made[pub.pub_id] = true
                 job.progress.files = job.progress.files + 1
                 if not self:_save(ctx, job) then return end
                 next_slice()
@@ -327,11 +357,15 @@ function Download:_run(run, book)
     next_chapter()
 end
 
--- Every file of this job's family that the finished run did not produce.
-function Download:_retireOthers(ctx, job, made)
+-- After a run that fetched every chapter: books of this job's family (same kind, family, profile)
+-- numbered beyond the ones it produced are retired (an earlier run packed more of them around a failed
+-- chapter). Earlier revisions of the books it produced follow the library's revision rule.
+function Download:_retireBeyond(ctx, job, count)
     local prefix = job.spec.family_key .. "#"
     for _, pub in ipairs(ctx.store:listPublications(job.book_key, job.spec.profile.key) or {}) do
-        if pub.family_key:sub(1, #prefix) == prefix and not made[pub.pub_id] then self.library:_retire(ctx.store, pub) end
+        local rest = pub.kind == job.spec.kind and pub.family_key:sub(1, #prefix) == prefix and pub.family_key:sub(#prefix + 1)
+        local n = rest and rest:match("^%d+$") and tonumber(rest)
+        if n and n > count then self.library:_retire(ctx.store, pub) end
     end
 end
 

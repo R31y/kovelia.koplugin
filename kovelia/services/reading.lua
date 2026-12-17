@@ -28,7 +28,7 @@ end
 
 -- The account an operation belongs to, or nil and why none can start now.
 function Reading:context()
-    if self.session and self.session:isVerifying() then return nil, Errors.new("ACCOUNT_CHANGED", "正在登录，请稍候") end
+    if self.session and self.session:isTransitioning() then return nil, Errors.new("ACCOUNT_CHANGED", "正在登录，请稍候") end
     local store, e = self.account()
     if not store then return nil, e or changed() end
     -- bus_gen: the worker's credentials generation; a request is refused if it changed before sending.
@@ -38,7 +38,7 @@ end
 
 function Reading:valid(ctx)
     return ctx ~= nil and self.account() == ctx.store
-        and (not self.session or (self.session.generation == ctx.gen and not self.session:isVerifying()))
+        and (not self.session or (self.session.generation == ctx.gen and not self.session:isTransitioning()))
 end
 
 -- After an account change: in-flight merges belong to the old account; their results are dropped.

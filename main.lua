@@ -63,6 +63,7 @@ function Kovelia.app()
         }
         -- The open document belongs to the previous account after a switch: the reader stops writing for it.
         -- Opens requested for that account are void even before any port exists.
+        shared_app:onLoginReverted(function() if shared_port then shared_port:loginReverted() end end)
         shared_app:onAccountChange(function()
             require("kovelia.core.koreader.reader_port").onAccountChanged()
             if shared_port then shared_port:accountChanged() end
@@ -78,7 +79,8 @@ function Kovelia.isProtected(path)
     local ReaderUI = require("apps/reader/readerui")
     local current = ReaderUI.instance and ReaderUI.instance.document and ReaderUI.instance.document.file
     if current == path then return true end
-    if require("kovelia.core.koreader.reader_port").isPending(path) then return true end
+    local RP = require("kovelia.core.koreader.reader_port")
+    if RP.isPending(path) or RP.isRequested(path) then return true end
     local ok, has = pcall(function()
         local DocSettings = require("docsettings")
         if DocSettings:hasSidecarFile(path) then return true end
