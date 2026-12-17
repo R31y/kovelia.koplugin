@@ -23,8 +23,9 @@ Chapter.MAX_XHTML_BYTES = 4 * 1024 * 1024
 local EXT = {["image/png"] = "png", ["image/jpeg"] = "jpg", ["image/gif"] = "gif", ["image/webp"] = "webp"}
 
 -- One illustration: returns an asset record or nil (left out; the chapter shows a placeholder).
-local function illustration(ctx, http, url, index, payload)
-    local asset = http:fetchAsset(url, {max_bytes = Chapter.MAX_IMAGE_BYTES, allow_webp = true, timeout = 30})
+-- limit: bytes this download may take (the per-image cap or what is left of the chapter's budget).
+local function illustration(ctx, http, url, index, payload, limit)
+    local asset = http:fetchAsset(url, {max_bytes = limit, allow_webp = true, timeout = 30})
     if not asset then return nil end
     local w, h = ImageProbe.check(asset.body, asset.mime)
     if not w then return nil end
@@ -75,17 +76,27 @@ function Chapter.run(ctx, payload)
     local images, assets, total, n = {}, {}, 0, 0
     for _, p in ipairs(selection.paragraphs) do
         local url = p.image_url
-        if url and images[url] == nil and n < Chapter.MAX_IMAGES and total < Chapter.MAX_TOTAL_IMAGE_BYTES then
+        -- The budget counts what the chapter keeps: an image already kept costs nothing again, and one
+        -- that would exceed what is left becomes a placeholder.
+        local left = Chapter.MAX_TOTAL_IMAGE_BYTES - total
+        if url and images[url] == nil and n < Chapter.MAX_IMAGES and left > 0 then
             n = n + 1
             local ok, ye = ctx.yield()
             if not ok then return nil, ye end
-            local a = illustration(ctx, http, url, n, payload)
+            local a = illustration(ctx, http, url, n, payload, math.min(Chapter.MAX_IMAGE_BYTES, left))
             images[url] = a and a.name or false
             if a then
-                total = total + a.bytes
                 local dup = false
-                for _, b in ipairs(assets) do if b.name == a.name then dup = true; os.remove(a.path) end end
-                if not dup then assets[#assets + 1] = a end
+                for _, b in ipairs(assets) do if b.name == a.name then dup = true end end
+                if dup then
+                    os.remove(a.path)
+                elseif a.bytes > left then
+                    os.remove(a.path)
+                    images[url] = false
+                else
+                    total = total + a.bytes
+                    assets[#assets + 1] = a
+                end
             end
         end
     end

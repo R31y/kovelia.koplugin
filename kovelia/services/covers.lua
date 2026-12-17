@@ -19,6 +19,8 @@ Covers.TITLE = "title"
 
 local PAUSE = {SUSPENDED = true, NETWORK_OFFLINE = true, CANCELLED = true}
 local MAX_TIMER = 300
+-- Wait before the next attempt at a cover that failed (seconds, by failures so far).
+Covers.RETRY_DELAY = {5, 30}
 
 local function monotonic()
     local ok, Telemetry = pcall(require, "kovelia.core.infra.telemetry")
@@ -34,7 +36,7 @@ function Covers.new(opts)
         disk_budget = opts.disk_budget or 32 * 1024 * 1024, memory_budget = opts.memory_budget or 2 * 1024 * 1024,
         max_in_flight = math.max(1, math.min(tonumber(opts.max_in_flight) or 2, 8)),
         _known = {}, _mem = {}, _mem_bytes = 0, _mem_seq = 0, _touched = {}, _corrupt = {},
-        _jobs = {}, _in_flight = 0, _failed = {}, _views = {}, _target = nil,
+        _jobs = {}, _in_flight = 0, _failed = {}, _retry_at = {}, _views = {}, _target = nil,
         stats = {decodes = 0, disk_reads = 0, fetched = 0}}, Covers)
 end
 
@@ -128,7 +130,9 @@ function Covers:put(key, variant, encoded, pinned)
         if store:deleteCoverBlob(bad, v) then self._corrupt[bad] = nil end
     end
     if next(self._touched) and store:touchCoverBlobs(self._touched, self.clock()) then self._touched = {} end
-    local protect = {[key] = true}
+    -- The visible view's first tier is never evicted, whoever stores a block (covers, title pages).
+    local protect = self:_pinned()
+    protect[key] = true
     for k in pairs(pinned or {}) do protect[k] = true end
     local evicted, removed = store:evictCoversToBudget(self.disk_budget, protect)
     if evicted then
@@ -225,23 +229,30 @@ function Covers:_pump()
     if self._stopped or self._disabled or self._paused then return end
     local view = self:_top()
     if view ~= self._target then
-        self._failed = {}
+        self._failed, self._retry_at = {}, {}
         self._target = view
     end
+    local now = self.mono()
     if not view then return self:_disarm() end
     local known = self:_knownKeys(Covers.COVER)
     if not known then return end
     local function wanted(book)
         local url = book.cover_url
         local key = self:coverKey(url)
-        return key and not known[key] and not self._jobs[key] and (self._failed[key] or 0) < Covers.MAX_ATTEMPTS and key or nil
+        return key and not known[key] and not self._jobs[key] and (self._failed[key] or 0) < Covers.MAX_ATTEMPTS
+            and (self._retry_at[key] or 0) <= now and key or nil
     end
-    local tier
+    local tier, next_retry
     for _, book in ipairs(view.books or {}) do
         local key = self:coverKey(book.cover_url)
         if key and (self._jobs[key] or wanted(book)) then tier = math.min(tier or math.huge, view.priorities[book.id] or 1) end
+        local at = key and not known[key] and (self._failed[key] or 0) < Covers.MAX_ATTEMPTS and self._retry_at[key]
+        if at and at > now then next_retry = math.min(next_retry or math.huge, at) end
     end
-    if not tier then return self:_disarm() end
+    if not tier then
+        if next_retry then return self:_arm(math.min(math.max(1, next_retry - now), MAX_TIMER), function() self:_pump() end) end
+        return self:_disarm()
+    end
     local left = (self._rate_until or 0) - self.mono()
     if left > 0 then return self:_arm(math.min(math.max(1, left), MAX_TIMER), function() self:_pump() end) end
     for _, book in ipairs(view.books or {}) do
@@ -249,6 +260,12 @@ function Covers:_pump()
         local key = (view.priorities[book.id] or 1) == tier and wanted(book)
         if key then self:_submit(key, book.cover_url) end
     end
+end
+
+function Covers:_fail(key)
+    local n = (self._failed[key] or 0) + 1
+    self._failed[key] = n
+    self._retry_at[key] = self.mono() + (Covers.RETRY_DELAY[n] or Covers.RETRY_DELAY[#Covers.RETRY_DELAY])
 end
 
 function Covers:_submit(key, url)
@@ -263,18 +280,19 @@ function Covers:_submit(key, url)
         local committed
         if not res then
             local code = err and err.code
-            if PAUSE[code] then
-                self._paused = self.bus:isPaused() or self.bus:isNetworkDown()
+            if PAUSE[code] and (self.bus:isPaused() or self.bus:isNetworkDown()) then
+                -- Suspended or offline: wait for resume(). A failed connection while online is a failure.
+                self._paused = true
             elseif err and (err.status == 429 or code == "RATE_LIMITED") then
                 self._rate_until = math.max(self._rate_until or 0, tonumber(err.retry_until) or (self.mono() + 60))
             else
-                self._failed[key] = (self._failed[key] or 0) + 1
+                self:_fail(key)
             end
         elseif self:commit(res, self:_pinned()) then
             committed = true
             self.stats.fetched = self.stats.fetched + 1
         else
-            self._failed[key] = (self._failed[key] or 0) + 1
+            self:_fail(key)
         end
         if committed then
             if visible(self._target) then self:_repaint(self._target, key) else self._repaint_due = true end

@@ -21,9 +21,10 @@ Bus.__index = Bus
 
 local INTERACTIVE_STEPS = {0.10, 0.25, 0.50}
 local BACKGROUND_STEPS = {0.50, 1.00}
--- First looks after a foreground submission: short jobs (a chapter, its illustrations) are often done
--- by then. At most two extra wake-ups per job; the pace afterwards stays INTERACTIVE_STEPS.
-local FOREGROUND_EARLY = {0.03, 0.06}
+-- First looks after a foreground submission, 30 ms and 60 ms after it (delays between looks): short
+-- jobs (a chapter, its illustrations) are often done by then. At most two extra wake-ups per job; the
+-- pace afterwards stays INTERACTIVE_STEPS.
+local FOREGROUND_EARLY = {0.03, 0.03}
 local DEFAULT_MAX_IN_FLIGHT = 32
 local bus_instance_seq = 0
 
@@ -207,6 +208,8 @@ function Bus:_stopTimer()
         self._unschedule(self._poll_timer)
         self._poll_timer = nil
     end
+    -- Early looks belong to the jobs that started them; a later background batch starts plain.
+    self._poll_early = nil
 end
 
 function Bus:_hasInteractiveInFlight()
@@ -238,7 +241,8 @@ function Bus:_schedulePoll(reset_backoff)
     if self._poll_timer then
         -- A new foreground job must not wait behind a long background poll interval.
         if not reset_backoff or (self._poll_due or 0) <= now + delay then return end
-        self:_stopTimer()
+        self._unschedule(self._poll_timer)
+        self._poll_timer = nil
     end
     self._poll_timer = function()
         self._poll_timer = nil
@@ -1075,11 +1079,11 @@ function Bus:_pollOnce()
     if self:isRunning() and self._epoch == poll_epoch then
         if self:_needsPoll() then
             -- The early foreground looks do not count as backoff steps.
-            if received_any then
-                self._poll_step, self._poll_early = 1, nil
-            elseif self._poll_early then
+            -- A frame of another job (or the hello) does not end the early looks of a foreground one.
+            if received_any then self._poll_step = 1 end
+            if self._poll_early then
                 self._poll_early = self._poll_early < #FOREGROUND_EARLY and self._poll_early + 1 or nil
-            else
+            elseif not received_any then
                 self._poll_step = self._poll_step + 1
             end
             self:_schedulePoll(false)

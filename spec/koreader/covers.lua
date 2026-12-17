@@ -55,6 +55,22 @@ for _ = 1, 100 do
 end
 assert(port, "loopback Novelia did not start")
 local base = "http://127.0.0.1:" .. port
+local http = require("socket.http")
+local ltn12 = require("ltn12")
+local function ctl(op)
+    local body = rapidjson.encode(op)
+    local ok, code = http.request{url = base .. "/__ctl", method = "POST", source = ltn12.source.string(body),
+        headers = {["Content-Type"] = "application/json", ["Content-Length"] = tostring(#body)}, sink = ltn12.sink.null()}
+    assert(ok and code == 200, "control " .. tostring(op.op))
+end
+local function server_paths(prefix)
+    local out = {}
+    local ok, code = http.request{url = base .. "/__ctl/state", sink = ltn12.sink.table(out)}
+    assert(ok and code == 200)
+    local n = 0
+    for _, e in ipairs(rapidjson.decode(table.concat(out)).log) do if e.path:sub(1, #prefix) == prefix then n = n + 1 end end
+    return n
+end
 local function kill_server()
     local f = io.open(pid_file, "rb")
     local pid = f and tonumber(f:read("*a"))
@@ -220,6 +236,40 @@ local scenario = function()
     results.title_page = {layouts_first = drawn.layouts, rasters_first = drawn.rasters, hit_layouts = 0, hit_rasters = 0}
     print(string.format("PASS title pages: %d drawn (%d layouts), hits from memory and disk with 0 layouts / 0 rasters",
         drawn.rasters, drawn.layouts))
+
+    -- 4b. A cover whose connection keeps failing while the device is online: a bounded number of
+    -- attempts with a wait between them, then nothing more is sent and no timer stays armed.
+    local saved_delay = Covers.RETRY_DELAY
+    Covers.RETRY_DELAY = {0.3, 0.3}
+    ctl{op = "drop", prefix = "/img/dead", times = 20}
+    local dead_url = base .. "/img/dead.png"
+    covers:schedule({id = "dead", books = {{id = "d1", cover_url = dead_url}}})
+    local dead_key = covers:coverKey(dead_url)
+    wait_until(function() return (covers._failed[dead_key] or 0) >= Covers.MAX_ATTEMPTS end, 20, "dead cover attempts")
+    local t_dead = now() + 1.5
+    while now() < t_dead do coroutine.yield() end
+    -- The HTTP client itself retries a reused connection the peer closed once on a fresh one.
+    local sent = server_paths("/img/dead")
+    t_dead = now() + 1.5
+    while now() < t_dead do coroutine.yield() end
+    assert(covers._failed[dead_key] == Covers.MAX_ATTEMPTS, "attempts at a failing cover: " .. tostring(covers._failed[dead_key]))
+    assert(sent <= 2 * Covers.MAX_ATTEMPTS and server_paths("/img/dead") == sent, "requests stop: " .. sent)
+    assert(covers:inFlight() == 0 and covers._timer_cb == nil and not covers._paused, "no retry pending, queue not paused")
+    covers:drop("dead")
+    Covers.RETRY_DELAY = saved_delay
+    ctl{op = "reset"}
+    print(string.format("PASS covers: a failing connection is tried %d times with a wait between, then left", Covers.MAX_ATTEMPTS))
+
+    -- 4c. Storing a title page never evicts the visible first tier of covers.
+    covers:schedule(view)
+    local first_sizes = 0
+    for i = 1, 3 do first_sizes = first_sizes + app.global:getCoverBlob(covers:coverKey(books[i].cover_url), "grid").zstd_bytes end
+    covers.disk_budget = first_sizes + 1
+    TitlePage.image(covers, {kind = "web", provider_id = "pixiv", title_zh = "淘汰测试用书名页", total = 9}, 210):free()
+    for i = 1, 3 do assert(covers:has(covers:coverKey(books[i].cover_url)), "first tier kept after a title page " .. i) end
+    covers.disk_budget = 32 * 1024 * 1024
+    covers:drop("shelf")
+    print("PASS covers: a title page stored under a full budget keeps the visible first tier")
 
     -- 5. Suspend pauses the queue; resume continues it.
     local more, more_updates = {}, {}
