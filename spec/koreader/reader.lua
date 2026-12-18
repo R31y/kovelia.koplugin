@@ -526,7 +526,8 @@ local scenario = function()
     assert(refused and refused.code == "ACCOUNT_CHANGED", "a request of the previous generation is refused")
     wait_until(function() return signed ~= nil end, 20, "signed in")
     for _, e in ipairs(server_log()) do
-        assert(not (e.path:find("/files%-temp/wenku/") and e.user == "alice"), "no wenku request under the new account")
+        -- The first hop carries the credentials (the redirected file host never sees them).
+        assert(not (e.path:find("^/api/wenku/") and e.user == "alice"), "no wenku request under the new account")
     end
     assert(verifying_seen and signed)
     app.session:logout()
@@ -636,156 +637,182 @@ local scenario = function()
         if ReaderUI.instance then ReaderUI.instance:switchDocument(guest_pub.path, true) else ReaderUI:showReader(guest_pub.path) end
     end, "guest reader again")
 
-    -- Review r4, opening. (a) Two requests for the same file with no reader open, then a sign-out
-    -- before KOReader's deferred openings run: neither opens, the file browser is not in an account
-    -- folder. (b) A kept publication of the previous account is refused outright. (c) KOReader's
-    -- metadata archive of a Kovelia file is neither offered nor deleted, also when the open is refused.
-    assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "sign-in for the same-path opens"))
-    local alice_two = assert(call(function(cb) app.reading:openChapter(book, "4", {}, cb) end, "alice chapter 4"))
-    local arc_dir = data_root .. "/arc"
-    os.execute("mkdir -p '" .. arc_dir .. "'")
-    G_reader_settings:saveSetting("document_metadata_arc_folder", arc_dir)
-    local arc_file = arc_dir .. "/" .. require("util").partialMD5(alice_two.path) .. ".lua"
-    local af = assert(io.open(arc_file, "w")); af:write("return {doc_props = {title = 'archived'}, metadata_arc = {}}\n"); af:close()
-    local shown_boxes = 0
-    local show_before_arc = UIManager.show
-    UIManager.show = function(um, w, ...)
-        if w and w.ok_callback and w.cancel_callback then shown_boxes = shown_boxes + 1 end
-        return show_before_arc(um, w, ...)
+    do
+        -- Review r4, opening. (a) Two requests for the same file with no reader open, then a sign-out
+        -- before KOReader's deferred openings run: neither opens, the file browser is not in an account
+        -- folder. (b) A kept publication of the previous account is refused outright. (c) KOReader's
+        -- metadata archive of a Kovelia file is neither offered nor deleted, also when the open is refused.
+        assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "sign-in for the same-path opens"))
+        local alice_two = assert(call(function(cb) app.reading:openChapter(book, "4", {}, cb) end, "alice chapter 4"))
+        local arc_dir = data_root .. "/arc"
+        os.execute("mkdir -p '" .. arc_dir .. "'")
+        G_reader_settings:saveSetting("document_metadata_arc_folder", arc_dir)
+        local arc_file = arc_dir .. "/" .. require("util").partialMD5(alice_two.path) .. ".lua"
+        local af = assert(io.open(arc_file, "w")); af:write("return {doc_props = {title = 'archived'}, metadata_arc = {}}\n"); af:close()
+        local shown_boxes = 0
+        local show_before_arc = UIManager.show
+        UIManager.show = function(um, w, ...)
+            if w and w.ok_callback and w.cancel_callback then shown_boxes = shown_boxes + 1 end
+            return show_before_arc(um, w, ...)
+        end
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+        assert(ReaderUI.instance == nil, "no reader open")
+        ReaderPort.open(alice_two, {chapter_id = "4", user = true, context = book})
+        ReaderPort.open(alice_two, {chapter_id = "4", user = true, context = book})
+        app.session:logout()
+        sleep(1)
+        assert(current_file() ~= alice_two.path, "neither request opened the previous account's file")
+        local FileManager = require("apps/filemanager/filemanager")
+        local fm_path = FileManager.instance and FileManager.instance.file_chooser.path or ""
+        assert(not fm_path:find("/accounts/", 1, true), "file browser outside the accounts: " .. fm_path)
+        assert(ReaderPort.open(alice_two, {chapter_id = "4"}) == nil, "a kept publication of the previous account is refused")
+        assert(shown_boxes == 0 and lfs.attributes(arc_file, "mode") == "file" and rawget(ReaderUI, "arc_settings_data") == nil,
+            "the archive is not offered, not deleted, not applied")
+        UIManager.show = show_before_arc
+        G_reader_settings:delSetting("document_metadata_arc_folder")
+        local guest_again = assert(call(function(cb) app.reading:openChapter(book, "3", {}, cb) end, "guest chapter 3 again"))
+        reader_open(function() ReaderUI:showReader(guest_again.path) end, "guest reader after the refused opens")
+
+        -- (d) An open requested just before a new operation starts in the same tick is not handed over:
+        -- the newer operation's chapter is shown. (e) A same-file jump leaves nothing behind that refuses
+        -- a later open of that file from KOReader's history.
+        -- The newer operation fetches its chapter (not stored, the answer delayed): the older open is due
+        -- first and must not take the reader away from it.
+        local older = assert(call(function(cb) app.reading:openChapter(book, "5", {}, cb) end, "chapter 5"))
+        local bilingual = assert(app.reading:profile(book, nil, {mode = "zh_ja", translators = translators}))
+        local store_now = app:account()
+        for _, pub in ipairs(store_now:listPublications(book.ref.key, bilingual.key)) do
+            os.remove(pub.path); store_now:removePublication(pub.pub_id)
+        end
+        assert(store_now:deleteFragments(book.ref.key, bilingual.key))
+        ctl{op = "delay", prefix = "/api/novel/hameln/100/chapter/1", seconds = 0.8, times = 1}
+        reader_open(function()
+            ReaderPort.open(older, {chapter_id = "5", user = true, context = book})
+            controller():openChapter(book, "1", nil, {profile = bilingual})
+        end, "newer operation wins")
+        sleep(0.5)
+        ctl{op = "reset"}
+        assert(p:position().chapter_id == "1", "the newer operation's chapter: " .. tostring(p:position().chapter_id))
+        local newer = p.publication
+        ReaderPort.open(newer, {chapter_id = "1", user = true, context = book})
+        sleep(0.3)
+        reader_open(function() ReaderUI.instance:switchDocument(guest_again.path, true) end, "away")
+        reader_open(function() ReaderUI.instance:switchDocument(newer.path, true) end, "back from history")
+        assert(current_file() == newer.path, "the history open is not refused")
+
+        -- (f) Production pack path: the files a pack lists are pinned by their absolute paths while the
+        -- worker reads them; a fragment replaced meanwhile keeps its old file until the pack is done.
+        local Hash = require("kovelia.core.infra.hash")
+        local ctx = assert(app.reading:context())
+        local frag = assert(call(function(cb) app.reading:fragment(ctx, book, "2", profile, {}, cb) end, "fragment 2"))
+        local packed, pack_err
+        app.reading:pack(ctx, book, profile, {frag}, {kind = "chapter", family_key = "pinpack", pinned = false, title = "pin"},
+            function(pub, e) packed, pack_err = pub or false, e end)
+        assert(app.library.pins[frag.path], "the pack pins the fragment's absolute path")
+        local text = "<p>替换后的正文</p>"
+        local staged_x = data_root .. "/replace.xhtml"
+        local sf = assert(io.open(staged_x, "wb")); sf:write(text); sf:close()
+        assert(app.library:commitFragment(ctx.store, book.ref.key, {xhtml_path = staged_x, xhtml_sha256 = Hash.sha256(text),
+            chapter_id = "2", profile_key = profile.key, content_revision = "replaced", bytes = #text, title = frag.title,
+            complete = true, assets = {}}))
+        assert(lfs.attributes(frag.path, "mode") == "file", "the replaced file stays while the pack holds it")
+        wait_until(function() return packed ~= nil end, 30, "pack with a replaced fragment")
+        assert(packed, "the pack read its files: " .. tostring(pack_err and pack_err.code))
+        -- Released; the file remains only while a stored fragment refers to it (a prefetch of chapter 2 may
+        -- store the site's text again, at the same content address).
+        local referenced = false
+        for _, f in ipairs(app:account():allFragments()) do if f.path == frag.path then referenced = true end end
+        assert(app.library.pins[frag.path] == nil and app.library.orphans[frag.path] == nil, "released after the pack")
+        assert(referenced or lfs.attributes(frag.path, "mode") == nil, "an unreferenced old file is removed with the last pin")
+
+        -- (f2) The original re-entry window (review r2 P0-1): bob's authentication answer is already in the
+        -- pipe when a credentialed wenku request decided under alice's generation is submitted; starting the
+        -- worker reads the answer inside submit (the sign-in moves on to verifying with bob's token), and the
+        -- request is refused before it leaves.
+        assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "alice before the re-entry"))
+        local wzh = assert(app.reading:profile(wenku, "第一卷.epub"))
+        local reentry_mark = #server_log()
+        local reentry_done
+        app.session:login("bob", "pw-b", function(ok, e) reentry_done = ok or (e and e.code) end)
+        local decided_gen = bus:sessionGeneration()
+        socket.sleep(0.8)
+        local refused_by
+        bus:submit("wenku_volume", {novel_id = wenku.ref.novel_id, volume_id = "第一卷.epub", profile = wzh},
+            {expected_gen = decided_gen}, function(_, e) refused_by = e and e.code or "sent" end)
+        assert(app.session:isVerifying(), "the authentication answer was read inside submit")
+        assert(refused_by == "ACCOUNT_CHANGED", "refused: " .. tostring(refused_by))
+        wait_until(function() return reentry_done ~= nil end, 20, "bob signed in")
+        sleep(0.5)
+        for i = reentry_mark + 1, #server_log() do
+            local e = server_log()[i]
+            assert(not e.path:find("^/api/wenku/"), "no wenku request left (" .. tostring(e.user) .. ")")
+        end
+        app.session:logout()
+
+        -- (g) Renewal waiters settled by a new sign-in start nothing while it runs, and one failing waiter
+        -- does not keep the others waiting. Only the renewal sent before the sign-in reaches the server.
+        assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "alice for the renewal checks"))
+        ctl{op = "delay", prefix = "/api/v1/auth/refresh", seconds = 1.5, times = 1}
+        local r0 = requests("/api/v1/auth/refresh")
+        local settled, reentered = {}, nil
+        app.session:refresh(function(_, e) settled[1] = e and e.code; error("a failing waiter") end)
+        app.session:refresh(function(_, e)
+            settled[2] = e and e.code
+            app.session:refresh(function(_, e2) reentered = e2 and e2.code end)
+        end)
+        local again_done
+        app.session:login("alice", "pw-a", function(ok, e) again_done = ok or (e and e.code) end)
+        assert(settled[1] == "ACCOUNT_CHANGED" and settled[2] == "ACCOUNT_CHANGED", "both waiters settled")
+        assert(reentered == "ACCOUNT_CHANGED", "a waiter re-entering during the sign-in starts no renewal")
+        wait_until(function() return again_done ~= nil end, 20, "re-sign-in")
+        sleep(1.8)
+        assert(requests("/api/v1/auth/refresh") - r0 == 1, "only the earlier renewal was sent")
+
+        -- (h) A sign-in replaced while still authenticating: the cookie its late answer carries never
+        -- reaches the worker; the current account still renews as itself.
+        ctl{op = "delay", prefix = "/api/v1/auth/login", seconds = 1, times = 1}
+        local first_done, second_done
+        app.session:login("bob", "pw-b", function(ok, e) first_done = ok or (e and e.code) end)
+        app.session:login("alice", "wrong", function(ok, e) second_done = ok or (e and e.code) end)
+        wait_until(function() return first_done ~= nil and second_done ~= nil end, 20, "both sign-ins answered")
+        sleep(0.5)
+        assert(first_done == "ACCOUNT_CHANGED" and second_done ~= true, "the first was replaced, the second failed")
+        local renewed
+        app.session:refresh(function(ok, e) renewed = ok or (e and e.code) end)
+        wait_until(function() return renewed ~= nil end, 20, "renewal after the replaced sign-in")
+        assert(renewed == true and not app.session:isExpired(), "alice renews as alice: " .. tostring(renewed))
+
+        -- (i) Checkpoints refused while a sign-in to the same account runs: a chapter entered and dwelt in,
+        -- then the reader closed. Both are written when the sign-in ends (position and website progress).
+        local dwell_store = app:account()
+        local had = dwell_store:getProgress(book.ref.key)
+        local dwell_target = (had and had.chapter_id == "4") and "5" or "4"
+        local dwell_pub = assert(call(function(cb) app.reading:openChapter(book, dwell_target, {}, cb) end, "alice dwell chapter"))
+        ctl{op = "delay", prefix = "/api/v1/auth/login", seconds = 3.5, times = 1}
+        reader_open(function()
+            if ReaderUI.instance then ReaderUI.instance:switchDocument(dwell_pub.path, true) else ReaderUI:showReader(dwell_pub.path) end
+        end, "alice reader for the dwell")
+        ReaderPort.open(dwell_pub, {chapter_id = dwell_target, user = true, context = book})
+        wait_until(function() local pos = p.ready and p:position(); return pos and pos.chapter_id == dwell_target end, 20, "at the dwell chapter")
+        local same_done
+        app.session:login("alice", "pw-a", function(ok, e) same_done = ok or (e and e.code) end)
+        sleep(2.6)
+        ReaderUI.instance:onClose()
+        assert(dwell_store:getProgress(book.ref.key) == nil or dwell_store:getProgress(book.ref.key).chapter_id ~= dwell_target
+            or (had and had.chapter_id == dwell_target), "nothing written during the sign-in")
+        wait_until(function() return same_done ~= nil end, 20, "same-account sign-in")
+        assert(same_done == true and app:account() == dwell_store, "the same account stays")
+        sleep(0.5)
+        local got = dwell_store:getProgress(book.ref.key)
+        assert(got and got.chapter_id == dwell_target, "the refused checkpoints are written: " .. tostring(got and got.chapter_id))
+        wait_until(function() return server_history("alice", "hameln/100") ~= nil end, 15, "progress reached the site")
+        assert(tostring(server_history("alice", "hameln/100")):find(dwell_target, 1, true), "the website progress is the dwelt chapter: "
+            .. tostring(server_history("alice", "hameln/100")))
+        app.session:logout()
+        local guest_back = assert(call(function(cb) app.reading:openChapter(book, "3", {}, cb) end, "guest chapter 3 back"))
+        reader_open(function() ReaderUI:showReader(guest_back.path) end, "guest reader after the dwell checks")
     end
-    ReaderUI.instance:onClose()
-    sleep(0.2)
-    assert(ReaderUI.instance == nil, "no reader open")
-    ReaderPort.open(alice_two, {chapter_id = "4", user = true, context = book})
-    ReaderPort.open(alice_two, {chapter_id = "4", user = true, context = book})
-    app.session:logout()
-    sleep(1)
-    assert(current_file() ~= alice_two.path, "neither request opened the previous account's file")
-    local FileManager = require("apps/filemanager/filemanager")
-    local fm_path = FileManager.instance and FileManager.instance.file_chooser.path or ""
-    assert(not fm_path:find("/accounts/", 1, true), "file browser outside the accounts: " .. fm_path)
-    assert(ReaderPort.open(alice_two, {chapter_id = "4"}) == nil, "a kept publication of the previous account is refused")
-    assert(shown_boxes == 0 and lfs.attributes(arc_file, "mode") == "file" and rawget(ReaderUI, "arc_settings_data") == nil,
-        "the archive is not offered, not deleted, not applied")
-    UIManager.show = show_before_arc
-    G_reader_settings:delSetting("document_metadata_arc_folder")
-    local guest_again = assert(call(function(cb) app.reading:openChapter(book, "3", {}, cb) end, "guest chapter 3 again"))
-    reader_open(function() ReaderUI:showReader(guest_again.path) end, "guest reader after the refused opens")
-
-    -- (d) An open requested just before a new operation starts in the same tick is not handed over:
-    -- the newer operation's chapter is shown. (e) A same-file jump leaves nothing behind that refuses
-    -- a later open of that file from KOReader's history.
-    -- The newer operation fetches its chapter (not stored, the answer delayed): the older open is due
-    -- first and must not take the reader away from it.
-    local older = assert(call(function(cb) app.reading:openChapter(book, "5", {}, cb) end, "chapter 5"))
-    local bilingual = assert(app.reading:profile(book, nil, {mode = "zh_ja", translators = translators}))
-    local store_now = app:account()
-    for _, pub in ipairs(store_now:listPublications(book.ref.key, bilingual.key)) do
-        os.remove(pub.path); store_now:removePublication(pub.pub_id)
-    end
-    assert(store_now:deleteFragments(book.ref.key, bilingual.key))
-    ctl{op = "delay", prefix = "/api/novel/hameln/100/chapter/1", seconds = 0.8, times = 1}
-    reader_open(function()
-        ReaderPort.open(older, {chapter_id = "5", user = true, context = book})
-        controller():openChapter(book, "1", nil, {profile = bilingual})
-    end, "newer operation wins")
-    sleep(0.5)
-    ctl{op = "reset"}
-    assert(p:position().chapter_id == "1", "the newer operation's chapter: " .. tostring(p:position().chapter_id))
-    local newer = p.publication
-    ReaderPort.open(newer, {chapter_id = "1", user = true, context = book})
-    sleep(0.3)
-    reader_open(function() ReaderUI.instance:switchDocument(guest_again.path, true) end, "away")
-    reader_open(function() ReaderUI.instance:switchDocument(newer.path, true) end, "back from history")
-    assert(current_file() == newer.path, "the history open is not refused")
-
-    -- (f) Production pack path: the files a pack lists are pinned by their absolute paths while the
-    -- worker reads them; a fragment replaced meanwhile keeps its old file until the pack is done.
-    local Hash = require("kovelia.core.infra.hash")
-    local ctx = assert(app.reading:context())
-    local frag = assert(call(function(cb) app.reading:fragment(ctx, book, "2", profile, {}, cb) end, "fragment 2"))
-    local packed, pack_err
-    app.reading:pack(ctx, book, profile, {frag}, {kind = "chapter", family_key = "pinpack", pinned = false, title = "pin"},
-        function(pub, e) packed, pack_err = pub or false, e end)
-    assert(app.library.pins[frag.path], "the pack pins the fragment's absolute path")
-    local text = "<p>替换后的正文</p>"
-    local staged_x = data_root .. "/replace.xhtml"
-    local sf = assert(io.open(staged_x, "wb")); sf:write(text); sf:close()
-    assert(app.library:commitFragment(ctx.store, book.ref.key, {xhtml_path = staged_x, xhtml_sha256 = Hash.sha256(text),
-        chapter_id = "2", profile_key = profile.key, content_revision = "replaced", bytes = #text, title = frag.title,
-        complete = true, assets = {}}))
-    assert(lfs.attributes(frag.path, "mode") == "file", "the replaced file stays while the pack holds it")
-    wait_until(function() return packed ~= nil end, 30, "pack with a replaced fragment")
-    assert(packed, "the pack read its files: " .. tostring(pack_err and pack_err.code))
-    -- Released; the file remains only while a stored fragment refers to it (a prefetch of chapter 2 may
-    -- store the site's text again, at the same content address).
-    local referenced = false
-    for _, f in ipairs(app:account():allFragments()) do if f.path == frag.path then referenced = true end end
-    assert(app.library.pins[frag.path] == nil and app.library.orphans[frag.path] == nil, "released after the pack")
-    assert(referenced or lfs.attributes(frag.path, "mode") == nil, "an unreferenced old file is removed with the last pin")
-
-    -- (g) Renewal waiters settled by a new sign-in start nothing while it runs, and one failing waiter
-    -- does not keep the others waiting. Only the renewal sent before the sign-in reaches the server.
-    assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "alice for the renewal checks"))
-    ctl{op = "delay", prefix = "/api/v1/auth/refresh", seconds = 1.5, times = 1}
-    local r0 = requests("/api/v1/auth/refresh")
-    local settled, reentered = {}, nil
-    app.session:refresh(function(_, e) settled[1] = e and e.code; error("a failing waiter") end)
-    app.session:refresh(function(_, e)
-        settled[2] = e and e.code
-        app.session:refresh(function(_, e2) reentered = e2 and e2.code end)
-    end)
-    local again_done
-    app.session:login("alice", "pw-a", function(ok, e) again_done = ok or (e and e.code) end)
-    assert(settled[1] == "ACCOUNT_CHANGED" and settled[2] == "ACCOUNT_CHANGED", "both waiters settled")
-    assert(reentered == "ACCOUNT_CHANGED", "a waiter re-entering during the sign-in starts no renewal")
-    wait_until(function() return again_done ~= nil end, 20, "re-sign-in")
-    sleep(1.8)
-    assert(requests("/api/v1/auth/refresh") - r0 == 1, "only the earlier renewal was sent")
-
-    -- (h) A sign-in replaced while still authenticating: the cookie its late answer carries never
-    -- reaches the worker; the current account still renews as itself.
-    ctl{op = "delay", prefix = "/api/v1/auth/login", seconds = 1, times = 1}
-    local first_done, second_done
-    app.session:login("bob", "pw-b", function(ok, e) first_done = ok or (e and e.code) end)
-    app.session:login("alice", "wrong", function(ok, e) second_done = ok or (e and e.code) end)
-    wait_until(function() return first_done ~= nil and second_done ~= nil end, 20, "both sign-ins answered")
-    sleep(0.5)
-    assert(first_done == "ACCOUNT_CHANGED" and second_done ~= true, "the first was replaced, the second failed")
-    local renewed
-    app.session:refresh(function(ok, e) renewed = ok or (e and e.code) end)
-    wait_until(function() return renewed ~= nil end, 20, "renewal after the replaced sign-in")
-    assert(renewed == true and not app.session:isExpired(), "alice renews as alice: " .. tostring(renewed))
-
-    -- (i) Checkpoints refused while a sign-in to the same account runs: a chapter entered and dwelt in,
-    -- then the reader closed. Both are written when the sign-in ends (position and website progress).
-    local dwell_store = app:account()
-    local had = dwell_store:getProgress(book.ref.key)
-    local dwell_target = (had and had.chapter_id == "4") and "5" or "4"
-    local dwell_pub = assert(call(function(cb) app.reading:openChapter(book, dwell_target, {}, cb) end, "alice dwell chapter"))
-    ctl{op = "delay", prefix = "/api/v1/auth/login", seconds = 3.5, times = 1}
-    reader_open(function()
-        if ReaderUI.instance then ReaderUI.instance:switchDocument(dwell_pub.path, true) else ReaderUI:showReader(dwell_pub.path) end
-    end, "alice reader for the dwell")
-    ReaderPort.open(dwell_pub, {chapter_id = dwell_target, user = true, context = book})
-    wait_until(function() local pos = p.ready and p:position(); return pos and pos.chapter_id == dwell_target end, 20, "at the dwell chapter")
-    local same_done
-    app.session:login("alice", "pw-a", function(ok, e) same_done = ok or (e and e.code) end)
-    sleep(2.6)
-    ReaderUI.instance:onClose()
-    assert(dwell_store:getProgress(book.ref.key) == nil or dwell_store:getProgress(book.ref.key).chapter_id ~= dwell_target
-        or (had and had.chapter_id == dwell_target), "nothing written during the sign-in")
-    wait_until(function() return same_done ~= nil end, 20, "same-account sign-in")
-    assert(same_done == true and app:account() == dwell_store, "the same account stays")
-    sleep(0.5)
-    local got = dwell_store:getProgress(book.ref.key)
-    assert(got and got.chapter_id == dwell_target, "the refused checkpoints are written: " .. tostring(got and got.chapter_id))
-    wait_until(function() return server_history("alice", "hameln/100") ~= nil end, 15, "progress reached the site")
-    assert(tostring(server_history("alice", "hameln/100")):find(dwell_target, 1, true), "the website progress is the dwelt chapter: "
-        .. tostring(server_history("alice", "hameln/100")))
-    app.session:logout()
-    local guest_back = assert(call(function(cb) app.reading:openChapter(book, "3", {}, cb) end, "guest chapter 3 back"))
-    reader_open(function() ReaderUI:showReader(guest_back.path) end, "guest reader after the dwell checks")
 
     -- P1-2: a chapter entered just before a sign-in that then fails: its checkpoint, refused while the
     -- sign-in ran, is written once the guest stays.
@@ -882,69 +909,232 @@ local scenario = function()
     bus:onNetworkConnected()
     app:onNetworkConnected()
 
-    -- Review r4, downloads. (a) alice and bob each have a failed job of the same id; alice's handle,
-    -- retried while bob is signed in, changes nothing of bob's.
-    local function chapter_asks(id)
-        local n = 0
-        for _, e in ipairs(server_log()) do if e.path:match("/chapter/([^/?]+)$") == id then n = n + 1 end end
-        return n
-    end
-    local function failed_job(who, pw)
-        assert(call(function(cb) app.session:login(who, pw, cb) end, "sign-in " .. who))
+    do
+        -- Review r4, downloads. (a) alice and bob each have a failed job of the same id; alice's handle,
+        -- retried while bob is signed in, changes nothing of bob's.
+        local function chapter_asks(id)
+            local n = 0
+            for _, e in ipairs(server_log()) do if e.path:match("/chapter/([^/?]+)$") == id then n = n + 1 end end
+            return n
+        end
+        local function failed_job(who, pw)
+            assert(call(function(cb) app.session:login(who, pw, cb) end, "sign-in " .. who))
+            assert(app:account():deleteFragments(book.ref.key, profile.key))
+            ctl{op = "status", prefix = "/api/novel/hameln/100/chapter/2", status = 500, times = 1}
+            local j = assert(app.download:enqueue(book, {kind = "range", title = "同号", chapter_ids = {"2"}, family_key = "same-id"}))
+            wait_until(function() local st = app:account():getJob(j.job_id).state; return st == "failed" or st == "partial" end, 30, who .. " job fails")
+            return app:account():getJob(j.job_id)
+        end
+        local alice_handle = failed_job("alice", "pw-a")
+        local bob_job = failed_job("bob", "pw-b")
+        assert(alice_handle.job_id == bob_job.job_id, "the same job id in both accounts")
+        local asked2 = chapter_asks("2")
+        local none2, ne2 = app.download:retry(book, alice_handle)
+        sleep(0.5)
+        assert(none2 == nil and ne2 and ne2.code == "NOT_FOUND", "alice's handle is refused under bob")
+        assert(app:account():getJob(bob_job.job_id).state == bob_job.state and chapter_asks("2") == asked2, "bob's job untouched")
+
+        -- (b) A retry of an older job of a family leaves the books of a newer job of that family that hold
+        -- chapters the older one never had.
+        app.download.limits = {max_chapters = 2, max_xhtml_bytes = 64 * 1024 * 1024, max_asset_bytes = 64 * 1024 * 1024}
         assert(app:account():deleteFragments(book.ref.key, profile.key))
         ctl{op = "status", prefix = "/api/novel/hameln/100/chapter/2", status = 500, times = 1}
-        local j = assert(app.download:enqueue(book, {kind = "range", title = "同号", chapter_ids = {"2"}, family_key = "same-id"}))
-        wait_until(function() local st = app:account():getJob(j.job_id).state; return st == "failed" or st == "partial" end, 30, who .. " job fails")
-        return app:account():getJob(j.job_id)
-    end
-    local alice_handle = failed_job("alice", "pw-a")
-    local bob_job = failed_job("bob", "pw-b")
-    assert(alice_handle.job_id == bob_job.job_id, "the same job id in both accounts")
-    local asked2 = chapter_asks("2")
-    local none2, ne2 = app.download:retry(book, alice_handle)
-    sleep(0.5)
-    assert(none2 == nil and ne2 and ne2.code == "NOT_FOUND", "alice's handle is refused under bob")
-    assert(app:account():getJob(bob_job.job_id).state == bob_job.state and chapter_asks("2") == asked2, "bob's job untouched")
+        local old_job = assert(app.download:enqueue(book, {kind = "range", title = "旧", chapter_ids = {"1", "2"}, family_key = "fx"}))
+        wait_until(function() return app:account():getJob(old_job.job_id).state == "partial" end, 30, "older job partial")
+        local new_job = assert(app.download:enqueue(book, {kind = "range", title = "新", chapter_ids = {"1", "2", "3", "4"}, family_key = "fx"}))
+        wait_until(function() local st = app:account():getJob(new_job.job_id).state; return st ~= "queued" and st ~= "running" end, 30,
+            "newer job: " .. tostring(app:account():getJob(new_job.job_id).state) .. " running " .. tostring(app.download.running and app.download.running.job.job_id)
+            .. " paused " .. tostring(app.download.paused) .. " halted " .. tostring(app.download.halted))
+        assert(app:account():getJob(new_job.job_id).state == "done", "newer job done: " .. app:account():getJob(new_job.job_id).state)
+        assert(app.download:retry(book, app:account():getJob(old_job.job_id)))
+        wait_until(function() return app:account():getJob(old_job.job_id).state == "done" end, 30, "older job retried")
+        local second
+        for _, pub in ipairs(app:account():listPublications(book.ref.key, profile.key)) do
+            if pub.family_key == "fx#2" then second = pub end
+        end
+        assert(second and lfs.attributes(second.path, "mode") == "file", "the newer job's second book (3-4) stays")
+        app.download.limits = saved_limits
 
-    -- (b) A retry of an older job of a family leaves the books of a newer job of that family that hold
-    -- chapters the older one never had.
-    app.download.limits = {max_chapters = 2, max_xhtml_bytes = 64 * 1024 * 1024, max_asset_bytes = 64 * 1024 * 1024}
-    assert(app:account():deleteFragments(book.ref.key, profile.key))
-    ctl{op = "status", prefix = "/api/novel/hameln/100/chapter/2", status = 500, times = 1}
-    local old_job = assert(app.download:enqueue(book, {kind = "range", title = "旧", chapter_ids = {"1", "2"}, family_key = "fx"}))
-    wait_until(function() return app:account():getJob(old_job.job_id).state == "partial" end, 30, "older job partial")
-    local new_job = assert(app.download:enqueue(book, {kind = "range", title = "新", chapter_ids = {"1", "2", "3", "4"}, family_key = "fx"}))
-    wait_until(function() local st = app:account():getJob(new_job.job_id).state; return st ~= "queued" and st ~= "running" end, 30,
-        "newer job: " .. tostring(app:account():getJob(new_job.job_id).state) .. " running " .. tostring(app.download.running and app.download.running.job.job_id)
-        .. " paused " .. tostring(app.download.paused) .. " halted " .. tostring(app.download.halted))
-    assert(app:account():getJob(new_job.job_id).state == "done", "newer job done: " .. app:account():getJob(new_job.job_id).state)
-    assert(app.download:retry(book, app:account():getJob(old_job.job_id)))
-    wait_until(function() return app:account():getJob(old_job.job_id).state == "done" end, 30, "older job retried")
-    local second
-    for _, pub in ipairs(app:account():listPublications(book.ref.key, profile.key)) do
-        if pub.family_key == "fx#2" then second = pub end
+        -- (c) Suspend while a wenku job waits for its retry: nothing runs or is written while suspended;
+        -- on resume the job runs.
+        local saved_wait2 = Download.WENKU_RETRY
+        Download.WENKU_RETRY = {0.5, 0.5}
+        ctl{op = "status", prefix = "/files-temp/wenku/", status = 500, times = 1}
+        local before_s = requests("/files%-temp/wenku/")
+        local sj = assert(app.download:enqueue(wenku, {kind = "wenku", volume_id = "第二卷.txt", title = "休眠等待"}))
+        wait_until(function() local j = app:account():getJob(sj.job_id); return j.state == "queued" and (j.progress.retry_at or 0) > 0 end, 15, "waiting")
+        local updated = app:account():getJob(sj.job_id).updated_at
+        bus:onSuspend(); app:onSuspend()
+        sleep(1.5)
+        local while_asleep = app:account():getJob(sj.job_id)
+        assert(requests("/files%-temp/wenku/") - before_s == 1 and while_asleep.state == "queued" and while_asleep.updated_at == updated,
+            "nothing ran or was written while suspended")
+        bus:onResume(); app:onResume()
+        wait_until(function() return app:account():getJob(sj.job_id).state == "done" end, 20, "wenku job after resume")
+        Download.WENKU_RETRY = saved_wait2
+        app.session:logout()
     end
-    assert(second and lfs.attributes(second.path, "mode") == "file", "the newer job's second book (3-4) stays")
-    app.download.limits = saved_limits
 
-    -- (c) Suspend while a wenku job waits for its retry: nothing runs or is written while suspended;
-    -- on resume the job runs.
-    local saved_wait2 = Download.WENKU_RETRY
-    Download.WENKU_RETRY = {0.5, 0.5}
-    ctl{op = "status", prefix = "/files-temp/wenku/", status = 500, times = 1}
-    local before_s = requests("/files%-temp/wenku/")
-    local sj = assert(app.download:enqueue(wenku, {kind = "wenku", volume_id = "第二卷.txt", title = "休眠等待"}))
-    wait_until(function() local j = app:account():getJob(sj.job_id); return j.state == "queued" and (j.progress.retry_at or 0) > 0 end, 15, "waiting")
-    local updated = app:account():getJob(sj.job_id).updated_at
-    bus:onSuspend(); app:onSuspend()
-    sleep(1.5)
-    local while_asleep = app:account():getJob(sj.job_id)
-    assert(requests("/files%-temp/wenku/") - before_s == 1 and while_asleep.state == "queued" and while_asleep.updated_at == updated,
-        "nothing ran or was written while suspended")
-    bus:onResume(); app:onResume()
-    wait_until(function() return app:account():getJob(sj.job_id).state == "done" end, 20, "wenku job after resume")
-    Download.WENKU_RETRY = saved_wait2
-    app.session:logout()
+    do
+        -- Review r4, Stage 4 exit checks (guest).
+        local Packaging = require("kovelia.core.domain.packaging")
+        local Hash = require("kovelia.core.infra.hash")
+        local x_ctx = assert(app.reading:context())
+
+        -- (x1) Device budgets of the composition root: this screen is PW-class, and the running app, bus
+        -- and cover queue use that class's values; a Scribe-sized screen gets the 1 GiB class.
+        local pw, scribe = K.budgets(600, 800), K.budgets(1860, 2480)
+        assert(pw.mem_mib == 512 and scribe.mem_mib == 1024 and scribe.cover_slots == 3 and pw.cover_slots == 2)
+        local here = K.budgets(Device.screen:getWidth(), Device.screen:getHeight())
+        local want_limits = Packaging.limits(here.mem_mib)
+        for k, v in pairs(want_limits) do assert(app.download.limits[k] == v, "download limit " .. k) end
+        assert(app.covers.max_in_flight == here.cover_slots and app.covers.memory_budget == here.cover_memory, "cover queue budgets")
+
+        -- (x2) A reconnect broadcast missed while no plugin instance existed: the download and cover queues
+        -- paused for the outage continue once a new instance finds the network up.
+        bus:onNetworkDisconnected()
+        assert(app:account():deleteFragments(book.ref.key, profile.key))
+        local x_job = assert(app.download:enqueue(book, {kind = "range", title = "错过重连", chapter_ids = {"5"}, family_key = "missed"}))
+        local x_cover_url = base .. "/img/i3.png"
+        -- Production keys accept only https URLs; the loopback image gets the tests' key (Application
+        -- cover_key, as in the covers suite).
+        local saved_key_of = app.covers.key_of
+        app.covers.key_of = function(url) return Hash.sha256(url) end
+        app.covers:schedule({id = "missed", books = {{id = "c3", cover_url = x_cover_url}}})
+        sleep(0.5)
+        assert(app:account():getJob(x_job.job_id).state == "queued" and bus:isNetworkDown(), "the download waits for the network")
+        assert(not app.covers:has(app.covers:coverKey(x_cover_url)), "the cover waits for the network")
+        -- KOReader is online again (its probe says so) but the broadcast never reached a plugin instance.
+        local x_pub = assert(app.library:findChapter(app:account(), book.ref.key, "1", profile.key))
+        reader_open(function() ReaderUI.instance:switchDocument(x_pub.path, true) end, "a new plugin instance")
+        wait_until(function() return app:account():getJob(x_job.job_id).state == "done" end, 20, "download after the missed broadcast")
+        wait_until(function() return app.covers:has(app.covers:coverKey(x_cover_url)) end, 20, "cover after the missed broadcast")
+        app.covers:drop("missed")
+        app.covers.key_of = saved_key_of
+
+        -- (x3) A job state that cannot be saved (a real SQLite constraint on the account's database): the
+        -- queue halts and says why, nothing runs again by itself; after resume the job completes once.
+        local SQ3 = require("lua-ljsqlite3/init")
+        local function on_db(sql)
+            local c = SQ3.open(app:accountPath(app.session:accountKey()))
+            -- One statement through prepare (exec splits on ';', which a trigger body contains).
+            local stmt = c:prepare(sql)
+            stmt:step()
+            stmt:close()
+            c:close()
+        end
+        on_db([[CREATE TRIGGER kvl_test_halt BEFORE UPDATE OF state ON download_jobs WHEN NEW.state = 'done'
+            BEGIN SELECT RAISE(ABORT, 'test: state not saved'); END]])
+        local reported
+        app:onDownloadChange(function(_, err) if app.download.halted and err then reported = err end end)
+        local h_job = assert(app.download:enqueue(book, {kind = "range", title = "保存失败", chapter_ids = {"1"}, family_key = "halt"}))
+        wait_until(function() return reported ~= nil end, 20, "the failed save is reported")
+        local packs_then = app:account():listPublications(book.ref.key, profile.key)
+        sleep(2)
+        assert(app.download.halted and app:account():getJob(h_job.job_id).state == "running", "halted; the database still says running")
+        assert(#app:account():listPublications(book.ref.key, profile.key) == #packs_then, "nothing ran again")
+        on_db("DROP TRIGGER kvl_test_halt")
+        app.download:resume()
+        wait_until(function() return app:account():getJob(h_job.job_id).state == "done" end, 20, "done after resume")
+
+        -- (x4) A 256-chapter book through the production pack path (manifest file, relative paths, pins).
+        local big = {}
+        for n = 1, 256 do
+            local text = "<p>第" .. n .. "话的正文。</p>"
+            local staged = data_root .. "/big-" .. n .. ".xhtml"
+            local f = assert(io.open(staged, "wb")); f:write(text); f:close()
+            big[n] = assert(app.library:commitFragment(x_ctx.store, book.ref.key, {xhtml_path = staged, xhtml_sha256 = Hash.sha256(text),
+                chapter_id = "big" .. n, profile_key = profile.key, content_revision = "b" .. n, bytes = #text, title = "第" .. n .. "话",
+                complete = true, assets = {}}))
+        end
+        local big_pub = assert(call(function(cb)
+            app.reading:pack(x_ctx, book, profile, big, {kind = "range", family_key = "big256#1", pinned = true, title = "256"}, cb)
+        end, "256-chapter pack"))
+        assert(#big_pub.chapters == 256 and lfs.attributes(big_pub.path, "mode") == "file", "a 256-chapter book")
+
+        -- (x5) "读日文原文" on a chapter only GPT translated, then a Chinese download of it: the Chinese book
+        -- holds the Chinese text, not the original read before.
+        local original_profile = assert(Language.original("web"))
+        assert(call(function(cb) app.reading:openChapter(book, "partial", {profile = original_profile}, cb) end, "partial original"))
+        assert(app:setLanguageSettings({mode = "zh", translators = {"gpt", "sakura"}}))
+        local zh_profile = assert(app.reading:profile(book))
+        local zh_job = assert(app.download:enqueue(book, {kind = "range", title = "中文", chapter_ids = {"partial"}, family_key = "zhpartial"}))
+        wait_until(function() return app:account():getJob(zh_job.job_id).state == "done" end, 20, "Chinese download")
+        local f_ja = app:account():getFragment(book.ref.key, "partial", original_profile.key)
+        local f_zh = app:account():getFragment(book.ref.key, "partial", zh_profile.key)
+        assert(f_ja and f_zh and f_ja.path ~= f_zh.path and zh_profile.key ~= original_profile.key, "separate original and Chinese text")
+        assert(app:setLanguageSettings({mode = "zh", translators = translators}))
+
+        -- (x6) The retried partial download is one book that reads 3 -> 4 -> 5 inside the file.
+        local retried
+        for _, pub in ipairs(app:account():listPublications(book.ref.key, profile.key)) do
+            local ids = {}
+            for _, c in ipairs(pub.chapters) do ids[#ids + 1] = c.chapter_id end
+            if pub.kind == "range" and table.concat(ids, ",") == "3,4,5" and pub.title:find("部分", 1, true) then retried = pub end
+        end
+        assert(retried, "the retried book")
+        reader_open(function()
+            ReaderUI.instance:switchDocument(retried.path, true)
+            ReaderPort.open(retried, {chapter_id = "3", user = true, context = book})
+        end, "retried book")
+        wait_until(function() return p:position() and p:position().chapter_id == "3" end, 10, "at 3")
+        for _, want in ipairs({"4", "5"}) do
+            controller():step(1)
+            wait_until(function() return p:position() and p:position().chapter_id == want end, 10, "at " .. want)
+            assert(current_file() == retried.path, "inside the same file")
+        end
+
+        -- (x7) A page turned on the first screen, then the book closed: the moved position is recorded.
+        local first_pub = assert(app.library:findChapter(app:account(), book.ref.key, "2", profile.key))
+        reader_open(function() ReaderUI.instance:switchDocument(first_pub.path, true) end, "first screen")
+        ReaderUI.instance.rolling:onGotoViewRel(1)
+        local moved_xp = ReaderUI.instance.document:getXPointer()
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+        local closed_at = app:account():getProgress(book.ref.key)
+        assert(closed_at and closed_at.position.xpointer == moved_xp, "the first page turn is kept at close")
+        local back_pub = assert(app.library:findChapter(app:account(), book.ref.key, "1", profile.key))
+        reader_open(function() ReaderUI:showReader(back_pub.path) end, "reader again")
+
+        -- (x8) A wenku TXT read halfway in translation A, switched to B and back to A: A opens at its start
+        -- (KOReader's saved position of the TXT is overridden).
+        -- The loopback wenku volumes have youdao and sakura translations: A is sakura, B youdao.
+        assert(app:setLanguageSettings({mode = "zh", translators = {"sakura"}}))
+        local tA = assert(call(function(cb) app.reading:openWenku(wenku, "第二卷.txt", {}, cb) end, "TXT in A"))
+        reader_open(function() ReaderPort.open(tA, {at_start = true, user = true, context = wenku}) end, "TXT A")
+        ReaderUI.instance.rolling:onGotoPercent(50)
+        sleep(0.3)
+        controller():switchLanguage({mode = "zh", translators = {"youdao"}})
+        wait_until(function() return p.publication and p.publication.profile_key ~= tA.profile_key end, 20, "TXT in B")
+        controller():switchLanguage({mode = "zh", translators = {"sakura"}})
+        wait_until(function() return p.publication and p.publication.profile_key == tA.profile_key and p.ready end, 20, "TXT in A again")
+        sleep(0.3)
+        assert(ReaderUI.instance.rolling.current_page == 1, "A again opens at its start, not KOReader's saved middle")
+        assert(app:setLanguageSettings({mode = "zh", translators = translators}))
+
+        -- (x9) Two callers of one chapter fetch: the first one's callback fails, the second still gets the
+        -- file; the prefetch the reader then waits for is collected at the foreground pace.
+        -- The original-text profile: its chapter 4 has no file yet (the Chinese profile's chapter 4 sits
+        -- in downloaded books, which would answer at once).
+        local wait_profile = original_profile
+        assert(not app.library:findChapter(app:account(), book.ref.key, "4", wait_profile.key), "chapter 4 not on disk")
+        ctl{op = "delay", prefix = "/api/novel/hameln/100/chapter/4", seconds = 0.8, times = 1}
+        local first_called, second_got = false, nil
+        app.reading:openChapter(book, "4", {prefetch = true, profile = wait_profile}, function()
+            first_called = true
+            error("a failing waiter")
+        end)
+        local entry = app.reading.inflight[book.ref.key .. "\0" .. "4" .. "\0" .. wait_profile.key]
+        assert(entry and not entry.foreground, "a prefetch in flight")
+        app.reading:openChapter(book, "4", {profile = wait_profile}, function(pub2) second_got = pub2 or false end)
+        assert(entry.foreground, "the waiting reader promotes the prefetch")
+        wait_until(function() return second_got ~= nil end, 20, "the second caller")
+        assert(first_called, "the failing waiter ran")
+        assert(second_got, "the second caller got the chapter")
+        print("PASS reader: review r4 exit checks (budgets, missed reconnect, failed state save, 256 chapters, original then Chinese, "
+            .. "retried book order, first-screen close, TXT A-B-A, waiter failure)")
+    end
+
     results.review_r3 = {retry_other_partition = "refused", deferred_open = "refused", checkpoint_after_failed_sign_in = target}
     print("PASS reader: review r3 regressions (partition retry, deferred open, deferred checkpoint, wenku wait, family kinds, ja->zh dialog, offline order)")
 

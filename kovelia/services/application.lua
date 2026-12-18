@@ -70,8 +70,10 @@ function Application.new(opts)
     self.reading = Reading.new{bus = self.bus, library = self.library, account = current, session = self.session,
         screen = opts.screen, settings = function() return self:languageSettings() end}
     local scheduler = opts.scheduler or {}
+    self.download_listeners = {}
     self.download = Download.new{reading = self.reading, library = self.library, bus = self.bus, mem_mib = opts.mem_mib,
-        clock = self.clock, schedule = scheduler.schedule, unschedule = scheduler.cancel}
+        clock = self.clock, schedule = scheduler.schedule, unschedule = scheduler.cancel,
+        on_change = function(job, err) for _, fn in ipairs(self.download_listeners) do pcall(fn, job, err) end end}
     self.account_listeners, self.revert_listeners = {}, {}
     self.covers = Covers.new{store = function() return self.global end, bus = self.bus, schedule = scheduler.schedule,
         unschedule = scheduler.cancel, memory_budget = opts.cover_memory, max_in_flight = opts.cover_slots,
@@ -145,6 +147,12 @@ function Application:_resumeWork()
     if self.current and not self.session:isTransitioning() then self.download:pump() end
     self.sync:flush()
     for _, fn in ipairs(self.revert_listeners) do fn() end
+end
+
+-- fn(job, err) after every change of a download job's state (err: why it failed, or why its state could
+-- not be saved; then the queue is halted until resume).
+function Application:onDownloadChange(fn)
+    self.download_listeners[#self.download_listeners + 1] = fn
 end
 
 -- fn() after a sign-in ended with the same account current (it failed, or signed in to the account

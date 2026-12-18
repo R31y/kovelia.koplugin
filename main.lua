@@ -15,17 +15,28 @@ local Kovelia = WidgetContainer:extend{name = Config.namespace, is_doc_only = fa
 
 local function dispatcher_key(suffix) return Config.dispatcher_prefix .. suffix end
 
+-- Device class by screen: Scribe-class (1 GiB) or PW-class (512 MiB) budgets (ARCHITECTURE 4.3, 9).
+function Kovelia.budgets(w, h)
+    local scribe = w * h > 1600 * 2200
+    return {mem_mib = scribe and 1024 or 512, cover_memory = scribe and 6 * 1024 * 1024 or 2 * 1024 * 1024,
+        cover_slots = scribe and 3 or 2}
+end
+
+local function device_budgets()
+    local Device = require("device")
+    return Kovelia.budgets(Device.screen:getWidth(), Device.screen:getHeight())
+end
+
 function Kovelia.bus()
     if not shared_bus then
         local DataStorage = require("datastorage")
         local WorkerBus = require("kovelia.core.worker.bus")
-        local Device = require("device")
-        local scribe = Device.screen and Device.screen:getWidth() * Device.screen:getHeight() > 1600 * 2200
+        local budgets = device_budgets()
         shared_bus = WorkerBus.new{
             task_lanes = require("kovelia.adapters.novelia.tasks.specs").lanes(),
             staging_dir = DataStorage:getDataDir() .. "/cache/" .. Config.data_dir .. "-staging",
             -- Loopback servers (KOVELIA_TEST_ORIGIN) are allowed only for explicit development runs.
-            worker_options = {cover_slots = scribe and 3 or 2,
+            worker_options = {cover_slots = budgets.cover_slots,
                 test_origin = os.getenv("KOVELIA_TEST_MODE") == "1" and os.getenv("KOVELIA_TEST_ORIGIN") or nil},
             config = {test_mode = os.getenv("KOVELIA_TEST_MODE") == "1"},
         }
@@ -40,13 +51,12 @@ function Kovelia.app()
         local Source = require("kovelia.adapters.novelia.data_source")
         local bus = Kovelia.bus()
         local Device = require("device")
-        -- Device class by screen: Scribe-class (1 GiB) or PW-class (512 MiB) budgets (ARCHITECTURE 4.3, 9).
-        local scribe = Device.screen:getWidth() * Device.screen:getHeight() > 1600 * 2200
+        local budgets = device_budgets()
         shared_app = Application.new{
             screen = {w = Device.screen:getWidth(), h = Device.screen:getHeight()},
-            mem_mib = scribe and 1024 or 512,
-            cover_memory = scribe and 6 * 1024 * 1024 or 2 * 1024 * 1024,
-            cover_slots = scribe and 3 or 2,
+            mem_mib = budgets.mem_mib,
+            cover_memory = budgets.cover_memory,
+            cover_slots = budgets.cover_slots,
             is_protected = Kovelia.isProtected,
             language_mirror = {
                 get = function() return G_reader_settings:readSetting("kovelia_language") end,
@@ -68,6 +78,13 @@ function Kovelia.app()
         -- Opens requested for that account are void even before any port exists.
         require("kovelia.core.koreader.reader_port").setAccount(function() return (shared_app:account()) end)
         shared_app:onLoginSettled(function() if shared_port then shared_port:loginSettled() end end)
+        -- A job state that could not be saved halts the queue (resumed on wake-up or reconnect): say so.
+        shared_app:onDownloadChange(function(_, err)
+            if shared_app.download.halted and err then
+                UIManager:show(require("ui/widget/infomessage"):new{text = "下载记录保存失败，下载已暂停：" .. tostring(err.message or err.code),
+                    timeout = 5})
+            end
+        end)
         shared_app:onAccountChange(function()
             require("kovelia.core.koreader.reader_port").onAccountChanged()
             if shared_port then shared_port:accountChanged() end

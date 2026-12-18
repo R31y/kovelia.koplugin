@@ -183,6 +183,38 @@ return function(t)
         t.ok(exists(single.path), "the publication just added stays")
     end)
 
+    t.test("Library: a staged file on another filesystem is copied; a failed copy leaves no file or record", function()
+        -- The staged file is on the test directory's filesystem, the account on tmpfs: rename fails
+        -- (EXDEV) and the copy path runs.
+        local shm = "/dev/shm/kovelia-xfs-" .. os.time() .. "-" .. seq
+        if lfs.attributes("/dev/shm", "mode") ~= "directory" then return t.skip("no /dev/shm") end
+        mkdirs(shm)
+        local root = shm .. "/acc"
+        mkdirs(root)
+        local store = SqlStore.new{root = root, methods = AccountDB.STORE_METHODS, generation_methods = AccountDB.GENERATION_METHODS,
+            open = function() return AccountDB.open(root .. "/account.sqlite3", {account_key = "acct"}) end}
+        local lib = Library.new{}
+        local function frag(id, sha)
+            return {xhtml_path = staged("xfs" .. id, "<p>" .. id .. "</p>"), xhtml_sha256 = string.rep(sha, 64), chapter_id = id,
+                profile_key = "p1", content_revision = "r" .. id, bytes = 9, title = id, complete = true, assets = {}}
+        end
+        local ok_rec = assert(lib:commitFragment(store, "web:hameln:1", frag("1", "1")), "copied across filesystems")
+        t.ok(exists(ok_rec.path) and not exists(ok_rec.path .. ".part"))
+        -- A destination the copy cannot write.
+        os.execute("chmod 555 '" .. root .. "/content/fragments'")
+        local bad_src = frag("2", "2")
+        local rec, e = lib:commitFragment(store, "web:hameln:1", bad_src)
+        os.execute("chmod 755 '" .. root .. "/content/fragments'")
+        t.eq(rec, nil)
+        t.eq(e and e.code, "DISK_FULL")
+        t.ok(not exists(root .. "/content/fragments/" .. string.rep("2", 64) .. ".xhtml"), "no file")
+        t.ok(not exists(root .. "/content/fragments/" .. string.rep("2", 64) .. ".xhtml.part"), "no partial copy")
+        t.eq(lib:fragment(store, "web:hameln:1", "2", "p1"), nil, "no record")
+        t.ok(exists(ok_rec.path) and lib:fragment(store, "web:hameln:1", "1", "p1"), "the earlier fragment is intact")
+        store:close()
+        os.execute("rm -rf '" .. shm .. "'")
+    end)
+
     t.test("Library: a replaced fragment's files stay while pinned and go with the last pin", function()
         local store = account()
         local lib = Library.new{}
