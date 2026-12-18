@@ -33,16 +33,20 @@ function Controller:attached()
     return self.port.publication ~= nil and self.port.ui == self.ui
 end
 
+-- A new operation: opens requested by earlier ones and not yet handed to KOReader are void.
 function Controller:_begin()
     self.op_seq = self.op_seq + 1
-    local op = {id = self.op_seq, pub = self.port.publication}
+    ReaderPort.voidOpens()
+    local op = {id = self.op_seq, pub = self.port.publication, gen = self.port.generation}
     self.op, self.busy = op, true
     return op
 end
 
--- The operation still owns the reader: nothing newer started and its publication is still open here.
+-- The operation still owns the reader: nothing newer started, its publication is still open here, and
+-- the reader was not suspended, resumed or closed meanwhile.
 function Controller:_live(op)
-    return self.op == op and self:attached() and self.port.publication == op.pub
+    return self.op == op and self:attached() and self.port.publication == op.pub and self.port.generation == op.gen
+        and not self.port.suspended
 end
 
 function Controller:_end(op)

@@ -76,6 +76,7 @@ end
 
 -- Application data on a Linux filesystem (the profile may sit on a Windows mount).
 local DataStorage = require("datastorage")
+local lfs = require("libs/libkoreader-lfs")
 local data_root = (os.getenv("KOVELIA_DATA_TMP") or "/tmp") .. "/kovelia-reader-" .. os.time() .. "-" .. math.random(1e6)
 -- KOReader keeps its own caches and sidecars under the data directory as well.
 os.execute("mkdir -p '" .. data_root .. "/cache' '" .. data_root .. "/history' '" .. data_root .. "/settings' '" .. data_root .. "/docsettings'")
@@ -624,6 +625,69 @@ local scenario = function()
     reader_open(function()
         if ReaderUI.instance then ReaderUI.instance:switchDocument(guest_pub.path, true) else ReaderUI:showReader(guest_pub.path) end
     end, "guest reader again")
+
+    -- Review r4, opening. (a) Two requests for the same file with no reader open, then a sign-out
+    -- before KOReader's deferred openings run: neither opens, the file browser is not in an account
+    -- folder. (b) A kept publication of the previous account is refused outright. (c) KOReader's
+    -- metadata archive of a Kovelia file is neither offered nor deleted, also when the open is refused.
+    assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "sign-in for the same-path opens"))
+    local alice_two = assert(call(function(cb) app.reading:openChapter(book, "4", {}, cb) end, "alice chapter 4"))
+    local arc_dir = data_root .. "/arc"
+    os.execute("mkdir -p '" .. arc_dir .. "'")
+    G_reader_settings:saveSetting("document_metadata_arc_folder", arc_dir)
+    local arc_file = arc_dir .. "/" .. require("util").partialMD5(alice_two.path) .. ".lua"
+    local af = assert(io.open(arc_file, "w")); af:write("return {doc_props = {title = 'archived'}, metadata_arc = {}}\n"); af:close()
+    local shown_boxes = 0
+    local show_before_arc = UIManager.show
+    UIManager.show = function(um, w, ...)
+        if w and w.ok_callback and w.cancel_callback then shown_boxes = shown_boxes + 1 end
+        return show_before_arc(um, w, ...)
+    end
+    ReaderUI.instance:onClose()
+    sleep(0.2)
+    assert(ReaderUI.instance == nil, "no reader open")
+    ReaderPort.open(alice_two, {chapter_id = "4", user = true, context = book})
+    ReaderPort.open(alice_two, {chapter_id = "4", user = true, context = book})
+    app.session:logout()
+    sleep(1)
+    assert(current_file() ~= alice_two.path, "neither request opened the previous account's file")
+    local FileManager = require("apps/filemanager/filemanager")
+    local fm_path = FileManager.instance and FileManager.instance.file_chooser.path or ""
+    assert(not fm_path:find("/accounts/", 1, true), "file browser outside the accounts: " .. fm_path)
+    assert(ReaderPort.open(alice_two, {chapter_id = "4"}) == nil, "a kept publication of the previous account is refused")
+    assert(shown_boxes == 0 and lfs.attributes(arc_file, "mode") == "file" and rawget(ReaderUI, "arc_settings_data") == nil,
+        "the archive is not offered, not deleted, not applied")
+    UIManager.show = show_before_arc
+    G_reader_settings:delSetting("document_metadata_arc_folder")
+    local guest_again = assert(call(function(cb) app.reading:openChapter(book, "3", {}, cb) end, "guest chapter 3 again"))
+    reader_open(function() ReaderUI:showReader(guest_again.path) end, "guest reader after the refused opens")
+
+    -- (d) An open requested just before a new operation starts in the same tick is not handed over:
+    -- the newer operation's chapter is shown. (e) A same-file jump leaves nothing behind that refuses
+    -- a later open of that file from KOReader's history.
+    -- The newer operation fetches its chapter (not stored, the answer delayed): the older open is due
+    -- first and must not take the reader away from it.
+    local older = assert(call(function(cb) app.reading:openChapter(book, "5", {}, cb) end, "chapter 5"))
+    local bilingual = assert(app.reading:profile(book, nil, {mode = "zh_ja", translators = translators}))
+    local store_now = app:account()
+    for _, pub in ipairs(store_now:listPublications(book.ref.key, bilingual.key)) do
+        os.remove(pub.path); store_now:removePublication(pub.pub_id)
+    end
+    assert(store_now:deleteFragments(book.ref.key, bilingual.key))
+    ctl{op = "delay", prefix = "/api/novel/hameln/100/chapter/1", seconds = 0.8, times = 1}
+    reader_open(function()
+        ReaderPort.open(older, {chapter_id = "5", user = true, context = book})
+        controller():openChapter(book, "1", nil, {profile = bilingual})
+    end, "newer operation wins")
+    sleep(0.5)
+    ctl{op = "reset"}
+    assert(p:position().chapter_id == "1", "the newer operation's chapter: " .. tostring(p:position().chapter_id))
+    local newer = p.publication
+    ReaderPort.open(newer, {chapter_id = "1", user = true, context = book})
+    sleep(0.3)
+    reader_open(function() ReaderUI.instance:switchDocument(guest_again.path, true) end, "away")
+    reader_open(function() ReaderUI.instance:switchDocument(newer.path, true) end, "back from history")
+    assert(current_file() == newer.path, "the history open is not refused")
 
     -- P1-2: a chapter entered just before a sign-in that then fails: its checkpoint, refused while the
     -- sign-in ran, is written once the guest stays.

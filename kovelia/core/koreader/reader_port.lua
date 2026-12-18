@@ -20,37 +20,79 @@ ReaderPort.CACHE_SIZE = 64
 local pending_open = {}
 local pending_seq = 0
 -- Requests belong to the account they were made in and only the latest one may switch the document.
--- `requested` follows a request into KOReader's own deferred opening (showReader schedules
--- doShowReader on a later tick): the guard there refuses a request that became void meanwhile.
+-- A request handed to KOReader (switchDocument/showReader) reaches the actual opening on a later tick
+-- (showReaderCoroutine schedules doShowReader): each handed request carries its own token through
+-- that path, queued per file in the order KOReader schedules them, and the opening refuses a token of
+-- an account that is no longer current. KOReader's metadata-archive restore prompt is not used for
+-- Kovelia files: it would run (and delete the archive) before the request could be checked.
 local account_epoch = 0
 local latest_open = 0
-local requested = {}
+local handing = nil
+local in_show = nil
+local skip_archive = 0
+local queued = {}
 
-local function request_valid(req) return req.id == latest_open and req.epoch == account_epoch end
+local function token_valid(t) return t.epoch == account_epoch end
 
--- Installed once: KOReader's actual document opening refuses a void Kovelia request (any other file
--- passes untouched). The reader that was closed for it is replaced by the file browser.
+-- The file browser at KOReader's home folder (never an account's private directory).
+local function safe_browser()
+    local settings = rawget(_G, "G_reader_settings")
+    local home = settings and settings:readSetting("home_dir") or require("device").home_dir
+        or require("datastorage"):getDataDir()
+    local FileManager = require("apps/filemanager/filemanager")
+    if FileManager.instance then FileManager.instance.file_chooser:changeToPath(home) else FileManager:showFiles(home) end
+end
+
+local function refuse(file, t)
+    if pending_open[file] and pending_open[file].id == t.id then pending_open[file] = nil end
+    if not require("apps/reader/readerui").instance then safe_browser() end
+end
+
+-- Installed once; files without a Kovelia token pass untouched.
 local function guard_opening()
     local ReaderUI = require("apps/reader/readerui")
     if rawget(ReaderUI, "__kovelia_open_guard") then return end
     rawset(ReaderUI, "__kovelia_open_guard", true)
-    local inner = ReaderUI.doShowReader
+    local DocSettings = require("docsettings")
+    local arc = DocSettings.getSettingsArcFile
+    DocSettings.getSettingsArcFile = function(...)
+        if skip_archive > 0 then return nil end
+        return arc(...)
+    end
+    local show, co, open = ReaderUI.showReader, ReaderUI.showReaderCoroutine, ReaderUI.doShowReader
+    ReaderUI.showReader = function(ui, file, ...)
+        local t = handing and handing.path == file and handing or nil
+        handing = nil
+        if not t then return show(ui, file, ...) end
+        if not token_valid(t) then return refuse(file, t) end
+        local outer = in_show
+        in_show, skip_archive = t, skip_archive + 1
+        local ok, e = pcall(show, ui, file, ...)
+        in_show, skip_archive = outer, skip_archive - 1
+        if not ok then error(e, 0) end
+    end
+    ReaderUI.showReaderCoroutine = function(ui, file, ...)
+        local q = queued[file] or {}
+        queued[file] = q
+        q[#q + 1] = in_show and in_show.path == file and in_show or false
+        return co(ui, file, ...)
+    end
     ReaderUI.doShowReader = function(ui, file, ...)
-        local req = requested[file]
-        if req then
-            requested[file] = nil
-            if not request_valid(req) then
-                if pending_open[file] and pending_open[file].id == req.id then pending_open[file] = nil end
-                if not ReaderUI.instance then ui:showFileManager() end
-                return
-            end
-        end
-        return inner(ui, file, ...)
+        local q = queued[file]
+        local t = q and table.remove(q, 1)
+        if q and #q == 0 then queued[file] = nil end
+        if t and not token_valid(t) then return refuse(file, t) end
+        return open(ui, file, ...)
     end
 end
 
--- A user navigation (a jump inside the open file), suspend: earlier requests to open another file are void.
+-- A user navigation (a jump inside the open file, a new operation), suspend: requests not yet handed
+-- to KOReader are void.
 function ReaderPort.voidOpens() latest_open = -1 end
+
+-- fn() -> the current account's store: ReaderPort.open refuses a publication of another account.
+local current_store
+function ReaderPort.setAccount(fn) current_store = fn end
 
 local function ui_manager() return require("ui/uimanager") end
 
@@ -105,11 +147,15 @@ end
 -- Returns the request id.
 function ReaderPort.open(pub, target)
     target = target or {}
+    local store = current_store and current_store()
+    if current_store and (not store or type(pub.path) ~= "string" or pub.path:sub(1, #store.root + 1) ~= store.root .. "/") then
+        return nil
+    end
     guard_opening()
     pending_seq = pending_seq + 1
     local id, epoch = pending_seq, account_epoch
     latest_open = id
-    requested[pub.path] = {id = id, epoch = epoch}
+    local token = {id = id, epoch = epoch, path = pub.path}
     pending_open[pub.path] = {id = id, chapter_id = target.chapter_id, at_end = target.at_end, at_start = target.at_start,
         user = target.user, context = target.context, pub = pub}
     local function drop()
@@ -135,11 +181,16 @@ function ReaderPort.open(pub, target)
         -- Deferred so a page-turn event chain is never torn down underneath itself.
         ui_manager():nextTick(function()
             if not still_wanted() then return drop() end
+            handing = token
             local ok = pcall(current.switchDocument, current, pub.path, true)
+            handing = nil
             if not ok then drop() end
         end)
     else
-        ReaderUI:showReader(pub.path)
+        handing = token
+        local ok = pcall(ReaderUI.showReader, ReaderUI, pub.path)
+        handing = nil
+        if not ok then drop() end
     end
     return id
 end
@@ -155,7 +206,11 @@ function ReaderPort.onAccountChanged()
     pending_open = {}
 end
 
-function ReaderPort.isRequested(path) return requested[path] ~= nil end
+-- Handed to KOReader and not opened yet.
+function ReaderPort.isRequested(path)
+    for _, t in ipairs(queued[path] or {}) do if t then return true end end
+    return false
+end
 
 function ReaderPort:_cancel()
     for _, name in ipairs({"capture_timer", "stall_timer", "chapter_timer"}) do
