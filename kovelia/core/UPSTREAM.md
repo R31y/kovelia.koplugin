@@ -53,3 +53,4 @@ core 以复制加参数化的方式取自 ESJReader v2（`E:/aigent/esjzone.kopl
 - Stage 4 审查修复：`worker/bus.lua` 新增 `promote(job_id)`，把已提交的后台任务改按前台节奏取结果（前台打开与进行中的预取合并时使用）。
 - Stage 4 审查修复：Worker 在 `bye`（idle、heap_recycle、rss_recycle）中报告收到的请求帧数 `requests_received`，入站缓冲还有半帧时不做退出判断；Bus 按本 epoch 的发送序号把 Worker 没收到的请求以原 job id 转交新 Worker（`_sendReq`、`_takeUnreceived`），不再结算为 `WORKER_RESTARTED`。
 - Stage 4 审查修复：`infra/image_probe.lua` 对 WebP 另设 8 Mi 像素上限（RGBA 与 BB8 同时驻留，32 + 8 MiB）；`worker/posix_ipc.lua` 新增 `readHwmKb`，Worker 的 `bye` 带 `hwm_kb`，供 P6 统计每个 Worker 的峰值。
+- `worker/posix_ipc.lua`（Stage 4 审查第 5 轮）：`PosixIpc.poll` 接受 `-1` 表示无时限等待；Worker 回收时等待 `bye` 写出改为只等管道事件，不再每 200 ms 轮询，等待中的唤醒计入 `poll_wakeups`；`worker/entry.lua` 增加仅测试模式生效的 `test_bye_pad_bytes`；`worker/bus.lua` 转交重发期间任务留在 `_handoff`，发送后再核对取消与关闭。

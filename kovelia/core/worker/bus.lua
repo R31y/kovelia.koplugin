@@ -712,14 +712,34 @@ function Bus:_takeUnreceived(bye, epoch)
                     local started, se = self:_ensureStarted()
                     if not owned() then err = false elseif not started then err = se else err = check() end
                 end
-                if err ~= false then
-                    self._handoff[item.id] = nil
-                    if err == nil then
-                        local ok, e = self:_sendReq(item.id, job)
-                        if not ok then err = e end
+                if err == nil then
+                    -- Still in _handoff while it is sent: a cancel, lane cancel or shutdown run by the
+                    -- callbacks of a failed send finds it there.
+                    local ok, e = self:_sendReq(item.id, job)
+                    if not owned() then
+                        -- Cancelled meanwhile: a job registered by the send is cancelled like any other,
+                        -- and nobody is called back.
+                        if ok and self._jobs[item.id] == job then self:cancel(item.id) end
+                        err = false
+                    else
+                        self._handoff[item.id] = nil
+                        if ok then
+                            -- Shut down or moved to another session while it was sent: settled with that.
+                            local late = self:_stale(job.gen, job.shutdown_seq)
+                            if late and self._jobs[item.id] == job then
+                                self._jobs[item.id] = nil
+                                self._in_flight = math.max(0, self._in_flight - 1)
+                                self._cancelled_acks[item.id] = true
+                                err = late
+                            end
+                        else
+                            err = e
+                        end
                     end
-                    if err and job.on_done then pcall(job.on_done, nil, err, {}) end
+                elseif err ~= false then
+                    self._handoff[item.id] = nil
                 end
+                if err and job.on_done then pcall(job.on_done, nil, err, {}) end
             end
         end
     end}

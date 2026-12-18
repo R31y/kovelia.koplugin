@@ -369,6 +369,106 @@ scenario = function()
     results.recycle_handoff = {moved = moved, requests_received = bye.requests_received}
     print(string.format("PASS worker: memory recycle (%s) with %d requests in the pipe, all moved and settled once", bye.reason, moved))
     recycle_bus:shutdown()
+
+    -- Review r5 P1-8: callbacks run while a handed-off request is being sent again (as on a failed send)
+    -- cancel it and another one, or shut the bus down. A cancelled request is never called back and is
+    -- not left registered; after a shutdown every request is settled exactly once, none as success.
+    for _, mode in ipairs({"cancel", "shutdown"}) do
+        local hb = Bus.new{plugin_root = root, staging_dir = staging, idle_timeout_s = 30,
+            bootstrap_module = "spec.helpers.stage2_bootstrap", task_lanes = LANES,
+            worker_options = {test_origin = "http://127.0.0.1:" .. port, heap_margin_kb = 256, test_recycle_pause_ms = 2000},
+            config = {test_mode = true}}
+        bus = hb
+        assert(await("ping", {}))
+        local ids, got, hog_done = {}, {}, false
+        local real_send = hb._sendReq
+        local injected = false
+        hb._sendReq = function(self_, job_id, job)
+            if not injected and job_id == ids[1] and (job.resubmits or 0) >= 1 then
+                injected = true
+                if mode == "cancel" then
+                    self_:cancel(ids[1])
+                    self_:cancel(ids[2])
+                else
+                    self_:shutdown()
+                end
+            end
+            return real_send(self_, job_id, job)
+        end
+        hb:submit("hog", {seconds = 0.3}, nil, function(v)
+            hog_done = v ~= nil
+            for i = 1, 3 do
+                ids[i] = hb:submit("echo", {value = string.rep(tostring(i), 40000)}, nil, function(ev, ee)
+                    got[i] = got[i] or {}
+                    got[i][#got[i] + 1] = ev ~= nil and "ok" or (ee and ee.code or "?")
+                end)
+            end
+        end)
+        wait_until(function() return hog_done and injected end, 30, mode .. ": a hand-off resend")
+        sleep(2)
+        if mode == "cancel" then
+            assert(got[1] == nil and got[2] == nil, "cancelled requests are not called back")
+            assert(got[3] and #got[3] == 1 and got[3][1] == "ok", "the other request completes once")
+            assert(hb._jobs[ids[1]] == nil and hb._handoff[ids[1]] == nil, "nothing left of the cancelled request")
+        else
+            for i = 1, 3 do
+                assert(got[i] and #got[i] == 1 and got[i][1] ~= "ok", string.format("request %d settled once after the shutdown: %s", i,
+                    got[i] and table.concat(got[i], ",") or "never"))
+            end
+        end
+        hb:shutdown()
+    end
+    print("PASS worker: hand-off resend with a cancel or shutdown run meanwhile")
+
+    -- Review r5 P2-2: a recycling worker whose bye sits behind results the parent is not reading (the
+    -- parent asleep) waits on the pipe only: no periodic wake-ups; once the parent reads again every
+    -- request is settled once.
+    do
+        local bb = Bus.new{plugin_root = root, staging_dir = staging, idle_timeout_s = 30,
+            bootstrap_module = "spec.helpers.stage2_bootstrap", task_lanes = LANES,
+            worker_options = {test_origin = "http://127.0.0.1:" .. port, heap_margin_kb = 256, test_bye_pad_bytes = 60000},
+            config = {test_mode = true}}
+        bus = bb
+        local wpid = assert(await("ping", {})).pid
+        local function switches()
+            local f = io.open("/proc/" .. wpid .. "/status", "rb")
+            if not f then return nil end
+            local text = f:read("*a"); f:close()
+            return tonumber(text:match("voluntary_ctxt_switches:%s*(%d+)"))
+        end
+        -- The parent stops reading (no poll timer).
+        local real_schedule = bb._schedulePoll
+        bb:_stopTimer()
+        bb._schedulePoll = function() end
+        local settled = {}
+        bb:submit("hog", {seconds = 0.2}, nil, function(v, e) settled.hog = (settled.hog or 0) + 1; settled.hog_ok = v ~= nil and not e end)
+        -- One unread 40 KB result in the pipe; the padded bye does not fit behind it.
+        for i = 1, 1 do
+            bb:submit("echo", {value = string.rep(tostring(i), 40000)}, nil, function(v, e)
+                settled[i] = (settled[i] or 0) + 1
+                settled["ok" .. i] = v ~= nil and not e
+            end)
+        end
+        socket.sleep(1.5)
+        local s0 = switches()
+        socket.sleep(2)
+        local s1 = switches()
+        assert(s0 and s1, "the worker is waiting (still alive)")
+        assert(s1 - s0 <= 2, "no periodic wake-ups while the parent does not read: " .. (s1 - s0))
+        bb._schedulePoll = real_schedule
+        bb:_schedulePoll(true)
+        wait_until(function() return settled.hog and settled[1] end, 30, "settled after reading again")
+        sleep(0.5)
+        assert(settled.hog == 1 and settled.hog_ok, "hog once")
+        assert(settled[1] == 1, "the request settled once")
+        local padded_bye = bb:lastBye()
+        assert(padded_bye and (padded_bye.reason == "heap_recycle" or padded_bye.reason == "rss_recycle"),
+            "the measured worker was recycling: " .. tostring(padded_bye and padded_bye.reason))
+        assert(assert(await("ping", {})).pid ~= wpid, "a new worker after it")
+        results.recycle_backpressure_switches = s1 - s0
+        bb:shutdown()
+        print(string.format("PASS worker: recycle behind unread results waits on the pipe (%d wake-ups in 2 s)", s1 - s0))
+    end
     bus = main_bus
     print(string.format("PASS P7: foreground %.1f Hz (worker %.1f/s), background download %.1f Hz (worker %.1f/s), "
         .. "suspended 0 callbacks (worker %d in %.0f s), idle %.0f s: 0 callbacks, worker %s wake-ups",

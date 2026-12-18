@@ -226,7 +226,8 @@ function PosixIpc.poll(entries, timeout_ms)
         fds[i - 1].events = entries[i].events
         fds[i - 1].revents = 0
     end
-    local rc = C.poll(fds, count, math.max(0, math.floor(timeout_ms or 0)))
+    -- -1 waits without a time limit (only an event ends it).
+    local rc = C.poll(fds, count, timeout_ms == -1 and -1 or math.max(0, math.floor(timeout_ms or 0)))
     if rc < 0 then
         local en = ffi.errno()
         if en == EINTR then return 0 end

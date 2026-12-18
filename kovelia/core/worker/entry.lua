@@ -90,12 +90,15 @@ end
 -- it is written completely or the parent is gone (EPIPE, hang-up, shutdown) — never exits with it
 -- unwritten, so the parent never mistakes the exit for a crash with requests unaccounted for.
 local flush_writer
+-- The wait is on the pipe alone (writable, or the parent's end closed): no periodic wake-up while the
+-- parent is not reading (asleep); each wake-up is counted like the main loop's.
 local function flush_bye()
     flush_writer()
     while writer:hasPending() and not shutdown_requested do
         local entry = {fd = FD_OUT, events = PosixIpc.POLLOUT}
-        PosixIpc.poll({entry}, 200)
-        if bit.band(entry.revents or 0, PosixIpc.POLLHUP + PosixIpc.POLLERR) ~= 0 then return end
+        local rc = PosixIpc.poll({entry}, -1)
+        poll_wakeups = poll_wakeups + 1
+        if not rc or bit.band(entry.revents or 0, PosixIpc.POLLHUP + PosixIpc.POLLERR) ~= 0 then return end
         flush_writer()
     end
 end
@@ -483,6 +486,13 @@ local function recycle_pause()
     local ms = config.test_mode == true and tonumber(options.test_recycle_pause_ms) or nil
     if ms and ms > 0 then PosixIpc.poll({{fd = FD_OUT, events = 0}}, ms) end
 end
+-- Test mode only: padding that keeps an exit bye from fitting into a pipe still holding unread
+-- results, so a test can watch the wait for the parent to read.
+local function queue_bye(payload)
+    local pad = config.test_mode == true and tonumber(options.test_bye_pad_bytes) or nil
+    if pad and pad > 0 then payload.test_pad = string.rep("x", math.min(pad, 60000)) end
+    return queue_frame({kind = "bye", payload = payload})
+end
 queue_frame({kind = "hello", payload = {pid = PosixIpc.getpid(), rss_kb = PosixIpc.readRssKb(), anon_kb = heap_baseline_kb}})
 flush_writer()
 
@@ -499,22 +509,22 @@ while not shutdown_requested do
         local rss = PosixIpc.readRssKb()
         if rss and rss > rss_recycle_kb then
             recycle_pause()
-            queue_frame({kind = "bye", payload = {reason = "rss_recycle", rss_kb = rss, poll_wakeups = poll_wakeups,
-                requests_received = requests_received, hwm_kb = PosixIpc.readHwmKb()}})
+            queue_bye({reason = "rss_recycle", rss_kb = rss, poll_wakeups = poll_wakeups,
+                requests_received = requests_received, hwm_kb = PosixIpc.readHwmKb()})
             flush_bye()
             break
         end
         local anon = heap_baseline_kb and PosixIpc.readAnonKb()
         if anon and anon > heap_baseline_kb + heap_margin_kb then
             recycle_pause()
-            queue_frame({kind = "bye", payload = {reason = "heap_recycle", anon_kb = anon, baseline_kb = heap_baseline_kb,
-                poll_wakeups = poll_wakeups, requests_received = requests_received, hwm_kb = PosixIpc.readHwmKb()}})
+            queue_bye({reason = "heap_recycle", anon_kb = anon, baseline_kb = heap_baseline_kb,
+                poll_wakeups = poll_wakeups, requests_received = requests_received, hwm_kb = PosixIpc.readHwmKb()})
             flush_bye()
             break
         end
         if now - last_activity >= idle_timeout_s then
-            queue_frame({kind = "bye", payload = {reason = "idle", poll_wakeups = poll_wakeups,
-                requests_received = requests_received, hwm_kb = PosixIpc.readHwmKb()}})
+            queue_bye({reason = "idle", poll_wakeups = poll_wakeups,
+                requests_received = requests_received, hwm_kb = PosixIpc.readHwmKb()})
             flush_bye()
             break
         end
