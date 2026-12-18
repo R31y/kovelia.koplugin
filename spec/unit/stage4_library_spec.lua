@@ -183,6 +183,43 @@ return function(t)
         t.ok(exists(single.path), "the publication just added stays")
     end)
 
+    t.test("Library: a fragment whose deletion fails keeps the content file it shares with a deleted one", function()
+        local store = account()
+        local lib = Library.new{}
+        local function orphan(id)
+            return assert(lib:commitFragment(store, "web:hameln:1", {xhtml_path = staged("shared" .. id, "<p>same</p>"),
+                xhtml_sha256 = string.rep("5", 64), chapter_id = id, profile_key = "p1", content_revision = "r" .. id, bytes = 11,
+                title = id, complete = true, assets = {}}))
+        end
+        local f1, f2 = orphan("s1"), orphan("s2")
+        t.eq(f1.path, f2.path, "one content file for both")
+        -- A real constraint: the second record cannot be deleted.
+        local SQ3 = require("lua-ljsqlite3/init")
+        local c = SQ3.open(store.root .. "/account.sqlite3")
+        local stmt = c:prepare("CREATE TRIGGER kvl_keep_s2 BEFORE DELETE ON fragments WHEN OLD.chapter_id = 's2' "
+            .. "BEGIN SELECT RAISE(ABORT, 'test: kept'); END")
+        stmt:step(); stmt:close(); c:close()
+        t.eq(lib:collectFragments(store), 1, "one record deleted")
+        t.eq(lib:fragment(store, "web:hameln:1", "s1", "p1"), nil)
+        t.ok(lib:fragment(store, "web:hameln:1", "s2", "p1") and exists(f2.path), "the remaining record keeps its file")
+    end)
+
+    t.test("Library: a retired file that cannot be removed now is removed by the next maintenance", function()
+        local store = account()
+        local lib = Library.new{}
+        now = 8001; local r1 = assert(lib:commitPublication(store, meta("left"), staged("l1"), "sha-l1", 100))
+        now = 8002; assert(lib:commitPublication(store, meta("left"), staged("l2"), "sha-l2", 100))
+        -- Something the removal cannot take now: a non-empty directory in the file's place.
+        os.remove(r1.path)
+        lfs.mkdir(r1.path)
+        write(r1.path .. "/busy", "x")
+        now = 8003; assert(lib:commitPublication(store, meta("left"), staged("l3"), "sha-l3", 100))
+        t.ok(store:getPublication(r1.pub_id) == nil and lfs.attributes(r1.path, "mode") == "directory", "record gone, the path left")
+        os.remove(r1.path .. "/busy")
+        now = 8004; assert(lib:commitPublication(store, meta("other"), staged("o1"), "sha-o1", 100))
+        t.ok(lfs.attributes(r1.path, "mode") == nil, "removed by the next maintenance")
+    end)
+
     t.test("Library: a staged file on another filesystem is copied; a failed copy leaves no file or record", function()
         -- The staged file is on the test directory's filesystem, the account on tmpfs: rename fails
         -- (EXDEV) and the copy path runs.

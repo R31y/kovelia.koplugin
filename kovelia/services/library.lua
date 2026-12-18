@@ -31,7 +31,7 @@ function Library.new(opts)
     opts = opts or {}
     return setmetatable({lfs = filesystem(), is_protected = opts.is_protected or Library.hasSidecar,
         prefetch_budget = opts.prefetch_budget or Library.PREFETCH_BUDGET, active = opts.active, pins = {},
-        orphans = {}}, Library)
+        orphans = {}, leftover = {}, retire_retry = {}}, Library)
 end
 
 local function fkey(book_key, chapter_id, profile_key) return book_key .. "\0" .. chapter_id .. "\0" .. profile_key end
@@ -121,17 +121,48 @@ function Library:commitFragment(store, book_key, res)
     return rec
 end
 
--- Removes the files of `paths` (a set) that no stored fragment refers to.
+-- A file to remove. One that cannot be removed now stays listed and is tried again by maintenance.
+function Library:_unlink(store, path)
+    if os.remove(path) or self.lfs.attributes(path, "mode") == nil then
+        self.leftover[path] = nil
+        return true
+    end
+    self.leftover[path] = store
+    return false
+end
+
+-- Removes the files of `paths` (a set) that no stored fragment refers to. false when the fragments
+-- cannot be read (nothing is removed then).
 function Library:_removeUnreferenced(store, paths)
     local fragments = store:allFragments()
-    if not fragments then return end
+    if not fragments then return false end
     for _, f in ipairs(fragments) do
         paths[f.path] = nil
         for _, a in ipairs(f.assets) do paths[a.path] = nil end
     end
     for path in pairs(paths) do
         -- A pinned file goes when its last pin is released (unpinFiles checks it again then).
-        if self.pins[path] then self.orphans[path] = store else os.remove(path) end
+        if self.pins[path] then self.orphans[path] = store else self:_unlink(store, path) end
+    end
+    return true
+end
+
+-- Retirements and removals that failed before: tried again (a store of another account is left to
+-- its own maintenance).
+function Library:_maintain(store)
+    local retry = self.retire_retry
+    self.retire_retry = {}
+    for _, item in ipairs(retry) do
+        if item.store == store then self:_retire(store, item.pub) else self.retire_retry[#self.retire_retry + 1] = item end
+    end
+    local files = {}
+    for path, s in pairs(self.leftover) do if s == store then files[path] = true end end
+    if next(files) then
+        -- Content files go only while no fragment refers to them; publication files are no record's.
+        local pubs = store:allPublications()
+        if not pubs then return end
+        for _, pub in ipairs(pubs) do files[pub.path] = nil end
+        self:_removeUnreferenced(store, files)
     end
 end
 
@@ -156,19 +187,29 @@ function Library:commitPublication(store, meta, staged, sha256, bytes)
         bytes = bytes, title = meta.title, chapters = meta.chapters, pinned = meta.pinned}, Library.KEEP_REVISIONS)
     if not res then
         if created then os.remove(path) end
+        -- Fragments committed for it are orphans now: they count toward the budget like any.
+        self:evictPrefetch(store)
         return nil, e
     end
     for _, old in ipairs(res.stale) do self:_retire(store, old) end
+    self:_maintain(store)
     if not meta.pinned then self:evictPrefetch(store, path) end
     return store:getPublication(pub_id)
 end
 
 -- The record goes first: a failed removal leaves file and record as they were (never a record without
 -- its file).
+-- A retirement the database refused stays listed for maintenance; so does a file that cannot be
+-- removed.
 function Library:_retire(store, pub)
-    if self.is_protected(pub.path) then return store:archivePublication(pub.pub_id) end
-    local ok, e = store:removePublication(pub.pub_id)
-    if ok then os.remove(pub.path) end
+    local ok, e
+    if self.is_protected(pub.path) then
+        ok, e = store:archivePublication(pub.pub_id)
+    else
+        ok, e = store:removePublication(pub.pub_id)
+        if ok then self:_unlink(store, pub.path) end
+    end
+    if not ok then self.retire_retry[#self.retire_retry + 1] = {store = store, pub = pub} end
     return ok, e
 end
 
@@ -237,6 +278,7 @@ end
 -- Least recently read unpinned publications go until the budget holds; `keep` (just added) and
 -- protected files stay. One snapshot, updated per removal; fragments are collected once afterwards.
 function Library:evictPrefetch(store, keep)
+    self:_maintain(store)
     local snap = self:_prefetchSnapshot(store)
     if not snap or snap.total <= self.prefetch_budget then return end
     if snap.orphans then
@@ -249,7 +291,7 @@ function Library:evictPrefetch(store, keep)
     for _, p in ipairs(store:prefetchPublications() or {}) do
         if snap.total <= self.prefetch_budget then break end
         if not p.archived and p.path ~= keep and not self.is_protected(p.path) and store:removePublication(p.pub_id) then
-            os.remove(p.path)
+            self:_unlink(store, p.path)
             snap.remove(p)
             removed = true
         end
@@ -269,9 +311,9 @@ function Library:unpinFiles(paths)
         local n = (self.pins[path] or 0) - 1
         self.pins[path] = n > 0 and n or nil
         local store = n <= 0 and self.orphans[path]
-        if store then
-            self.orphans[path] = nil
-            self:_removeUnreferenced(store, {[path] = true})
+        -- Listed until the check could be made.
+        if store and self:_removeUnreferenced(store, {[path] = true}) and not self.pins[path] then
+            if self.orphans[path] == store then self.orphans[path] = nil end
         end
     end
 end
@@ -310,13 +352,19 @@ function Library:collectFragments(store)
             drop[#drop + 1] = f
         end
     end
+    -- Records first; files only after every deletion, and only those no remaining record refers to
+    -- (a record whose deletion failed keeps its shared files).
+    local candidates, deleted = {}, 0
     for _, f in ipairs(drop) do
         if store:deleteFragment(f.book_key, f.chapter_id, f.profile_key) then
-            if not keep_files[f.path] then os.remove(f.path) end
-            for _, a in ipairs(f.assets) do if not keep_files[a.path] then os.remove(a.path) end end
+            deleted = deleted + 1
+            for _, path in ipairs(Library.filesOf(f)) do
+                if not keep_files[path] then candidates[path] = true end
+            end
         end
     end
-    return #drop
+    if next(candidates) then self:_removeUnreferenced(store, candidates) end
+    return deleted
 end
 
 -- Publication to open for a chapter under a profile: a pinned download first, then the newest
