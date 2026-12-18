@@ -872,6 +872,63 @@ local scenario = function()
         wait_until(function() return server_history("alice", "hameln/100") ~= nil end, 15, "progress reached the site")
         assert(tostring(server_history("alice", "hameln/100")):find(dwell_target, 1, true), "the website progress is the dwelt chapter: "
             .. tostring(server_history("alice", "hameln/100")))
+
+        -- (i2) Review r5 P1-2. A move after the refused snapshot survives the settlement: the book closed
+        -- right after it records the newer position. A settlement that cannot write (a real SQLite
+        -- trigger on the progress table) keeps its duty; the next checkpoint writes the chapter entry
+        -- first, then its own position.
+        local SQ3 = require("lua-ljsqlite3/init")
+        local function on_db(sql)
+            local c = SQ3.open(app:accountPath(app.session:accountKey()))
+            local stmt = c:prepare(sql)
+            stmt:step()
+            stmt:close()
+            c:close()
+        end
+        local function dwell_in(id, before_sign_in)
+            local pub = assert(call(function(cb) app.reading:openChapter(book, id, {}, cb) end, "chapter " .. id))
+            reader_open(function()
+                if ReaderUI.instance then ReaderUI.instance:switchDocument(pub.path, true) else ReaderUI:showReader(pub.path) end
+            end, "reader at " .. id)
+            ReaderPort.open(pub, {chapter_id = id, user = true, context = book})
+            wait_until(function() local pos = p.ready and p:position(); return pos and pos.chapter_id == id end, 20, "at " .. id)
+            ctl{op = "delay", prefix = "/api/v1/auth/login", seconds = 3, times = 1}
+            if before_sign_in then before_sign_in() end
+            local sign_in_end
+            app.session:login("alice", "pw-a", function(ok, e) sign_in_end = ok or (e and e.code) end)
+            sleep(ReaderPort.CHAPTER_DWELL + 0.6)
+            return function() return sign_in_end end
+        end
+        local moved_target = dwell_target == "4" and "5" or "4"
+        local settled_a = dwell_in(moved_target)
+        local x_snap = ReaderUI.instance.document:getXPointer()
+        ReaderUI.instance.rolling:onGotoViewRel(1)
+        sleep(0.4)
+        local y_moved = ReaderUI.instance.document:getXPointer()
+        assert(y_moved ~= x_snap, "moved after the snapshot")
+        wait_until(function() return settled_a() ~= nil end, 20, "sign-in after the move")
+        sleep(0.2)
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+        local closed_moved = dwell_store:getProgress(book.ref.key)
+        assert(closed_moved and closed_moved.position.xpointer == y_moved, "the newer position is recorded at close")
+        local failing_target = moved_target == "4" and "5" or "4"
+        -- The refusal during the sign-in does not touch the database; the settlement's writes then fail.
+        local settled_b = dwell_in(failing_target, function()
+            on_db("CREATE TRIGGER kvl_p12_u BEFORE UPDATE ON progress BEGIN SELECT RAISE(ABORT, 'test: busy'); END")
+            on_db("CREATE TRIGGER kvl_p12_i BEFORE INSERT ON progress BEGIN SELECT RAISE(ABORT, 'test: busy'); END")
+        end)
+        wait_until(function() return settled_b() ~= nil end, 20, "sign-in with failing writes")
+        sleep(0.3)
+        assert(p._deferred and p._deferred.chapter, "the chapter entry stays due after a failed settlement")
+        assert(dwell_store:getProgress(book.ref.key).chapter_id ~= failing_target, "nothing written yet")
+        on_db("DROP TRIGGER kvl_p12_u")
+        on_db("DROP TRIGGER kvl_p12_i")
+        ReaderUI.instance:onClose()
+        sleep(0.3)
+        assert(dwell_store:getProgress(book.ref.key).chapter_id == failing_target and not p._deferred, "written by the next checkpoint")
+        wait_until(function() return tostring(server_history("alice", "hameln/100")):find(failing_target, 1, true) end, 15,
+            "the website progress of the chapter entry")
         app.session:logout()
         local guest_back = assert(call(function(cb) app.reading:openChapter(book, "3", {}, cb) end, "guest chapter 3 back"))
         reader_open(function() ReaderUI:showReader(guest_back.path) end, "guest reader after the dwell checks")

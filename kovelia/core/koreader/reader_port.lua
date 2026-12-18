@@ -400,13 +400,24 @@ function ReaderPort:_write(kind, entered)
     if self.store() ~= self.attached_store then return false end
     local position = self:position()
     if not position then return false end
+    -- A chapter entry left from an earlier refusal goes first (its website intent), so the newer
+    -- position written now is the one that stays.
+    local d0 = self._deferred
+    if d0 and d0.chapter and d0.store == self.attached_store then
+        if self.on_checkpoint(d0.pub, d0.chapter.position, "chapter", true) then d0.chapter = nil end
+    end
     local t0 = monotonic()
     local ok, e = self.on_checkpoint(self.publication, position, kind, entered == true)
     self.stats.checkpoints = self.stats.checkpoints + 1
     self.stats.last_ms = (monotonic() - t0) * 1000
     if ok then
         self.checkpoint:written(self.clock(), kind)
-        self._deferred = nil
+        -- A newer position supersedes a deferred one; a chapter entry not yet written stays due.
+        local d = self._deferred
+        if d then
+            d.latest = nil
+            if not d.chapter then self._deferred = nil end
+        end
     elseif e and e.code == "VERIFYING" then
         -- A sign-in is in progress. Kept as it was refused (position, publication, account) for when the
         -- sign-in ends on this account: the latest position, and apart from it a chapter entry (its
@@ -416,7 +427,7 @@ function ReaderPort:_write(kind, entered)
             d = {pub = self.publication, store = self.attached_store}
             self._deferred = d
         end
-        local snapshot = {kind = kind, position = position}
+        local snapshot = {kind = kind, position = position, move_seq = self.move_seq or 0}
         if kind == "chapter" and entered == true then d.chapter = snapshot end
         d.latest = snapshot
     end
@@ -424,14 +435,38 @@ function ReaderPort:_write(kind, entered)
 end
 
 -- The sign-in ended and this account is still current (it failed, or signed in to the same account):
--- the checkpoints refused meanwhile are written as they were, also when the book was closed since.
+-- the checkpoints refused meanwhile are written as they were, also when the book was closed since. The
+-- chapter entry (with its website intent) and the latest position are confirmed one by one: what fails
+-- stays for the next settlement. The open book counts as written only when both were and it has not
+-- moved since the latest snapshot (a newer position stays due).
 function ReaderPort:loginSettled()
     local d = self._deferred
+    if not d or self.store() ~= d.store or not self.on_checkpoint then
+        if d and self.store() ~= d.store then self._deferred = nil end
+        return
+    end
     self._deferred = nil
-    if not d or self.store() ~= d.store or not self.on_checkpoint then return end
-    if d.chapter then self.on_checkpoint(d.pub, d.chapter.position, "chapter", true) end
-    if d.latest and d.latest ~= d.chapter then self.on_checkpoint(d.pub, d.latest.position, d.latest.kind, false) end
-    if self.publication == d.pub and self.ready then self.checkpoint:written(self.clock(), d.latest.kind) end
+    local left
+    if d.chapter then
+        local ok = self.on_checkpoint(d.pub, d.chapter.position, "chapter", true)
+        if not ok then left = {pub = d.pub, store = d.store, chapter = d.chapter} end
+    end
+    if d.latest and d.latest ~= d.chapter then
+        local ok = self.on_checkpoint(d.pub, d.latest.position, d.latest.kind, false)
+        if not ok then
+            left = left or {pub = d.pub, store = d.store}
+            left.latest = d.latest
+        end
+    elseif left then
+        left.latest = d.latest
+    end
+    if left then
+        self._deferred = left
+        return
+    end
+    if self.publication == d.pub and self.ready and d.latest and d.latest.move_seq == (self.move_seq or 0) then
+        self.checkpoint:written(self.clock(), d.latest.kind)
+    end
 end
 
 function ReaderPort:_armStall()
@@ -473,7 +508,7 @@ function ReaderPort:moved(ui)
         if gen ~= self.generation or not ui.document then return end
         local xp = self:_xpointer(ui)
         if not xp or xp == self.last_xpointer then return end
-        self.last_xpointer = xp
+        self.last_xpointer, self.move_seq = xp, (self.move_seq or 0) + 1
         self.checkpoint:moved(self.clock())
         self:_armStall()
         local index = self:_chapterIndex(ui, xp)
@@ -492,7 +527,7 @@ function ReaderPort:_settle()
     local ui = self.ui
     local xp = ui and ui.document and self:_xpointer(ui)
     if not xp or xp == self.last_xpointer then return false end
-    self.last_xpointer = xp
+    self.last_xpointer, self.move_seq = xp, (self.move_seq or 0) + 1
     self.checkpoint:moved(self.clock())
     local index = self:_chapterIndex(ui, xp)
     if index and index ~= self.current_index then
