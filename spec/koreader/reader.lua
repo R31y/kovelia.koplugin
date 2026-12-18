@@ -788,6 +788,64 @@ local scenario = function()
         wait_until(function() return renewed ~= nil end, 20, "renewal after the replaced sign-in")
         assert(renewed == true and not app.session:isExpired(), "alice renews as alice: " .. tostring(renewed))
 
+        -- (h2) Review r5 P0-3: callbacks run while a sign-in starts may sign out or sign in again; the
+        -- replaced sign-in then stops (no request, no state, nothing persisted). Checked: the session file,
+        -- the account partition, the worker's account and the requests the site saw.
+        local session_file = app.session.secrets:path("session")
+        -- The site logs a request when it answers: the delayed sign-in of (h) lands first.
+        sleep(1.2)
+        local function login_asks() return requests("/api/v1/auth/login") end
+        -- Sign-ins Kovelia dispatched, by user (passed through unchanged).
+        local dispatched = {}
+        local src = app.session.source.session
+        local real_login = src.login
+        src.login = function(self_, args, cb)
+            dispatched[#dispatched + 1] = args.username
+            return real_login(self_, args, cb)
+        end
+        -- 1. The replaced authentication's own callback signs out.
+        app.session:logout()
+        ctl{op = "delay", prefix = "/api/v1/auth/login", seconds = 1, times = 1}
+        local asks = login_asks()
+        local c_done
+        app.session:login("bob", "pw-b", function(_, e) if e and e.code == "ACCOUNT_CHANGED" then app.session:logout() end end)
+        sleep(0.3)
+        app.session:login("alice", "pw-a", function(ok, e) c_done = ok or (e and e.code) end)
+        sleep(2)
+        assert(c_done == "ACCOUNT_CHANGED", "the sign-in replaced by the sign-out stops: " .. tostring(c_done))
+        assert(app.session:accountKey() == "guest" and not app.session:isTransitioning(), "signed out")
+        assert(lfs.attributes(session_file, "mode") == nil, "no session file")
+        assert(app:account().root:find("/guest", 1, true), "the guest partition")
+        assert(bus._synced_account == "guest" and bus:sessionGeneration() >= app.session.generation, "the worker is the guest's")
+        assert(#dispatched == 1 and dispatched[1] == "bob" and login_asks() - asks == 1,
+            "only the replaced sign-in was sent: " .. table.concat(dispatched, ","))
+        -- 2. A renewal waiter settled by a new sign-in signs out; 3. one signs in to another account.
+        for _, case in ipairs({"logout", "login"}) do
+            assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "alice for the " .. case .. " waiter"))
+            ctl{op = "delay", prefix = "/api/v1/auth/refresh", seconds = 1, times = 1}
+            local inner_done, outer_done
+            app.session:refresh(function()
+                if case == "logout" then app.session:logout()
+                else app.session:login("alice", "pw-a", function(ok, e) inner_done = ok or (e and e.code) end) end
+            end)
+            asks, dispatched = login_asks(), {}
+            app.session:login("bob", "pw-b", function(ok, e) outer_done = ok or (e and e.code) end)
+            wait_until(function() return outer_done ~= nil and (case == "logout" or inner_done ~= nil) end, 20, case .. " waiter")
+            sleep(1.5)
+            assert(outer_done == "ACCOUNT_CHANGED", case .. ": the outer sign-in stops: " .. tostring(outer_done))
+            if case == "logout" then
+                assert(app.session:accountKey() == "guest" and lfs.attributes(session_file, "mode") == nil, "signed out by the waiter")
+                assert(#dispatched == 0 and login_asks() - asks == 0, "no sign-in request")
+            else
+                assert(inner_done == true and app.session:accountKey() == app:account():accountKey(), "the waiter's sign-in holds: " .. tostring(inner_done))
+                assert(app.session.state.username == "alice" and table.concat(dispatched, ",") == "alice" and login_asks() - asks == 1,
+                    "only the waiter's sign-in was sent: " .. table.concat(dispatched, ","))
+            end
+            app.session:logout()
+        end
+        src.login = real_login
+        assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "alice again for (i)"))
+
         -- (i) Checkpoints refused while a sign-in to the same account runs: a chapter entered and dwelt in,
         -- then the reader closed. Both are written when the sign-in ends (position and website progress).
         local dwell_store = app:account()

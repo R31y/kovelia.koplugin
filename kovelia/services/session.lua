@@ -104,26 +104,41 @@ function Session:_failWaiters(err)
     each(waiters, nil, err)
 end
 
+-- Every sign-in and sign-out is one transaction with its own number, taken before anything that can run
+-- other code (settling renewal waiters, moving the worker, settling the worker's jobs): a callback run
+-- there may sign out or sign in again, and the transaction it replaced stops at its next step (no
+-- request, no flag, no state, nothing persisted).
+local function changed_by_other() return Errors.new("ACCOUNT_CHANGED", "登录已被新的操作取代") end
+
 -- done(true) or done(nil, err). The account becomes usable only after an authenticated read with
 -- the new token succeeds.
 -- The phase flag is set before every generation change: callbacks settled by it (renewal waiters) see
 -- the sign-in in progress and start nothing.
 function Session:login(username, password, done)
+    self.auth_seq = (self.auth_seq or 0) + 1
+    local op = self.auth_seq
+    local function mine() return self.auth_seq == op end
     local replacing = self.authenticating or self.verifying
     self.authenticating = true
     self.verifying = false
     self:_bump()
+    if not mine() then return done(nil, changed_by_other()) end
     -- A sign-in still in progress is abandoned: the worker goes back to the current account under a new
     -- generation, so cookies an authentication of the abandoned one installed are replaced and its late
     -- answer cannot install any.
-    if replacing then self:_syncBus() end
+    if replacing then
+        self:_syncBus()
+        if not mine() then return done(nil, changed_by_other()) end
+    end
     local gen = self.generation
     self.source.session:login({username = username, password = password}, function(auth, err)
-        if gen ~= self.generation then return done(nil, Errors.new("ACCOUNT_CHANGED", "登录已被新的操作取代")) end
+        if gen ~= self.generation or not mine() then return done(nil, changed_by_other()) end
         if not auth then
             -- Back to the current account's credentials (a cookie the attempt left is dropped).
             self:_bump()
+            if not mine() then return done(nil, changed_by_other()) end
             self:_syncBus()
+            if not mine() then return done(nil, changed_by_other()) end
             self.authenticating = false
             self:_reverted()
             return done(nil, err)
@@ -133,18 +148,22 @@ function Session:login(username, password, done)
         local previous = self.state
         self.verifying, self.authenticating = true, false
         self:_bump()
+        if not mine() then return done(nil, changed_by_other()) end
         local verify_gen = self.generation
         self.bus:ensureSession(Identity.account(candidate.uid), verify_gen,
             {token = candidate.token, cookies = candidate.cookies})
+        if not mine() then return done(nil, changed_by_other()) end
         self.source.favorites:folders({}, function(folders, ve)
-            if verify_gen ~= self.generation then return done(nil, Errors.new("ACCOUNT_CHANGED", "登录已被新的操作取代")) end
+            if verify_gen ~= self.generation or not mine() then return done(nil, changed_by_other()) end
             local ok, fe = folders ~= nil, ve
             if ok then ok, fe = self:_persist(candidate) end
             if not ok then
                 -- Still verifying while the worker goes back: nothing starts under either account.
                 self.state = previous
                 self:_bump()
+                if not mine() then return done(nil, changed_by_other()) end
                 self:_syncBus()
+                if not mine() then return done(nil, changed_by_other()) end
                 self.verifying = false
                 self:_reverted()
                 return done(nil, fe)
@@ -157,14 +176,17 @@ function Session:login(username, password, done)
     end)
 end
 
+-- The sign-out is complete (file removed, worker moved, account changed) before any waiter runs: a
+-- waiter that signs in again starts after it.
 function Session:logout()
+    self.auth_seq = (self.auth_seq or 0) + 1
     self.generation = self.generation + 1
     self.verifying, self.authenticating = false, false
     self.state = nil
-    self:_failWaiters(Errors.new("AUTH_REQUIRED", "已退出账号"))
     local ok, e = self.secrets:remove("session")
     self:_syncBus()
     self:_changed()
+    self:_failWaiters(Errors.new("AUTH_REQUIRED", "已退出账号"))
     if not ok then return nil, e end
     return true
 end
