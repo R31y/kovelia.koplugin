@@ -929,6 +929,38 @@ local scenario = function()
         assert(dwell_store:getProgress(book.ref.key).chapter_id == failing_target and not p._deferred, "written by the next checkpoint")
         wait_until(function() return tostring(server_history("alice", "hameln/100")):find(failing_target, 1, true) end, 15,
             "the website progress of the chapter entry")
+
+        -- (i3) Review r5 P1-3: what the previous session learned of the paused-history switch is void
+        -- before a deferred chapter entry is synced after a same-account sign-in. Paused -> resumed on the
+        -- site during the sign-in: the entry reaches the site. Not paused -> paused: it is skipped, the
+        -- baseline stays.
+        local function history_puts()
+            local n = 0
+            for _, e in ipairs(server_log()) do
+                if e.method == "PUT" and e.path:find("^/api/user/read%-history/hameln/100") then n = n + 1 end
+            end
+            return n
+        end
+        -- The switch is read once per network session: a reconnect starts a new one.
+        ctl{op = "set_paused", user = "alice", value = true}
+        app:onNetworkConnected()
+        local primed = assert(call(function(cb) app.reading:openChapter(book, "1", {}, cb) end, "chapter 1 while paused"))
+        reader_open(function() ReaderPort.open(primed, {chapter_id = "1", user = true, context = book}) end, "reader at 1")
+        wait_until(function() return app.sync.paused == true end, ReaderPort.CHAPTER_DWELL + 10,
+            "the paused switch is known: " .. tostring(app.sync.paused) .. ", outbox " .. #app:account():listOutbox())
+        local puts_a = history_puts()
+        local settled_c = dwell_in("2", function() ctl{op = "set_paused", user = "alice", value = false} end)
+        wait_until(function() return settled_c() ~= nil end, 20, "sign-in while the site resumes")
+        wait_until(function() return history_puts() > puts_a end, 15, "the deferred entry reaches the site")
+        assert(tostring(server_history("alice", "hameln/100")):find("2", 1, true), "chapter 2 on the site")
+        local puts_b = history_puts()
+        local settled_d = dwell_in("3", function() ctl{op = "set_paused", user = "alice", value = true} end)
+        wait_until(function() return settled_d() ~= nil end, 20, "sign-in while the site pauses")
+        sleep(1.5)
+        assert(history_puts() == puts_b, "nothing sent to a paused history")
+        assert(#app:account():listOutbox() == 0, "the intent was settled as skipped")
+        assert(app:account():getSyncState(book.ref.key).baseline_chapter ~= "3", "the baseline stays")
+        ctl{op = "set_paused", user = "alice", value = false}
         app.session:logout()
         local guest_back = assert(call(function(cb) app.reading:openChapter(book, "3", {}, cb) end, "guest chapter 3 back"))
         reader_open(function() ReaderUI:showReader(guest_back.path) end, "guest reader after the dwell checks")

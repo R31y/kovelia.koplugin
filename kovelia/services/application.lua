@@ -171,6 +171,9 @@ function Application:_switchAccount(initial)
     -- answers, so files held by that work and replaced meanwhile are removed now.
     self.reading:reset()
     self.download:reset()
+    -- What the previous session learned of the site (the paused-history switch) is void before any
+    -- listener runs: a deferred checkpoint written by one is synced under the new session.
+    self.sync:resetNetworkSession()
     if not (self.current and self.current_key == key) then
         if self.current then
             self.recovered[self.current] = nil
