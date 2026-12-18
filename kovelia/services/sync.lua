@@ -77,13 +77,21 @@ end
 
 -- A local checkpoint. ref: Identity.book; returns {intent_id}. A website intent goes with it only when
 -- opts.intent ~= false (the reader entered the chapter); wenku reading, prefetch and downloads never
--- write back.
+-- write back. When opts.intent_only is true, only the website progress intent is enqueued without
+-- modifying the already-persisted local reading position.
 function Sync:recordReading(ref, chapter_id, position, title, opts)
     local store = self.account()
     if not store then return nil, Errors.new("ACCOUNT_CHANGED", "账号已切换") end
     local intent
     if ref.kind == "web" and chapter_id and self:canWriteProgress() and not (opts and opts.intent == false) then
         intent = {provider_id = ref.provider_id, novel_id = ref.novel_id, chapter_id = chapter_id}
+    end
+    if opts and opts.intent_only then
+        if not intent then return {intent_id = nil} end
+        local id, e = store:enqueueIntent("progress", ref.key, intent)
+        if not id then return nil, e end
+        self:flush()
+        return {intent_id = id}
     end
     local res, e = store:recordProgress({book_key = ref.key, kind = ref.kind, provider_id = ref.provider_id,
         novel_id = ref.novel_id, title = title, chapter_id = chapter_id, position = position}, intent)

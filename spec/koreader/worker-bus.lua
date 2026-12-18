@@ -412,7 +412,8 @@ scenario = function()
             assert(hb._jobs[ids[1]] == nil and hb._handoff[ids[1]] == nil, "nothing left of the cancelled request")
         else
             for i = 1, 3 do
-                assert(got[i] and #got[i] == 1 and got[i][1] ~= "ok", string.format("request %d settled once after the shutdown: %s", i,
+                -- Review r6 P1-9: the shutdown is the cause, also for the request whose resend failed.
+                assert(got[i] and #got[i] == 1 and got[i][1] == "CANCELLED", string.format("request %d settled once after the shutdown: %s", i,
                     got[i] and table.concat(got[i], ",") or "never"))
             end
         end

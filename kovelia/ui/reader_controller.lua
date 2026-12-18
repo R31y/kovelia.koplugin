@@ -214,8 +214,12 @@ function Controller:_commitSettings(candidate, profile)
 end
 
 -- The missing chapter itself (not the chapter on screen) under another first translator.
-function Controller:_retryWith(book, chapter_id, target, candidate)
+-- `patch` carries only the user's intent ({first_translator, optional mode}), reconciled against
+-- GlobalDB before computing the target profile so a stale mirror cannot overwrite authoritative fields.
+function Controller:_retryWith(book, chapter_id, target, patch)
     if not self:attached() then return end
+    local candidate, ce = self.app:resolveLanguageChange(patch)
+    if not candidate then return notice(ce and ce.message or "读取阅读设置失败") end
     local profile, pe = self.app.reading:profile(book, nil, candidate)
     if not profile then return notice(pe and pe.message or "所选译源不可用") end
     self:_open(self:_begin(), book, chapter_id, target, {profile = profile, candidate = candidate},
@@ -258,7 +262,11 @@ function Controller:_failed(book, chapter_id, target, err, candidate)
     for _, name in ipairs(alternatives(book, settings)) do
         buttons[#buttons + 1] = {{text = "改用 " .. (NAMES[name] or name), callback = function()
             ui_manager():close(dialog)
-            self:_retryWith(book, chapter_id, target, Language.settings(with_first(settings, name)))
+            -- Only carry candidate.mode when this dialog came from an explicit language switch;
+            -- otherwise merge first_translator against GlobalDB's authoritative mode & order.
+            local patch = {first_translator = name}
+            if candidate then patch.mode = candidate.mode end
+            self:_retryWith(book, chapter_id, target, patch)
         end}}
     end
     buttons[#buttons + 1] = {{text = "取消", callback = function() ui_manager():close(dialog) end}}

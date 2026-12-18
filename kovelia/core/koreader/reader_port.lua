@@ -29,8 +29,12 @@ local pending_seq = 0
 local account_epoch = 0
 local latest_open = 0
 local handed = {}
+local opening_token = nil
+local system_suspended = false
 
-local function wanted(t) return t.id == latest_open and t.epoch == account_epoch end
+local function wanted(t)
+    return not system_suspended and t.id == latest_open and t.epoch == account_epoch
+end
 
 -- The file browser at KOReader's home folder (never an account's private directory).
 local function safe_browser()
@@ -52,9 +56,11 @@ local function refuse(t)
     if not require("apps/reader/readerui").instance then safe_browser() end
 end
 
--- Installed once at plugin load. owns(path): a Kovelia file. Kovelia files never read or write
--- KOReader's metadata archive (keyed by the file's partial MD5): positions are Kovelia's checkpoints,
--- and an archive restored or overwritten for a generated file would lose or mix a user's metadata.
+-- Installed once at plugin load. owns(path): a Kovelia file. After plugin load, Kovelia files never
+-- read or write KOReader's metadata archive (keyed by partial MD5): positions are Kovelia's
+-- checkpoints and sidecars. Foreign books keep KOReader's exact behaviour, including saving their
+-- own archive when closed during ShowingReader for a Kovelia file, and keeping their own prototype
+-- md5_checksum across concurrent native openings.
 function ReaderPort.install(owns)
     local DocSettings = require("docsettings")
     if rawget(DocSettings, "__kovelia_arc") then return end
@@ -65,37 +71,66 @@ function ReaderPort.install(owns)
         if path and owns(path) then return end
         return save(doc_settings, ...)
     end
-    -- KOReader's own opening of a Kovelia file (history, file browser): no archive lookup or prompt.
+    -- Only suppress the restore-prompt lookup (does_exist == true) for the exact Kovelia file
+    -- currently inside ReaderUI.showReader; saveSettingsArcFile calls getSettingsArcFile(md5) with
+    -- does_exist == nil so closing a foreign book during ShowingReader still saves its archive.
     local get = DocSettings.getSettingsArcFile
-    local owned_show = 0
-    DocSettings.getSettingsArcFile = function(...)
-        if owned_show > 0 then return nil end
-        return get(...)
+    local suppress_md5 = nil
+    DocSettings.getSettingsArcFile = function(md5_checksum, does_exist, ...)
+        if does_exist and suppress_md5 ~= nil and md5_checksum == suppress_md5 then return nil end
+        return get(md5_checksum, does_exist, ...)
     end
     local ReaderUI = require("apps/reader/readerui")
     local show = ReaderUI.showReader
     ReaderUI.showReader = function(ui, file, ...)
         if not (type(file) == "string" and owns(file)) then return show(ui, file, ...) end
-        owned_show = owned_show + 1
+        local prev_md5 = rawget(ui, "md5_checksum")
+        local prev_arc = rawget(ui, "arc_settings_data")
+        local prev_suppress = suppress_md5
+        local ok_md5, file_md5 = pcall(require("util").partialMD5, file)
+        suppress_md5 = ok_md5 and file_md5 or nil
         local ok, e = pcall(show, ui, file, ...)
-        owned_show = owned_show - 1
+        suppress_md5 = prev_suppress
+        -- Restore prototype fields so a native showReader(KoveliaFile) never leaks its partial MD5
+        -- onto a concurrent native opening of a foreign book in the same tick.
+        rawset(ui, "md5_checksum", prev_md5)
+        rawset(ui, "arc_settings_data", prev_arc)
+        if not ok then error(e, 0) end
+    end
+    local do_show = ReaderUI.doShowReader
+    ReaderUI.doShowReader = function(ui, file, ...)
+        if not (type(file) == "string" and owns(file)) then return do_show(ui, file, ...) end
+        -- Isolate prototype fields left by a concurrent native opening of another document (e.g. a
+        -- foreign book W whose md5_checksum / arc_settings_data sits on ReaderUI until W opens).
+        local saved = {}
+        for i, k in ipairs({"md5_checksum", "arc_settings_data", "after_open_callback"}) do
+            saved[i] = rawget(ReaderUI, k)
+            rawset(ReaderUI, k, nil)
+        end
+        local ok, e = pcall(do_show, ui, file, ...)
+        for i, k in ipairs({"md5_checksum", "arc_settings_data", "after_open_callback"}) do
+            if rawget(ReaderUI, k) == nil then rawset(ReaderUI, k, saved[i]) end
+        end
         if not ok then error(e, 0) end
     end
 end
 
--- The document opens now, for request t (still the latest, of the current account). The new
--- ReaderUI must not take over state another opening left on the prototype (KOReader's showReader
--- stores the next instance's MD5, restored archive data and callback there); that state stays for
--- its own opening.
+-- The document opens now, for request t (still the latest, of the current account, not suspended).
+-- The new ReaderUI must not take over state another opening left on the prototype (KOReader's
+-- showReader stores the next instance's MD5, restored archive data and callback there); that state
+-- stays for its own opening.
 local PROTOTYPE_STATE = {"md5_checksum", "arc_settings_data", "after_open_callback"}
 local function open_now(t)
-    handed[t.path] = handed[t.path] == t and nil or handed[t.path]
+    if handed[t.path] == t then handed[t.path] = nil end
     if not wanted(t) then return refuse(t) end
     local ReaderUI = require("apps/reader/readerui")
     local saved = {}
     for i, k in ipairs(PROTOTYPE_STATE) do saved[i] = rawget(ReaderUI, k); rawset(ReaderUI, k, nil) end
+    local prev_opening = opening_token
+    opening_token = t
     local co = coroutine.create(function() ReaderUI.doShowReader(ReaderUI, t.path, t.provider, t.seamless) end)
     local ok, err = coroutine.resume(co)
+    opening_token = prev_opening
     for i, k in ipairs(PROTOTYPE_STATE) do if rawget(ReaderUI, k) == nil then rawset(ReaderUI, k, saved[i]) end end
     if not ok then
         io.stderr:write("[!] kovelia: opening crashed: ", debug.traceback(co, tostring(err), 1), "\n")
@@ -126,17 +161,31 @@ local function hand_over(t, current)
         if current.highlight then current.highlight:onClose() end
         current:onClose(false)
     end
+    if not wanted(t) then return refuse(t) end
     handed[t.path] = t
     local UIManager = ui_manager()
     UIManager:broadcastEvent(Event:new("ShowingReader"))
+    if not wanted(t) then return refuse(t) end
     UIManager:show(require("ui/widget/infomessage"):new{text = require("gettext")("Opening file…"), timeout = 0.0, invisible = t.seamless})
     UIManager:forceRePaint()
     UIManager:nextTick(function() open_now(t) end)
 end
 
--- A user navigation (a jump inside the open file, a new operation), suspend: requests not yet handed
--- to KOReader are void.
-function ReaderPort.voidOpens() latest_open = -1 end
+-- A user navigation (a jump inside the open file, a new operation), suspend: pending/handed requests
+-- are void and no longer protected.
+function ReaderPort.voidOpens()
+    latest_open = -1
+    pending_open, handed = {}, {}
+end
+
+function ReaderPort.onSystemSuspend()
+    system_suspended = true
+    ReaderPort.voidOpens()
+end
+
+function ReaderPort.onSystemResume()
+    system_suspended = false
+end
 
 -- fn() -> the current account's store: ReaderPort.open refuses a publication of another account.
 local current_store
@@ -170,11 +219,11 @@ function ReaderPort:findPublication(file)
     end
     local hit = self._cache[file]
     if hit then return hit.pub end
-    -- A file opened through ReaderPort.open carries its record: no query (P10). Only a record of this
-    -- store's account (its files live under the store's root).
-    local pending = pending_open[file]
+    -- A file opened by Kovelia's own open_now carries its record: no query (P10). Native openings
+    -- never consume a pending Kovelia open for the same path.
+    local pending = opening_token and opening_token.path == file and pending_open[file]
     local pub, e
-    if pending and pending.pub and file:sub(1, #store.root + 1) == store.root .. "/" then
+    if pending and pending.id == opening_token.id and pending.pub and file:sub(1, #store.root + 1) == store.root .. "/" then
         pub = pending.pub
     else
         self.stats.lookups = self.stats.lookups + 1
@@ -203,8 +252,8 @@ function ReaderPort.open(pub, target)
     latest_open = id
     local t = {id = id, epoch = account_epoch, path = pub.path}
     -- One target per file: a newer request replaces an older one's (the older never opens).
-    pending_open[pub.path] = {id = id, chapter_id = target.chapter_id, at_end = target.at_end, at_start = target.at_start,
-        user = target.user, context = target.context, pub = pub}
+    pending_open[pub.path] = {id = id, epoch = account_epoch, chapter_id = target.chapter_id, at_end = target.at_end,
+        at_start = target.at_start, user = target.user, context = target.context, pub = pub}
     local ReaderUI = require("apps/reader/readerui")
     local current = ReaderUI.instance
     local function still_wanted() return wanted(t) and ReaderUI.instance == current end
@@ -296,13 +345,24 @@ function ReaderPort:attach(ui, pub)
     self.current_index, self.last_xpointer, self._chapter_pending = nil, nil, nil
     self.attached_store = self.store()
     self.checkpoint = Checkpoint.new(self.checkpoint_opts)
-    local pending = pending_open[pub.path]
+    -- Only claim a pending target if this attach belongs to Kovelia's own active open_now(t); a
+    -- concurrent native KOReader opening of the same path leaves Kovelia's pending target untouched.
+    local pending
+    if opening_token and opening_token.path == pub.path then
+        local p = pending_open[pub.path]
+        if p and p.id == opening_token.id then
+            pending = p
+            pending_open[pub.path] = nil
+        end
+    end
+    self._claimed_pending = pending
     if pending and pending.context then self.context = pending.context
     elseif not (self.context and self.context_book == pub.book_key) then self.context = nil end
     self.context_book = pub.book_key
     local gen = self.generation
     local function baseline()
-        self:_applyPending(ui)
+        self:_applyPending(ui, self._claimed_pending)
+        self._claimed_pending = nil
         self.last_xpointer = self:_xpointer(ui)
         self.current_index = self.last_xpointer and self:_chapterIndex(ui, self.last_xpointer)
         self.ready = true
@@ -329,10 +389,8 @@ end
 
 -- A pending open for this file: jump to the chapter start (or the end of the book when entering
 -- backwards). A requested open counts as entering the chapter.
-function ReaderPort:_applyPending(ui)
-    local pending = pending_open[self.publication.path]
+function ReaderPort:_applyPending(ui, pending)
     if not pending then return end
-    pending_open[self.publication.path] = nil
     if pending.at_end and ui.rolling then
         self:_gotoChapterEnd(pending.chapter_id, ui)
     elseif pending.chapter_id then
@@ -348,7 +406,12 @@ function ReaderPort:_applyPending(ui)
 end
 
 function ReaderPort:onPendingTarget()
-    if self.publication and self.ui then self:_applyPending(self.ui) end
+    if not (self.publication and self.ui) then return end
+    local pending = pending_open[self.publication.path]
+    if not (pending and pending.id == latest_open and pending.epoch == account_epoch and not system_suspended) then return end
+    pending_open[self.publication.path] = nil
+    if pending.context then self.context = pending.context end
+    self:_applyPending(self.ui, pending)
 end
 
 -- Jump within the open publication; false when the chapter is not in it.
@@ -394,17 +457,34 @@ function ReaderPort:neighbor(step)
     return c and c.chapter_id or nil
 end
 
+function ReaderPort:_deferredList()
+    return self._deferred_map or {}
+end
+
+function ReaderPort:hasDeferred(book_key)
+    local m = self._deferred_map
+    if not m then return false end
+    if book_key then return m[book_key] ~= nil end
+    return next(m) ~= nil
+end
+
 function ReaderPort:_write(kind, entered)
     if not self.publication or not self.on_checkpoint then return false end
     -- Never on behalf of another account than the one the document was opened in.
     if self.store() ~= self.attached_store then return false end
     local position = self:position()
     if not position then return false end
-    -- A chapter entry left from an earlier refusal goes first (its website intent), so the newer
-    -- position written now is the one that stays.
-    local d0 = self._deferred
+    local bk = self.publication.book_key
+    local map = self._deferred_map
+    -- Flush any pending chapter entry for THIS book first; if a newer local position was already
+    -- persisted (intent_only), only enqueue the website intent so local progress never regresses.
+    local d0 = map and map[bk]
     if d0 and d0.chapter and d0.store == self.attached_store then
-        if self.on_checkpoint(d0.pub, d0.chapter.position, "chapter", true) then d0.chapter = nil end
+        local ckind = d0.chapter.intent_only and "chapter_intent" or "chapter"
+        if self.on_checkpoint(d0.pub, d0.chapter.position, ckind, true) then
+            d0.chapter = nil
+            if not d0.latest then map[bk] = nil end
+        end
     end
     local t0 = monotonic()
     local ok, e = self.on_checkpoint(self.publication, position, kind, entered == true)
@@ -412,20 +492,23 @@ function ReaderPort:_write(kind, entered)
     self.stats.last_ms = (monotonic() - t0) * 1000
     if ok then
         self.checkpoint:written(self.clock(), kind)
-        -- A newer position supersedes a deferred one; a chapter entry not yet written stays due.
-        local d = self._deferred
-        if d then
+        -- This book's newer position supersedes only this book's deferred position; an unwritten
+        -- chapter intent stays due as intent_only so retrying it later will not roll back progress.
+        local d = map and map[bk]
+        if d and d.store == self.attached_store then
             d.latest = nil
-            if not d.chapter then self._deferred = nil end
+            if d.chapter then d.chapter.intent_only = true else map[bk] = nil end
         end
     elseif e and e.code == "VERIFYING" then
-        -- A sign-in is in progress. Kept as it was refused (position, publication, account) for when the
-        -- sign-in ends on this account: the latest position, and apart from it a chapter entry (its
-        -- website intent). A switch to another account drops both.
-        local d = self._deferred
-        if not d or d.pub ~= self.publication or d.store ~= self.attached_store then
+        -- A sign-in is in progress. Kept per book (publication, account) so another book's
+        -- checkpoint never overwrites this book's pending duty. A switch to another account drops all.
+        self._deferred_map = self._deferred_map or {}
+        local d = self._deferred_map[bk]
+        if not d or d.store ~= self.attached_store then
             d = {pub = self.publication, store = self.attached_store}
-            self._deferred = d
+            self._deferred_map[bk] = d
+        else
+            d.pub = self.publication
         end
         local snapshot = {kind = kind, position = position, move_seq = self.move_seq or 0}
         if kind == "chapter" and entered == true then d.chapter = snapshot end
@@ -435,38 +518,51 @@ function ReaderPort:_write(kind, entered)
 end
 
 -- The sign-in ended and this account is still current (it failed, or signed in to the same account):
--- the checkpoints refused meanwhile are written as they were, also when the book was closed since. The
--- chapter entry (with its website intent) and the latest position are confirmed one by one: what fails
--- stays for the next settlement. The open book counts as written only when both were and it has not
--- moved since the latest snapshot (a newer position stays due).
+-- every book's deferred checkpoints are settled independently. If the latest local position writes
+-- while the chapter intent fails (e.g. outbox failure), the retained chapter entry is marked
+-- intent_only so retrying it later enqueues the website intent without regressing local progress.
 function ReaderPort:loginSettled()
-    local d = self._deferred
-    if not d or self.store() ~= d.store or not self.on_checkpoint then
-        if d and self.store() ~= d.store then self._deferred = nil end
-        return
-    end
-    self._deferred = nil
-    local left
-    if d.chapter then
-        local ok = self.on_checkpoint(d.pub, d.chapter.position, "chapter", true)
-        if not ok then left = {pub = d.pub, store = d.store, chapter = d.chapter} end
-    end
-    if d.latest and d.latest ~= d.chapter then
-        local ok = self.on_checkpoint(d.pub, d.latest.position, d.latest.kind, false)
-        if not ok then
-            left = left or {pub = d.pub, store = d.store}
-            left.latest = d.latest
+    local map = self._deferred_map
+    if not map or not self.on_checkpoint then return end
+    local cur_store = self.store()
+    local remaining = {}
+    for bk, d in pairs(map) do
+        if d.store == cur_store then
+            local left
+            local latest_ok = false
+            if d.chapter then
+                local ckind = d.chapter.intent_only and "chapter_intent" or "chapter"
+                local ok = self.on_checkpoint(d.pub, d.chapter.position, ckind, true)
+                if not ok then
+                    left = {pub = d.pub, store = d.store, chapter = d.chapter}
+                end
+            end
+            if d.latest and d.latest ~= d.chapter then
+                local ok = self.on_checkpoint(d.pub, d.latest.position, d.latest.kind, false)
+                if ok then
+                    latest_ok = true
+                    -- Newer local position is now durable: any retained chapter retry must only
+                    -- enqueue its website intent, never overwrite local progress back to an older
+                    -- chapter or XPointer.
+                    if left and left.chapter then left.chapter.intent_only = true end
+                else
+                    left = left or {pub = d.pub, store = d.store}
+                    left.latest = d.latest
+                end
+            elseif left then
+                left.latest = d.latest
+            else
+                latest_ok = true
+            end
+            if left then
+                remaining[bk] = left
+            elseif latest_ok and self.publication == d.pub and self.ready and d.latest
+                and d.latest.move_seq == (self.move_seq or 0) then
+                self.checkpoint:written(self.clock(), d.latest.kind)
+            end
         end
-    elseif left then
-        left.latest = d.latest
     end
-    if left then
-        self._deferred = left
-        return
-    end
-    if self.publication == d.pub and self.ready and d.latest and d.latest.move_seq == (self.move_seq or 0) then
-        self.checkpoint:written(self.clock(), d.latest.kind)
-    end
+    self._deferred_map = next(remaining) and remaining or nil
 end
 
 function ReaderPort:_armStall()
@@ -578,7 +674,7 @@ end
 -- Another account became current: the open document (if any) belongs to the previous one. Nothing
 -- of it is written any more; pending opens and cached lookups are dropped.
 function ReaderPort:accountChanged()
-    self._deferred = nil
+    self._deferred_map = nil
     self:_cancel()
     self.generation = self.generation + 1
     self.publication, self.ready, self.context, self.context_book = nil, false, nil, nil

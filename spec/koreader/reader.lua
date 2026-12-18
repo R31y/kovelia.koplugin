@@ -845,6 +845,28 @@ local scenario = function()
             end
             app.session:logout()
         end
+        -- 4. Review r6 P1-4: during a sign-out, another request settled by the worker move signs in again;
+        -- the renewal waiter of the signed-out account runs only after the partition is the guest's.
+        assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "alice for the sign-out waiter"))
+        ctl{op = "delay", prefix = "/api/v1/auth/refresh", seconds = 1.5, times = 1}
+        local in_logout, relogin_in_logout, relogin_done, waiter_saw = false, false, nil, nil
+        app.catalog:webDetail({provider_id = "hameln", novel_id = "100"}, function()
+            if in_logout and not relogin_in_logout then
+                relogin_in_logout = true
+                app.session:login("bob", "pw-b", function(ok, e) relogin_done = ok or (e and e.code) end)
+            end
+        end, {max_age = 0})
+        app.session:refresh(function(_, e)
+            waiter_saw = {code = e and e.code, session = app.session:accountKey(), root = app:account().root}
+        end)
+        in_logout = true
+        app.session:logout()
+        in_logout = false
+        assert(relogin_in_logout, "a request settled inside the sign-out signed in again")
+        wait_until(function() return waiter_saw ~= nil and relogin_done ~= nil end, 20, "the sign-out waiter")
+        assert(waiter_saw.code == "AUTH_REQUIRED" and waiter_saw.session == "guest" and waiter_saw.root:find("/guest", 1, true),
+            "the waiter ran after the guest partition: " .. tostring(waiter_saw.code) .. " " .. tostring(waiter_saw.session) .. " " .. waiter_saw.root)
+        app.session:logout()
         src.login = real_login
         assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "alice again for (i)"))
 
@@ -922,15 +944,40 @@ local scenario = function()
         end)
         wait_until(function() return settled_b() ~= nil end, 20, "sign-in with failing writes")
         sleep(0.3)
-        assert(p._deferred and p._deferred.chapter, "the chapter entry stays due after a failed settlement")
+        assert(p._deferred_map and p._deferred_map[book.ref.key] and p._deferred_map[book.ref.key].chapter, "the chapter entry stays due after a failed settlement")
         assert(dwell_store:getProgress(book.ref.key).chapter_id ~= failing_target, "nothing written yet")
         on_db("DROP TRIGGER kvl_p12_u")
         on_db("DROP TRIGGER kvl_p12_i")
         ReaderUI.instance:onClose()
         sleep(0.3)
-        assert(dwell_store:getProgress(book.ref.key).chapter_id == failing_target and not p._deferred, "written by the next checkpoint")
+        assert(dwell_store:getProgress(book.ref.key).chapter_id == failing_target and not p:hasDeferred(book.ref.key), "written by the next checkpoint")
         wait_until(function() return tostring(server_history("alice", "hameln/100")):find(failing_target, 1, true) end, 15,
             "the website progress of the chapter entry")
+
+        -- (i2b) Review r6 P1-5: the settlement writes the newer position but not the chapter entry's website
+        -- intent (a real trigger on the outbox only). Retrying that entry later sends its intent and never
+        -- moves the local position back.
+        local intent_target = failing_target == "4" and "5" or "4"
+        local settled_p15 = dwell_in(intent_target, function()
+            on_db("CREATE TRIGGER kvl_p15_o BEFORE INSERT ON sync_outbox BEGIN SELECT RAISE(ABORT, 'test: busy'); END")
+        end)
+        local x_entry = ReaderUI.instance.document:getXPointer()
+        ReaderUI.instance.rolling:onGotoViewRel(1)
+        local y_newer = ReaderUI.instance.document:getXPointer()
+        assert(y_newer ~= x_entry, "moved after the entry")
+        ReaderUI.instance:onClose()
+        wait_until(function() return settled_p15() ~= nil end, 20, "sign-in with a failing outbox")
+        sleep(0.3)
+        local d15 = p._deferred_map and p._deferred_map[book.ref.key]
+        assert(d15 and d15.chapter and d15.chapter.intent_only and not d15.latest, "only the entry's website intent stays due")
+        assert(dwell_store:getProgress(book.ref.key).position.xpointer == y_newer, "the newer position is written")
+        on_db("DROP TRIGGER kvl_p15_o")
+        assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "alice again settles the entry"))
+        sleep(0.3)
+        assert(not p:hasDeferred(book.ref.key), "nothing left due")
+        assert(dwell_store:getProgress(book.ref.key).position.xpointer == y_newer, "the local position stays the newer one")
+        wait_until(function() return tostring(server_history("alice", "hameln/100")):find(intent_target, 1, true) end, 15,
+            "the entry's website progress")
 
         -- (i3) Review r5 P1-3: what the previous session learned of the paused-history switch is void
         -- before a deferred chapter entry is synced after a same-account sign-in. Paused -> resumed on the
@@ -1264,6 +1311,108 @@ local scenario = function()
         reader_open(function() ReaderPort.open(back, {chapter_id = "1", user = true, context = book}) end, "reader for the exit checks")
         assert(saved_md5(g5.path) == nil or saved_md5(g5.path) == util.partialMD5(g5.path), "the later request's MD5")
         print("PASS reader: review r5 openings (KOReader's own and direct openings, archive kept, foreign archived, own MD5s)")
+    end
+
+    do
+        -- Review r6 P0-2: native openings of a Kovelia file X beside a foreign book W keep each MD5 and
+        -- archive: W then X in one tick; W open, then X. P1-1: a successful open leaves nothing requested.
+        -- P1-2: KOReader's own opening of X ahead of Kovelia's request leaves the target to Kovelia.
+        -- P1-3: a suspend after the hand-over and before the document opens voids the request.
+        local util = require("util")
+        local DocSettings = require("docsettings")
+        local function new_foreign(name)
+            local path = evidence .. "/" .. name .. "-" .. os.time() .. ".epub"
+            assert(Epub.build{path = path, title = name, language = "zh-CN", source_url = "https://example.com/", book_id = name,
+                revision = "1", chapters = {{chapter_key = "1", title = name, xhtml = string.rep("<p>" .. name .. "正文。</p>", 40)}}})
+            return path
+        end
+        local function forget_sidecar(path) os.execute("rm -rf '" .. DocSettings:getSidecarDir(path) .. "'") end
+        local function saved_md5(path) return DocSettings:open(path):readSetting("partial_md5_checksum") end
+        local function slurp(path) local f = io.open(path, "rb"); if not f then return nil end; local s = f:read("*a"); f:close(); return s end
+        local function arc_of(path) return data_root .. "/arc6/" .. util.partialMD5(path) .. ".lua" end
+        os.execute("mkdir -p '" .. data_root .. "/arc6'")
+        G_reader_settings:saveSetting("document_metadata_arc_folder", data_root .. "/arc6")
+        G_reader_settings:saveSetting("document_metadata_arc_on_closing", true)
+        -- X: a Kovelia file KOReader has never seen (a copy under the account's files, outside the history),
+        -- so KOReader's own opening treats it as a new book (the MD5 on the prototype, the archive lookup).
+        local x_src = assert(call(function(cb) app.reading:openChapter(book, "2", {}, cb) end, "guest chapter 2"))
+        local x = {path = app:account().root .. "/files/r6-x-" .. os.time() .. ".epub"}
+        assert(os.execute("cp '" .. x_src.path .. "' '" .. x.path .. "'"))
+        assert(K.ownsFile(x.path), "a Kovelia file")
+        local x_body = "return {doc_props = {title = 'kept'}, metadata_arc = {}, annotations = {{text = 'x'}}}\n"
+        local xf = assert(io.open(arc_of(x.path), "w")); xf:write(x_body); xf:close()
+        if ReaderUI.instance then ReaderUI.instance:onClose(); sleep(0.2) end
+        forget_sidecar(x.path)
+        -- (a) W then X, both KOReader's own openings in one tick.
+        local w = new_foreign("w6")
+        local seq = ready_seq
+        ReaderUI:showReader(w)
+        ReaderUI:showReader(x.path)
+        wait_until(function() return ready_seq >= seq + 2 and current_file() == x.path end, 20, "W then X")
+        sleep(0.3)
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+        assert(slurp(arc_of(x.path)) == x_body, "X's archive is untouched")
+        assert(saved_md5(w) == util.partialMD5(w), "W records its own MD5")
+        assert(lfs.attributes(arc_of(w), "mode") == "file", "W archived under its own MD5")
+        -- (b) W open, then KOReader's own opening of X: W is archived as KOReader does.
+        local w2 = new_foreign("w6b")
+        reader_open(function() ReaderUI:showReader(w2) end, "W2", true)
+        reader_open(function() ReaderUI:showReader(x.path) end, "X over W2", true)
+        assert(lfs.attributes(arc_of(w2), "mode") == "file", "W2 archived when X replaced it")
+        assert(slurp(arc_of(x.path)) == x_body, "X's archive still untouched")
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+        os.remove(x.path)
+        forget_sidecar(x.path)
+        G_reader_settings:delSetting("document_metadata_arc_on_closing")
+        G_reader_settings:delSetting("document_metadata_arc_folder")
+        -- (c) A successful open, then closed without a sidecar: neither requested nor protected.
+        local g4 = assert(call(function(cb) app.reading:openChapter(book, "4", {}, cb) end, "guest chapter 4"))
+        reader_open(function() ReaderPort.open(g4, {chapter_id = "4", user = true, context = book}) end, "g4")
+        assert(not ReaderPort.isRequested(g4.path) and not ReaderPort.isPending(g4.path), "nothing requested once open")
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+        forget_sidecar(g4.path)
+        assert(not K.isProtected(g4.path), "not protected once closed without a sidecar")
+        -- (d) KOReader's own opening of g4 runs before Kovelia's request for it.
+        local seq2 = ready_seq
+        ReaderPort.open(g4, {chapter_id = "4", user = true, context = book})
+        ReaderUI:doShowReader(g4.path)
+        local kept_target = ReaderPort.isPending(g4.path)
+        wait_until(function() return ready_seq >= seq2 + 2 and p.ready end, 20, "native then Kovelia")
+        assert(kept_target, "KOReader's own opening left Kovelia's target alone")
+        assert(not ReaderPort.isPending(g4.path) and p:position().chapter_id == "4", "Kovelia's opening applied it")
+        -- (e) Suspend right after the hand-over.
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+        local opened_g4 = 0
+        local real_do = ReaderUI.doShowReader
+        ReaderUI.doShowReader = function(rui, file, ...)
+            if file == g4.path then opened_g4 = opened_g4 + 1 end
+            return real_do(rui, file, ...)
+        end
+        local real_b = UIManager.broadcastEvent
+        local suspended = false
+        UIManager.broadcastEvent = function(um, ev, ...)
+            local r = real_b(um, ev, ...)
+            if ev and ev.handler == "onShowingReader" and not suspended and ReaderPort.isRequested(g4.path) then
+                suspended = true
+                K.onSuspend(K)
+            end
+            return r
+        end
+        ReaderPort.open(g4, {chapter_id = "4", user = true, context = book})
+        sleep(1)
+        UIManager.broadcastEvent = real_b
+        K.onResume(K)
+        sleep(0.5)
+        ReaderUI.doShowReader = real_do
+        assert(suspended and opened_g4 == 0, "a suspend after the hand-over voids the request: " .. opened_g4)
+        assert(not ReaderPort.isRequested(g4.path) and not ReaderPort.isPending(g4.path), "nothing left of it")
+        local back6 = assert(call(function(cb) app.reading:openChapter(book, "1", {}, cb) end, "guest chapter 1"))
+        reader_open(function() ReaderPort.open(back6, {chapter_id = "1", user = true, context = book}) end, "reader again")
+        print("PASS reader: review r6 openings (native W/X archives and MD5s, nothing left requested, native first, suspend in the hand-over)")
     end
 
     do

@@ -177,16 +177,24 @@ function Session:login(username, password, done)
 end
 
 -- The sign-out is complete (file removed, worker moved, account changed) before any waiter runs: a
--- waiter that signs in again starts after it.
+-- waiter that signs in again starts after it. Detach old waiters up front so a re-entrant login
+-- triggered inside _syncBus() cannot wake them before _changed() switches the partition.
 function Session:logout()
     self.auth_seq = (self.auth_seq or 0) + 1
+    local op = self.auth_seq
     self.generation = self.generation + 1
     self.verifying, self.authenticating = false, false
     self.state = nil
+    local old_waiters = self.waiters
+    self.waiters = nil
     local ok, e = self.secrets:remove("session")
     self:_syncBus()
-    self:_changed()
-    self:_failWaiters(Errors.new("AUTH_REQUIRED", "已退出账号"))
+    -- Even if a re-entrant callback inside _syncBus() started a new login, the account partition
+    -- must reflect the sign-out before notifying the detached waiters.
+    if self.auth_seq == op or not self.state then
+        self:_changed()
+    end
+    each(old_waiters, nil, Errors.new("AUTH_REQUIRED", "已退出账号"))
     if not ok then return nil, e end
     return true
 end

@@ -221,13 +221,16 @@ function Kovelia:onKoveliaOpen()
 end
 
 -- Lifecycle: forwarded only when the bus exists; nothing is started by an event.
+-- Pending/handed opens are voided unconditionally on suspend (even when no reader is attached yet).
 -- The reader position is written before the bus stops (ARCHITECTURE 7).
 function Kovelia:onSuspend()
+    require("kovelia.core.koreader.reader_port").onSystemSuspend()
     self:_reader("onSuspend")
     if shared_app then shared_app:onSuspend() end
     if shared_bus then shared_bus:onSuspend() end
 end
 function Kovelia:onResume()
+    require("kovelia.core.koreader.reader_port").onSystemResume()
     if shared_bus then shared_bus:onResume() end
     self:_reader("onResume")
     if shared_app then shared_app:onResume() end

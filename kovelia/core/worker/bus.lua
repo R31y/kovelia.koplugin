@@ -723,16 +723,17 @@ function Bus:_takeUnreceived(bye, epoch)
                         err = false
                     else
                         self._handoff[item.id] = nil
-                        if ok then
-                            -- Shut down or moved to another session while it was sent: settled with that.
-                            local late = self:_stale(job.gen, job.shutdown_seq)
-                            if late and self._jobs[item.id] == job then
+                        -- Whether _sendReq succeeded or failed (a failed send runs _invokeCallbacks),
+                        -- a shutdown or session change that happened meanwhile takes precedence.
+                        local late = self:_stale(job.gen, job.shutdown_seq)
+                        if late then
+                            if ok and self._jobs[item.id] == job then
                                 self._jobs[item.id] = nil
                                 self._in_flight = math.max(0, self._in_flight - 1)
                                 self._cancelled_acks[item.id] = true
-                                err = late
                             end
-                        else
+                            err = late
+                        elseif not ok then
                             err = e
                         end
                     end

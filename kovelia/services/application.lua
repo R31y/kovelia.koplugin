@@ -291,6 +291,7 @@ end
 -- ReaderPort checkpoint: one local transaction; a website intent only when a web chapter was entered.
 -- A publication of another account (the reader still shows it after a switch) writes nothing.
 -- During a sign-in nothing is written; the caller keeps the checkpoint (VERIFYING) for afterwards.
+-- kind == "chapter_intent" enqueues only the website progress intent without touching local progress.
 function Application:checkpoint(pub, position, kind, entered)
     local store = self.current
     if not store or type(pub.path) ~= "string" or pub.path:sub(1, #store.root + 1) ~= store.root .. "/" then
@@ -300,6 +301,10 @@ function Application:checkpoint(pub, position, kind, entered)
     local ref = Identity.fromKey(pub.book_key)
     if not ref then return nil end
     local chapter = position.chapter_id or (ref.kind == "web" and pub.chapters[1] and pub.chapters[1].chapter_id) or nil
+    if kind == "chapter_intent" then
+        local res, e = self.sync:recordReading(ref, chapter, position, pub.title, {intent = true, intent_only = true})
+        return res ~= nil, e
+    end
     local res, e = self.sync:recordReading(ref, chapter, position, pub.title, {intent = entered and kind == "chapter"})
     return res ~= nil, e
 end
