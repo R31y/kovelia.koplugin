@@ -240,13 +240,36 @@ return function(t)
         t.ok(not ok('<!DOCTYPE package [ <!ENTITY x "y"> ' .. good), "an unterminated subset")
         t.ok(ok('<書:package xmlns:書="' .. NS .. '"><書:manifest><書:item id="a" href="c1.xhtml"/></書:manifest>'
             .. '<書:spine><書:itemref idref="a"/></書:spine></書:package>'), "a non-ASCII prefix")
-        t.ok(not ok('<x:package xmlns="' .. NS .. '"><manifest/><spine/></x:package>'), "an unbound prefix")
+        t.ok(not ok('<x:package xmlns="' .. NS .. '"><manifest><item id="a" href="c1.xhtml"/></manifest>'
+            .. '<spine><itemref idref="a"/></spine></x:package>'), "an unbound element prefix on valid OPF")
+        -- Review r5 P1-7: single-defect variants on the valid baseline.
+        t.ok(not ok((good:gsub('<package ', '<package bad:attr="1" '))), "unbound attribute prefix")
+        t.ok(not ok((good:gsub('<package ', '<package xmlns:a="urn:x" xmlns:b="urn:x" a:k="1" b:k="2" '))),
+            "duplicate expanded attribute name across two prefixes")
+        t.ok(ok((good:gsub('<package ', '<package xmlns:a="urn:x" xmlns:b="urn:y" a:k="1" b:k="2" '))),
+            "same local attribute name in distinct namespaces")
+        t.ok(not ok((good:gsub('id="a"', 'id="a<b"'))), "raw '<' inside attribute value")
+        t.ok(not ok("stray text" .. good), "non-whitespace text before root")
+        t.ok(not ok(good .. "stray text"), "non-whitespace text after root")
+        t.ok(ok("  <!-- ok --> <?pi x?> \n" .. good .. " \n <!-- ok2 --> <?pi2 y?> "),
+            "whitespace, comments and PIs around root")
+        -- Long malformed attribute name without '=' must fail in linear time (no backtracking blow-up).
+        local mal_attr = '<package xmlns="' .. NS .. '" ' .. string.rep("a", 200000) .. '><manifest><item id="a" href="c1.xhtml"/>'
+            .. '</manifest><spine><itemref idref="a"/></spine></package>'
+        local tm0 = os.clock()
+        t.ok(not ok(mal_attr), "long malformed attribute name rejected")
+        t.ok(os.clock() - tm0 < 0.2, string.format("malformed long attr rejected in %.3f s", os.clock() - tm0))
+        -- Long comment and CDATA yield by scanned bytes.
+        local comment_yields = 0
+        t.ok(Verify.package("<!-- " .. string.rep("c", 300000) .. " -->" .. good, "c.opf", members,
+            function() comment_yields = comment_yields + 1; return true end), "long comment yields")
+        t.ok(comment_yields >= 4, "comment byte yields: " .. comment_yields)
         local long_attr = '<package xmlns="' .. NS .. '" a="' .. string.rep("x", 500000) .. '"><manifest><item id="a" href="c1.xhtml"/>'
             .. '</manifest><spine><itemref idref="a"/></spine></package>'
         local t0 = os.clock()
         local scan_yields = 0
         t.ok(Verify.package(long_attr, "c.opf", members, function() scan_yields = scan_yields + 1; return true end), "a long attribute value")
-        t.ok(os.clock() - t0 < 0.5 and scan_yields >= 1, "linear in its length and yields by bytes")
+        t.ok(os.clock() - t0 < 0.5 and scan_yields >= 6, "linear in its length and yields by bytes: " .. scan_yields)
         -- An OPF near the 2 MiB metadata limit (28000 manifest items): walked within the bounds,
         -- in well under a second, yielding as it goes.
         local items = {}
@@ -264,10 +287,21 @@ return function(t)
         -- An indented JSON error body, its second character beyond the first read chunk.
         write(tmp .. "/json.txt", "{" .. string.rep(" ", 300 * 1024) .. '"error": "x"}')
         t.ok(not Verify.file(tmp .. "/json.txt", "卷.txt"), "indented JSON object")
+        -- Review r5 P2-6: JSON array variants rejected; plain text starting with '["' or '[1]' accepted.
         write(tmp .. "/jarr.txt", "[\n  {\"e\": 1}\n]")
-        t.ok(not Verify.file(tmp .. "/jarr.txt", "卷.txt"), "JSON array")
+        t.ok(not Verify.file(tmp .. "/jarr.txt", "卷.txt"), "JSON object array")
+        write(tmp .. "/jarr_num.txt", "[1, 2, 3]")
+        t.ok(not Verify.file(tmp .. "/jarr_num.txt", "卷.txt"), "JSON number array")
+        write(tmp .. "/jarr_bool.txt", "[true, false, null]")
+        t.ok(not Verify.file(tmp .. "/jarr_bool.txt", "卷.txt"), "JSON bool/null array")
+        write(tmp .. "/jarr_nested.txt", "[[1], [2]]")
+        t.ok(not Verify.file(tmp .. "/jarr_nested.txt", "卷.txt"), "JSON nested array")
         write(tmp .. "/brk.txt", "[1] 第一章 这是正文的开头部分，后面还有很多内容。")
         t.ok(Verify.file(tmp .. "/brk.txt", "卷.txt"), "a text that starts with a bracket")
+        write(tmp .. "/brk_quote.txt", '["台词" 并非 JSON] 第一章 正文开始了。')
+        t.ok(Verify.file(tmp .. "/brk_quote.txt", "卷.txt"), 'plain text starting with [" is accepted')
+        write(tmp .. "/brk_chunk.txt", "[\n" .. string.rep("正文句子。\n", 40000))
+        t.ok(Verify.file(tmp .. "/brk_chunk.txt", "卷.txt"), "cross-chunk plain text starting with '['")
     end)
 
     t.test("Verify: TXT keeps its type; pages, errors, binary and mismatched types are refused", function()
