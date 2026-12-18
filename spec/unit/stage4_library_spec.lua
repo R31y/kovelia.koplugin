@@ -226,6 +226,10 @@ return function(t)
         local shm = "/dev/shm/kovelia-xfs-" .. os.time() .. "-" .. seq
         if lfs.attributes("/dev/shm", "mode") ~= "directory" then return t.skip("no /dev/shm") end
         mkdirs(shm)
+        local src_dev = lfs.attributes(tmp, "dev")
+        local dst_dev = lfs.attributes(shm, "dev")
+        t.ok(src_dev and dst_dev and src_dev ~= dst_dev,
+            "source and destination live on distinct filesystems: " .. tostring(src_dev) .. " vs " .. tostring(dst_dev))
         local root = shm .. "/acc"
         mkdirs(root)
         local store = SqlStore.new{root = root, methods = AccountDB.STORE_METHODS, generation_methods = AccountDB.GENERATION_METHODS,
@@ -247,6 +251,15 @@ return function(t)
         t.ok(not exists(root .. "/content/fragments/" .. string.rep("2", 64) .. ".xhtml"), "no file")
         t.ok(not exists(root .. "/content/fragments/" .. string.rep("2", 64) .. ".xhtml.part"), "no partial copy")
         t.eq(lib:fragment(store, "web:hameln:1", "2", "p1"), nil, "no record")
+        -- Final rename failure after bytes were written to .part: occupy destination as a directory.
+        local dst3 = root .. "/content/fragments/" .. string.rep("3", 64) .. ".xhtml"
+        lfs.mkdir(dst3)
+        local rec3, e3 = lib:commitFragment(store, "web:hameln:1", frag("3", "3"))
+        t.eq(rec3, nil)
+        t.eq(e3 and e3.code, "DISK_FULL")
+        t.ok(not exists(dst3 .. ".part"), "part file removed after final rename failure")
+        t.eq(lib:fragment(store, "web:hameln:1", "3", "p1"), nil, "no record after rename failure")
+        lfs.rmdir(dst3)
         t.ok(exists(ok_rec.path) and lib:fragment(store, "web:hameln:1", "1", "p1"), "the earlier fragment is intact")
         store:close()
         os.execute("rm -rf '" .. shm .. "'")

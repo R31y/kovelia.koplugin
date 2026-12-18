@@ -669,8 +669,10 @@ local scenario = function()
         sleep(1)
         assert(current_file() ~= alice_two.path, "neither request opened the previous account's file")
         local FileManager = require("apps/filemanager/filemanager")
-        local fm_path = FileManager.instance and FileManager.instance.file_chooser.path or ""
-        assert(not fm_path:find("/accounts/", 1, true), "file browser outside the accounts: " .. fm_path)
+        assert(FileManager.instance and FileManager.instance.file_chooser, "file browser exists after refused open")
+        local fm_path = FileManager.instance.file_chooser.path
+        assert(type(fm_path) == "string" and #fm_path > 0 and not fm_path:find("/accounts/", 1, true),
+            "file browser outside the accounts: " .. tostring(fm_path))
         assert(ReaderPort.open(alice_two, {chapter_id = "4"}) == nil, "a kept publication of the previous account is refused")
         assert(shown_boxes == 0 and lfs.attributes(arc_file, "mode") == "file" and rawget(ReaderUI, "arc_settings_data") == nil,
             "the archive is not offered, not deleted, not applied")
@@ -1133,12 +1135,18 @@ local scenario = function()
         local sj = assert(app.download:enqueue(wenku, {kind = "wenku", volume_id = "第二卷.txt", title = "休眠等待"}))
         wait_until(function() local j = app:account():getJob(sj.job_id); return j.state == "queued" and (j.progress.retry_at or 0) > 0 end, 15, "waiting")
         local updated = app:account():getJob(sj.job_id).updated_at
-        bus:onSuspend(); app:onSuspend()
+        local save_mark = #calls
+        -- Use the plugin's production lifecycle order (ReaderUI.instance.kovelia:onSuspend/onResume).
+        ReaderUI.instance.kovelia:onSuspend()
+        assert(app.download._timer == nil, "retry timer disarmed on suspend")
         sleep(1.5)
         local while_asleep = app:account():getJob(sj.job_id)
-        assert(requests("/files%-temp/wenku/") - before_s == 1 and while_asleep.state == "queued" and while_asleep.updated_at == updated,
-            "nothing ran or was written while suspended")
-        bus:onResume(); app:onResume()
+        local save_calls = 0
+        for _, c in ipairs(calls_since(save_mark)) do if c:find("saveJob", 1, true) then save_calls = save_calls + 1 end end
+        assert(requests("/files%-temp/wenku/") - before_s == 1 and while_asleep.state == "queued"
+            and while_asleep.updated_at == updated and save_calls == 0,
+            "nothing ran or was written while suspended (saveJob=" .. save_calls .. ")")
+        ReaderUI.instance.kovelia:onResume()
         wait_until(function() return app:account():getJob(sj.job_id).state == "done" end, 20, "wenku job after resume")
         Download.WENKU_RETRY = saved_wait2
         app.session:logout()
@@ -1309,90 +1317,170 @@ local scenario = function()
         local x_ctx = assert(app.reading:context())
 
         -- (x1) Device budgets of the composition root: this screen is PW-class, and the running app, bus
-        -- and cover queue use that class's values; a Scribe-sized screen gets the 1 GiB class.
+        -- and cover queue use that class's values; a Scribe-sized screen gets the 1 GiB class, verified
+        -- against real Download and Covers instances built with that class's budgets.
         local pw, scribe = K.budgets(600, 800), K.budgets(1860, 2480)
         assert(pw.mem_mib == 512 and scribe.mem_mib == 1024 and scribe.cover_slots == 3 and pw.cover_slots == 2)
         local here = K.budgets(Device.screen:getWidth(), Device.screen:getHeight())
         local want_limits = Packaging.limits(here.mem_mib)
         for k, v in pairs(want_limits) do assert(app.download.limits[k] == v, "download limit " .. k) end
         assert(app.covers.max_in_flight == here.cover_slots and app.covers.memory_budget == here.cover_memory, "cover queue budgets")
+        local scribe_limits = Packaging.limits(scribe.mem_mib)
+        assert(scribe_limits.max_chapters > want_limits.max_chapters, "Scribe class has larger volume slice")
+        local Covers = require("kovelia.services.covers")
+        local sc = Covers.new{store = function() return app.global end, bus = bus,
+            memory_budget = scribe.cover_memory, max_in_flight = scribe.cover_slots}
+        assert(sc.max_in_flight == 3 and sc.memory_budget == scribe.cover_memory, "Scribe cover queue budget")
 
-        -- (x2) A reconnect broadcast missed while no plugin instance existed: the download and cover queues
-        -- paused for the outage continue once a new instance finds the network up.
+        -- (x2) A reconnect broadcast missed while no plugin instance existed: while NetworkMgr still
+        -- reports offline, a new plugin instance must NOT resume download or cover queues; once NetworkMgr
+        -- switches to online (without sending a broadcast), a new plugin instance resumes both.
+        local NetMgr = require("ui/network/manager")
+        local saved_is_connected = NetMgr.isConnected
+        NetMgr.isConnected = function() return false end
         bus:onNetworkDisconnected()
         assert(app:account():deleteFragments(book.ref.key, profile.key))
         local x_job = assert(app.download:enqueue(book, {kind = "range", title = "错过重连", chapter_ids = {"5"}, family_key = "missed"}))
         local x_cover_url = base .. "/img/i3.png"
-        -- Production keys accept only https URLs; the loopback image gets the tests' key (Application
-        -- cover_key, as in the covers suite).
         local saved_key_of = app.covers.key_of
         app.covers.key_of = function(url) return Hash.sha256(url) end
         app.covers:schedule({id = "missed", books = {{id = "c3", cover_url = x_cover_url}}})
-        sleep(0.5)
-        assert(app:account():getJob(x_job.job_id).state == "queued" and bus:isNetworkDown(), "the download waits for the network")
-        assert(not app.covers:has(app.covers:coverKey(x_cover_url)), "the cover waits for the network")
-        -- KOReader is online again (its probe says so) but the broadcast never reached a plugin instance.
         local x_pub = assert(app.library:findChapter(app:account(), book.ref.key, "1", profile.key))
-        reader_open(function() ReaderUI.instance:switchDocument(x_pub.path, true) end, "a new plugin instance")
+        local x_pub2 = assert(app.library:findChapter(app:account(), book.ref.key, "2", profile.key))
+        -- New plugin instance while still offline: must stay paused.
+        reader_open(function() ReaderUI.instance:switchDocument(x_pub2.path, true) end, "new plugin instance while offline")
+        sleep(0.5)
+        assert(app:account():getJob(x_job.job_id).state == "queued" and bus:isNetworkDown(), "still paused while offline")
+        assert(not app.covers:has(app.covers:coverKey(x_cover_url)), "cover still paused while offline")
+        -- Network comes back silently (probe flips to true, no broadcast sent).
+        NetMgr.isConnected = saved_is_connected
+        reader_open(function() ReaderUI.instance:switchDocument(x_pub.path, true) end, "new plugin instance after silent reconnect")
         wait_until(function() return app:account():getJob(x_job.job_id).state == "done" end, 20, "download after the missed broadcast")
         wait_until(function() return app.covers:has(app.covers:coverKey(x_cover_url)) end, 20, "cover after the missed broadcast")
         app.covers:drop("missed")
         app.covers.key_of = saved_key_of
 
-        -- (x3) A job state that cannot be saved (a real SQLite constraint on the account's database): the
-        -- queue halts and says why, nothing runs again by itself; after resume the job completes once.
+        -- (x3) Real SQLite constraints blocking job state persistence across all three states:
+        --   (a) queued on enqueue/retry: returns error and notifies listener, does not halt existing queue;
+        --   (b) partial and (c) done during a run: halts queue, notifies listener, no further site requests
+        --       while halted; after dropping the trigger and resume(), settles cleanly.
         local SQ3 = require("lua-ljsqlite3/init")
         local function on_db(sql)
             local c = SQ3.open(app:accountPath(app.session:accountKey()))
-            -- One statement through prepare (exec splits on ';', which a trigger body contains).
             local stmt = c:prepare(sql)
             stmt:step()
             stmt:close()
             c:close()
         end
+        local last_err, halted_err
+        app:onDownloadChange(function(_, err)
+            if err then last_err = err end
+            if app.download.halted and err then halted_err = err end
+        end)
+        -- (x3a) queued save failure on enqueue.
+        on_db([[CREATE TRIGGER kvl_test_q BEFORE INSERT ON download_jobs WHEN NEW.state = 'queued'
+            BEGIN SELECT RAISE(ABORT, 'test: queued not saved'); END]])
+        last_err = nil
+        local q_res, q_err = app.download:enqueue(book, {kind = "range", title = "入队失败", chapter_ids = {"1"}, family_key = "qfail"})
+        on_db("DROP TRIGGER kvl_test_q")
+        assert(q_res == nil and q_err ~= nil and last_err ~= nil and not app.download.halted,
+            "queued save failure returns error and notifies without halting queue")
+        -- (x3b) partial save failure during a run, plus retry queued save failure.
+        assert(app:account():deleteFragments(book.ref.key, profile.key))
+        ctl{op = "status", prefix = "/api/novel/hameln/100/chapter/2", status = 500, times = 1}
+        on_db([[CREATE TRIGGER kvl_test_p BEFORE UPDATE OF state ON download_jobs WHEN NEW.state = 'partial'
+            BEGIN SELECT RAISE(ABORT, 'test: partial not saved'); END]])
+        halted_err = nil
+        local p_job = assert(app.download:enqueue(book, {kind = "range", title = "部分失败", chapter_ids = {"1", "2"}, family_key = "pfail"}))
+        wait_until(function() return halted_err ~= nil end, 20, "partial save failure reported")
+        local reqs_at_p = #server_log()
+        sleep(1.5)
+        assert(app.download.halted and #server_log() == reqs_at_p, "halted on partial save failure, no further requests")
+        on_db("DROP TRIGGER kvl_test_p")
+        ctl{op = "status", prefix = "/api/novel/hameln/100/chapter/2", status = 500, times = 1}
+        app.download:resume()
+        wait_until(function() return app:account():getJob(p_job.job_id).state == "partial" end, 20, "partial after resume")
+        -- Retry queued save failure on the partial job.
+        on_db([[CREATE TRIGGER kvl_test_rq BEFORE UPDATE OF state ON download_jobs WHEN NEW.state = 'queued'
+            BEGIN SELECT RAISE(ABORT, 'test: retry queued not saved'); END]])
+        last_err = nil
+        local rq_res, rq_err = app.download:retry(book, app:account():getJob(p_job.job_id))
+        on_db("DROP TRIGGER kvl_test_rq")
+        assert(rq_res == nil and rq_err ~= nil and last_err ~= nil and not app.download.halted,
+            "retry queued save failure returns error and notifies without halting queue")
+        -- (x3c) done save failure during a run (check server_log count rather than deduped publication count).
+        assert(app:account():deleteFragments(book.ref.key, profile.key))
         on_db([[CREATE TRIGGER kvl_test_halt BEFORE UPDATE OF state ON download_jobs WHEN NEW.state = 'done'
             BEGIN SELECT RAISE(ABORT, 'test: state not saved'); END]])
-        local reported
-        app:onDownloadChange(function(_, err) if app.download.halted and err then reported = err end end)
+        halted_err = nil
         local h_job = assert(app.download:enqueue(book, {kind = "range", title = "保存失败", chapter_ids = {"1"}, family_key = "halt"}))
-        wait_until(function() return reported ~= nil end, 20, "the failed save is reported")
-        local packs_then = app:account():listPublications(book.ref.key, profile.key)
-        sleep(2)
-        assert(app.download.halted and app:account():getJob(h_job.job_id).state == "running", "halted; the database still says running")
-        assert(#app:account():listPublications(book.ref.key, profile.key) == #packs_then, "nothing ran again")
+        wait_until(function() return halted_err ~= nil end, 20, "done save failure reported")
+        local reqs_at_d = #server_log()
+        sleep(1.5)
+        assert(app.download.halted and app:account():getJob(h_job.job_id).state == "running", "halted; database still says running")
+        assert(#server_log() == reqs_at_d, "no further requests while halted")
         on_db("DROP TRIGGER kvl_test_halt")
         app.download:resume()
         wait_until(function() return app:account():getJob(h_job.job_id).state == "done" end, 20, "done after resume")
 
-        -- (x4) A 256-chapter book through the production pack path (manifest file, relative paths, pins).
+        -- (x4) A 256-chapter book through the production pack path (manifest file, relative paths, pins,
+        -- real Epub.digest content revisions, shared + unique assets, read back via Verify.epub).
+        local Verify = require("kovelia.adapters.novelia.wenku_verify")
         local big = {}
+        local shared_png_src = data_root .. "/big-shared.png"
+        -- Minimal valid 1x1 PNG bytes from server image cache or synthetic.
+        local img_bytes = "\137PNG\r\n\26\n\0\0\0\13IHDR\0\0\0\1\0\0\0\1\8\0\0\0\0\58\126\155\85\0\0\0\10IDAT\120\156\99\96\0\0\0\2\0\1\226\33\188\51\0\0\0\0IEND\174\66\96\130"
+        local img_sha = Hash.sha256(img_bytes)
+        local img_rev = Epub.digest(img_bytes)
         for n = 1, 256 do
             local text = "<p>第" .. n .. "话的正文。</p>"
             local staged = data_root .. "/big-" .. n .. ".xhtml"
             local f = assert(io.open(staged, "wb")); f:write(text); f:close()
+            local assets = {}
+            if n <= 32 then
+                local sf = assert(io.open(shared_png_src, "wb")); sf:write(img_bytes); sf:close()
+                assets[1] = {name = "images/s.png", path = shared_png_src, media_type = "image/png", sha256 = img_sha,
+                    content_revision = img_rev, bytes = #img_bytes}
+            end
             big[n] = assert(app.library:commitFragment(x_ctx.store, book.ref.key, {xhtml_path = staged, xhtml_sha256 = Hash.sha256(text),
-                chapter_id = "big" .. n, profile_key = profile.key, content_revision = "b" .. n, bytes = #text, title = "第" .. n .. "话",
-                complete = true, assets = {}}))
+                chapter_id = "big" .. n, profile_key = profile.key, content_revision = Epub.digest(text), bytes = #text,
+                title = "第" .. n .. "话", complete = true, assets = assets}))
         end
         local big_pub = assert(call(function(cb)
             app.reading:pack(x_ctx, book, profile, big, {kind = "range", family_key = "big256#1", pinned = true, title = "256"}, cb)
         end, "256-chapter pack"))
         assert(#big_pub.chapters == 256 and lfs.attributes(big_pub.path, "mode") == "file", "a 256-chapter book")
+        local verified_big = assert(Verify.epub(big_pub.path), "256-chapter EPUB passes Verify.epub")
+        assert(verified_big.members >= 260, "256-chapter EPUB member count: " .. verified_big.members)
 
-        -- (x5) "读日文原文" on a chapter only GPT translated, then a Chinese download of it: the Chinese book
-        -- holds the Chinese text, not the original read before.
-        local original_profile = assert(Language.original("web"))
-        assert(call(function(cb) app.reading:openChapter(book, "partial", {profile = original_profile}, cb) end, "partial original"))
+        -- (x5) Missing-translation dialog -> click "读日文原文" on `partial`, then Chinese volume download
+        -- of `partial`: verify the downloaded EPUB actually contains the Chinese text ("第一段").
+        assert(app:setLanguageSettings({mode = "zh", translators = {"sakura"}}))
+        local orig_profile = assert(Language.original("web"))
+        local seen_dlg = {}
+        local real_show_x5 = UIManager.show
+        UIManager.show = function(um, w, ...) seen_dlg[#seen_dlg + 1] = w; return real_show_x5(um, w, ...) end
+        controller():openChapter(book, "partial")
+        local orig_dlg
+        wait_until(function()
+            for i = #seen_dlg, 1, -1 do if seen_dlg[i].buttons then orig_dlg = seen_dlg[i]; return true end end
+        end, 20, "missing translation dialog for partial")
+        reader_open(function() press(orig_dlg, "读日文原文") end, "partial opened via 读日文原文 button")
+        UIManager.show = real_show_x5
+        assert(p.publication and p.publication.profile_key == orig_profile.key, "opened Japanese original via dialog")
         assert(app:setLanguageSettings({mode = "zh", translators = {"gpt", "sakura"}}))
         local zh_profile = assert(app.reading:profile(book))
-        local zh_job = assert(app.download:enqueue(book, {kind = "range", title = "中文", chapter_ids = {"partial"}, family_key = "zhpartial"}))
-        wait_until(function() return app:account():getJob(zh_job.job_id).state == "done" end, 20, "Chinese download")
-        local f_ja = app:account():getFragment(book.ref.key, "partial", original_profile.key)
+        local zh_job = assert(app.download:enqueue(book, {kind = "volume", title = "中文卷", chapter_ids = {"partial"}, family_key = "zhpartialvol"}))
+        wait_until(function() return app:account():getJob(zh_job.job_id).state == "done" end, 20, "Chinese volume download")
+        local f_ja = app:account():getFragment(book.ref.key, "partial", orig_profile.key)
         local f_zh = app:account():getFragment(book.ref.key, "partial", zh_profile.key)
-        assert(f_ja and f_zh and f_ja.path ~= f_zh.path and zh_profile.key ~= original_profile.key, "separate original and Chinese text")
+        assert(f_ja and f_zh and f_ja.path ~= f_zh.path and zh_profile.key ~= orig_profile.key, "separate original and Chinese fragments")
+        local zf = assert(io.open(f_zh.path, "rb")); local zh_html = zf:read("*a"); zf:close()
+        assert(zh_html:find("第一段", 1, true), "downloaded Chinese fragment contains GPT translation")
         assert(app:setLanguageSettings({mode = "zh", translators = translators}))
 
-        -- (x6) The retried partial download is one book that reads 3 -> 4 -> 5 inside the file.
+        -- (x6) The retried partial download is one book opened ONCE (no double-open warning) that reads
+        -- 3 -> 4 -> 5 via natural forward page turns inside the same ReaderUI instance and file.
         local retried
         for _, pub in ipairs(app:account():listPublications(book.ref.key, profile.key)) do
             local ids = {}
@@ -1400,39 +1488,57 @@ local scenario = function()
             if pub.kind == "range" and table.concat(ids, ",") == "3,4,5" and pub.title:find("部分", 1, true) then retried = pub end
         end
         assert(retried, "the retried book")
-        reader_open(function()
-            ReaderUI.instance:switchDocument(retried.path, true)
-            ReaderPort.open(retried, {chapter_id = "3", user = true, context = book})
-        end, "retried book")
+        reader_open(function() ReaderPort.open(retried, {chapter_id = "3", user = true, context = book}) end, "retried book")
         wait_until(function() return p:position() and p:position().chapter_id == "3" end, 10, "at 3")
-        for _, want in ipairs({"4", "5"}) do
-            controller():step(1)
-            wait_until(function() return p:position() and p:position().chapter_id == want end, 10, "at " .. want)
-            assert(current_file() == retried.path, "inside the same file")
+        local retried_ui = ReaderUI.instance
+        local turn_mark, turn_lookups = #calls, p.stats.lookups
+        local ch_order, total_turns = {"3"}, 0
+        for _ = 1, 200 do
+            retried_ui.rolling:onGotoViewRel(1)
+            total_turns = total_turns + 1
+            local cur_id = p:position() and p:position().chapter_id
+            if cur_id and cur_id ~= ch_order[#ch_order] then ch_order[#ch_order + 1] = cur_id end
+            if ch_order[#ch_order] == "5" then break end
         end
+        assert(ReaderUI.instance == retried_ui and current_file() == retried.path, "same ReaderUI instance and file")
+        assert(table.concat(ch_order, ",") == "3,4,5" and total_turns >= 3,
+            "natural page turns crossed 3->4->5 (" .. table.concat(ch_order, ",") .. ", turns=" .. total_turns .. ")")
+        -- Continuous page turns inside one publication: 0 DB queries, 0 lookups (P10).
+        local non_prog = 0
+        for _, c in ipairs(calls_since(turn_mark)) do if not c:find("recordProgress", 1, true) then non_prog = non_prog + 1 end end
+        assert(non_prog == 0 and p.stats.lookups == turn_lookups, "continuous page turns touch no store")
+        results.p10_page_turns = math.max(results.p10_page_turns or 0, total_turns)
 
-        -- (x7) A page turned on the first screen, then the book closed: the moved position is recorded.
+        -- (x7) A page turned on the first screen, then the book closed: verify XPointer actually changed
+        -- and that the saved position carries this publication's pub_id and revision.
         local first_pub = assert(app.library:findChapter(app:account(), book.ref.key, "2", profile.key))
-        reader_open(function() ReaderUI.instance:switchDocument(first_pub.path, true) end, "first screen")
+        reader_open(function() ReaderPort.open(first_pub, {chapter_id = "2", user = true, context = book}) end, "first screen")
+        local xp_before = ReaderUI.instance.document:getXPointer()
         ReaderUI.instance.rolling:onGotoViewRel(1)
         local moved_xp = ReaderUI.instance.document:getXPointer()
+        assert(moved_xp and moved_xp ~= xp_before, "first page turn changed XPointer")
         ReaderUI.instance:onClose()
         sleep(0.2)
         local closed_at = app:account():getProgress(book.ref.key)
-        assert(closed_at and closed_at.position.xpointer == moved_xp, "the first page turn is kept at close")
+        assert(closed_at and closed_at.position.xpointer == moved_xp
+            and closed_at.position.pub_id == first_pub.pub_id and closed_at.position.revision == first_pub.revision,
+            "first page turn kept at close with matching pub_id and revision")
         local back_pub = assert(app.library:findChapter(app:account(), book.ref.key, "1", profile.key))
         reader_open(function() ReaderUI:showReader(back_pub.path) end, "reader again")
 
-        -- (x8) A wenku TXT read halfway in translation A, switched to B and back to A: A opens at its start
-        -- (KOReader's saved position of the TXT is overridden).
-        -- The loopback wenku volumes have youdao and sakura translations: A is sakura, B youdao.
+        -- (x8) A wenku TXT read halfway in translation A, switched to B and back to A: verify A really
+        -- moved off page 1 and saved its sidecar before switching out, then reopened at page 1.
+        local DocSettings = require("docsettings")
         assert(app:setLanguageSettings({mode = "zh", translators = {"sakura"}}))
         local tA = assert(call(function(cb) app.reading:openWenku(wenku, "第二卷.txt", {}, cb) end, "TXT in A"))
         reader_open(function() ReaderPort.open(tA, {at_start = true, user = true, context = wenku}) end, "TXT A")
         ReaderUI.instance.rolling:onGotoPercent(50)
         sleep(0.3)
+        assert(ReaderUI.instance.rolling.current_page > 1, "TXT A moved off page 1 before switch: " .. tostring(ReaderUI.instance.rolling.current_page))
         controller():switchLanguage({mode = "zh", translators = {"youdao"}})
         wait_until(function() return p.publication and p.publication.profile_key ~= tA.profile_key end, 20, "TXT in B")
+        local saved_tA = DocSettings:open(tA.path):readSetting("percent_finished")
+        assert(saved_tA and saved_tA > 0.1, "TXT A sidecar recorded middle position: " .. tostring(saved_tA))
         controller():switchLanguage({mode = "zh", translators = {"sakura"}})
         wait_until(function() return p.publication and p.publication.profile_key == tA.profile_key and p.ready end, 20, "TXT in A again")
         sleep(0.3)
@@ -1440,12 +1546,17 @@ local scenario = function()
         assert(app:setLanguageSettings({mode = "zh", translators = translators}))
 
         -- (x9) Two callers of one chapter fetch: the first one's callback fails, the second still gets the
-        -- file; the prefetch the reader then waits for is collected at the foreground pace.
-        -- The original-text profile: its chapter 4 has no file yet (the Chinese profile's chapter 4 sits
-        -- in downloaded books, which would answer at once).
-        local wait_profile = original_profile
+        -- file; the prefetch the reader then waits for actually calls bus:promote() and flips the job to
+        -- foreground on the bus.
+        local wait_profile = orig_profile
         assert(not app.library:findChapter(app:account(), book.ref.key, "4", wait_profile.key), "chapter 4 not on disk")
         ctl{op = "delay", prefix = "/api/novel/hameln/100/chapter/4", seconds = 0.8, times = 1}
+        local promoted_ok, real_promote = false, bus.promote
+        bus.promote = function(b, jid)
+            local ok = real_promote(b, jid)
+            if ok then promoted_ok = true end
+            return ok
+        end
         local first_called, second_got = false, nil
         app.reading:openChapter(book, "4", {prefetch = true, profile = wait_profile}, function()
             first_called = true
@@ -1454,7 +1565,8 @@ local scenario = function()
         local entry = app.reading.inflight[book.ref.key .. "\0" .. "4" .. "\0" .. wait_profile.key]
         assert(entry and not entry.foreground, "a prefetch in flight")
         app.reading:openChapter(book, "4", {profile = wait_profile}, function(pub2) second_got = pub2 or false end)
-        assert(entry.foreground, "the waiting reader promotes the prefetch")
+        bus.promote = real_promote
+        assert(entry.foreground and promoted_ok, "the waiting reader promoted the prefetch on the bus")
         wait_until(function() return second_got ~= nil end, 20, "the second caller")
         assert(first_called, "the failing waiter ran")
         assert(second_got, "the second caller got the chapter")

@@ -165,15 +165,24 @@ function scenarios.resume()
     local before = assert(read_json(root .. "/enqueue.json"))
     local mark = #server_log()
     local t0 = now()
+    -- Trigger composition root as in production (creating the plugin's Application once the user
+    -- opens Kovelia or a Kovelia file); verify nothing hits the site before start_delay elapses.
     local app = K.app()
     local store = app:account()
-    -- Nothing is started by the test: the composition root resumes the queue after its start-up delay.
+    local first_req_s
     wait_until(function()
+        if not first_req_s then
+            local log = server_log()
+            for i = mark + 1, #log do
+                if chapter_of(log[i].path) then first_req_s = now() - t0; break end
+            end
+        end
         local ja, jb = store:getJob(before.a), store:getJob(before.b)
         return ja and jb and ja.state == "done" and jb.state == "done"
     end, 60, "both jobs done after the restart")
     local resumed_s = now() - t0
-    assert(resumed_s >= app.start_delay, "nothing ran before the start-up delay")
+    assert(first_req_s and first_req_s >= app.start_delay - 0.05,
+        string.format("first fetch waited for start_delay (first=%.2f s, delay=%.2f s)", first_req_s or -1, app.start_delay))
     sleep(1)
     -- Order and count of the chapter fetches of the new process.
     local seen, last_a, first_b = {}, 0, math.huge
@@ -205,8 +214,8 @@ function scenarios.resume()
     assert(#a_books == 1 and a_books[1] == "1,2", "A's book under its profile: " .. table.concat(a_books, " | "))
     assert(#b_books == 1 and b_books[1] == "3", "B's book under its profile: " .. table.concat(b_books, " | "))
     assert(#books(before.later, "restart") == 0, "nothing under the current settings")
-    write_json(root .. "/resume.json", {resumed_after_s = resumed_s, start_delay_s = app.start_delay,
-        fetches = seen, a_book = a_books[1], b_book = b_books[1]})
+    write_json(root .. "/resume.json", {first_request_after_s = first_req_s, resumed_after_s = resumed_s,
+        start_delay_s = app.start_delay, fetches = seen, a_book = a_books[1], b_book = b_books[1]})
     print(string.format("PASS restart resume: A then B done %.1f s after start (delay %.0f s), each chapter fetched once",
         resumed_s, app.start_delay))
     K.bus():shutdown()

@@ -53,6 +53,13 @@ for i in range(1, 11):
 
 
 def chapter_dto(cid, base):
+    if cid == "imgbudget":
+        # 5 images x ~13 MiB = ~65 MiB total: first 4 fit under 64 MiB MAX_TOTAL_IMAGE_BYTES, 5th
+        # exceeds remaining budget and becomes a placeholder.
+        paras = ["插图预算前"] + ["<图片>%s/img/budget%d.png" % (base, i) for i in range(1, 6)] + ["插图预算后"]
+        zh = ["插图预算前"] + ["" for _ in range(5)] + ["插图预算后"]
+        return {"titleJp": "挿絵予算", "titleZh": "插图预算话", "novelTitleJp": "x", "paragraphs": paras,
+                "sakuraParagraphs": zh}
     if cid == "img10":
         paras = ["插图の前"] + ["<图片>%s/img/i%d.png" % (base, i) for i in range(1, 11)] + \
                 ["<图片>%s/img/big.png" % base, "<图片>%s/img/missing.png" % base, "插图の後"]
@@ -218,7 +225,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             name, sent_bearer = self.user_name()
             state["log"].append({"method": method, "path": path, "query": parsed.query, "user": name,
                                  "bearer": sent_bearer, "body": body.decode("utf-8", "replace"),
-                                 "ctype": self.headers.get("Content-Type") or ""})
+                                 "ctype": self.headers.get("Content-Type") or "",
+                                 "ts": time.monotonic()})
             f = self.fault(method, path)
             if f and f["kind"] == "status":
                 headers = {"Retry-After": str(f["retry_after"])} if f.get("retry_after") else None
@@ -351,7 +359,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         dto["lastReadChapterId"] = user["history"][key]
                 return 200, dto, None
             if len(parts) == 6 and parts[4] == "chapter":
-                if parts[5] not in w["chapters"]:
+                if parts[5] not in w["chapters"] and parts[5] != "imgbudget":
                     return 500, "500: 章节不在目录中", None
                 dto = chapter_dto(parts[5], "http://127.0.0.1:%d" % self.server.server_address[1])
                 return 200, {k: v for k, v in dto.items() if v is not None}, None

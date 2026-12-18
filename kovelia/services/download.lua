@@ -113,7 +113,11 @@ function Download:enqueue(book, spec)
         progress = {done = existing and existing.progress.done or {}, failed = {}, files = 0, attempts = 0,
             total = spec.kind == "wenku" and 1 or #spec.chapter_ids}}
     local ok, e = ctx.store:saveJob(job)
-    if not ok then return nil, e end
+    if not ok then
+        -- Not yet queued: report to callers and listeners, without halting already-queued runs.
+        self.on_change(job, e)
+        return nil, e
+    end
     self:pump()
     return job
 end
@@ -135,7 +139,10 @@ function Download:retry(_, job)
     again.state, again.error = "queued", nil
     again.progress.failed, again.progress.attempts = {}, 0
     local ok, e = ctx.store:saveJob(again)
-    if not ok then return nil, e end
+    if not ok then
+        self.on_change(again, e)
+        return nil, e
+    end
     self:pump()
     return again
 end

@@ -207,6 +207,46 @@ local scenario = function()
     results.worker_after_images = live_mem()
     print(string.format("PASS chapter: 10 illustrations + 1 scaled to %dx%d + 1 placeholder in %.0f ms (E6)", big.width, big.height, e6 * 1000))
 
+    -- 2b. Chapter near the 64 MiB total illustration budget (P1-10 / P1-11): 5 distinct valid PNGs of
+    -- ~13 MiB each (~65 MiB total); first 4 fit (~52 MiB kept), 5th exceeds the remaining budget and
+    -- becomes a placeholder. Included in P6 VmHWM accounting.
+    do
+        local Zlib = require("kovelia.core.infra.zlib_stream")
+        local function u32be(n)
+            return string.char(math.floor(n / 16777216) % 256, math.floor(n / 65536) % 256,
+                math.floor(n / 256) % 256, n % 256)
+        end
+        local function png_chunk(tag, body)
+            return u32be(#body) .. tag .. body .. u32be(Zlib.crc32(0, tag .. body))
+        end
+        local base_png = slurp(ci.assets[1].path)
+        local iend_pos = assert(base_png:find("IEND", 1, true)) - 4
+        local head_part, tail_part = base_png:sub(1, iend_pos - 1), base_png:sub(iend_pos)
+        local pad_body = string.rep("P", 13 * 1024 * 1024)
+        local budget_paths = {}
+        for i = 1, 5 do
+            local p = staging .. "-budget" .. i .. ".png"
+            local chunk = png_chunk("tEXt", "kvl" .. i .. "\0" .. pad_body)
+            local f = assert(io.open(p, "wb")); f:write(head_part, chunk, tail_part); f:close()
+            ctl{op = "image_file", name = "budget" .. i .. ".png", path = p}
+            budget_paths[i] = p
+        end
+        local cb, kb = keeper("cb")
+        local cbv, cbe = job("chapter", chapter("imgbudget", zh), kb)
+        assert(cbv, "imgbudget chapter failed: " .. tostring(cbe and cbe.code) .. " " .. tostring(cbe and cbe.message))
+        local kept_bytes = 0
+        for _, a in ipairs(cb.value.assets) do kept_bytes = kept_bytes + a.bytes end
+        assert(#cb.assets == 4 and cb.value.missing_images == 1 and not cb.value.complete,
+            string.format("4 kept under 64 MiB budget, 1 placeholder (got %d assets, %d missing)", #cb.assets, cb.value.missing_images))
+        assert(kept_bytes > 50 * 1024 * 1024 and kept_bytes <= 64 * 1024 * 1024, "kept bytes near 64 MiB: " .. kept_bytes)
+        assert(slurp(cb.chapter.path):find("［插图未能下载］", 1, true), "5th image turned into placeholder")
+        for _, p in ipairs(budget_paths) do os.remove(p) end
+        results.chapter_image_budget = {kept_assets = #cb.assets, missing_images = cb.value.missing_images, kept_bytes = kept_bytes}
+        results.worker_after_imgbudget = live_mem()
+        print(string.format("PASS chapter budget: %d assets (%.1f MiB) kept under 64 MiB cap, 5th rejected to placeholder",
+            #cb.assets, kept_bytes / 1048576))
+    end
+
     -- 3. pack: single chapter, three-chapter bilingual with illustrations; EPUBCheck, no error or warning.
     local single = pack("single", {c1.chapter}, {})
     local assets = {}
@@ -231,6 +271,108 @@ local scenario = function()
     end
     results.epubcheck = checks
     print("PASS pack: single, bilingual with 11 illustrations, Japanese; EPUBCheck 0 errors / 0 warnings; changed fragment refused")
+
+    -- 3b. Production-manifest 128- and 256-chapter packs with real Epub.digest/fileDigest revisions
+    -- (enforcing copy verification in epub_writer), unique + deduplicated shared assets, read back via
+    -- Verify.epub + libarchive OPF/member verification. Counted in P6 VmHWM.
+    do
+        local Epub = require("kovelia.core.infra.epub_writer")
+        local Verify = require("kovelia.adapters.novelia.wenku_verify")
+        local ffi = require("ffi")
+        require("ffi/libarchive_h")
+        local lib = ffi.loadlib("archive", "13")
+        local function inspect_epub(epub_path)
+            local ar, en = lib.archive_read_new(), lib.archive_entry_new()
+            lib.archive_read_support_format_all(ar)
+            lib.archive_read_support_filter_all(ar)
+            assert(lib.archive_read_open_filename(ar, epub_path, 262144) == 0)
+            local images, opf_xml = 0, nil
+            local buf = ffi.new("char[65536]")
+            while lib.archive_read_next_header2(ar, en) == 0 do
+                local name = ffi.string(lib.archive_entry_pathname(en))
+                if name:match("^OEBPS/images/") then images = images + 1 end
+                if name:match("%.opf$") then
+                    local chunks = {}
+                    while true do
+                        local n = tonumber(lib.archive_read_data(ar, buf, 65536))
+                        if n <= 0 then break end
+                        chunks[#chunks + 1] = ffi.string(buf, n)
+                    end
+                    opf_xml = table.concat(chunks)
+                end
+            end
+            lib.archive_read_close(ar); lib.archive_free(ar); lib.archive_entry_free(en)
+            local spine_count = 0
+            Verify.walk(assert(opf_xml), function(e) if e.name == "itemref" then spine_count = spine_count + 1 end end)
+            return spine_count, images
+        end
+        local base_png = slurp(ci.assets[1].path)
+        local iend_pos = assert(base_png:find("IEND", 1, true)) - 4
+        local head_part, tail_part = base_png:sub(1, iend_pos - 1), base_png:sub(iend_pos)
+        local Zlib = require("kovelia.core.infra.zlib_stream")
+        local function make_png(tag, dest)
+            local body = tag .. "\0payload"
+            local t = "tEXt"
+            local len_b = string.char(0, 0, math.floor(#body / 256) % 256, #body % 256)
+            local crc = Zlib.crc32(0, t .. body)
+            local crc_b = string.char(math.floor(crc / 16777216) % 256, math.floor(crc / 65536) % 256,
+                math.floor(crc / 256) % 256, crc % 256)
+            local f = assert(io.open(dest, "wb")); f:write(head_part, len_b, t, body, crc_b, tail_part); f:close()
+            return assert(Epub.fileDigest(dest))
+        end
+        local pack_root = out_dir .. "/mpack"
+        os.execute("mkdir -p '" .. pack_root .. "/content' '" .. pack_root .. "/manifests'")
+        -- 16 shared assets + up to 128 unique assets (valid PNGs with real fileDigest revisions).
+        local shared = {}
+        for s = 1, 16 do
+            local rel = "content/shared-" .. s .. ".png"
+            local rev = make_png("sh" .. s, pack_root .. "/" .. rel)
+            shared[s] = {name = "images/shared-" .. s .. ".png", path = rel, media_type = "image/png", content_revision = rev}
+        end
+        local unique = {}
+        for u = 1, 128 do
+            local rel = "content/uniq-" .. u .. ".png"
+            local rev = make_png("un" .. u, pack_root .. "/" .. rel)
+            unique[u] = {name = "images/uniq-" .. u .. ".png", path = rel, media_type = "image/png", content_revision = rev}
+        end
+        results.manifest_packs = {}
+        for _, spec in ipairs({{n = 128, uniq = 64}, {n = 256, uniq = 128}}) do
+            local chapters, asset_list, seen_asset = {}, {}, {}
+            for i = 1, spec.n do
+                local sh = shared[((i - 1) % 16) + 1]
+                local img_tags = '<img src="../' .. sh.name .. '" alt=""/>'
+                if not seen_asset[sh.name] then seen_asset[sh.name] = true; asset_list[#asset_list + 1] = sh end
+                if i <= spec.uniq then
+                    local un = unique[i]
+                    img_tags = img_tags .. '<img src="../' .. un.name .. '" alt=""/>'
+                    if not seen_asset[un.name] then seen_asset[un.name] = true; asset_list[#asset_list + 1] = un end
+                end
+                local xhtml = "<p>第" .. i .. "话正文。</p>" .. img_tags
+                local rel = "content/ch-" .. spec.n .. "-" .. i .. ".xhtml"
+                local f = assert(io.open(pack_root .. "/" .. rel, "wb")); f:write(xhtml); f:close()
+                chapters[i] = {chapter_key = "c" .. i, title = "第" .. i .. "话", path = rel,
+                    content_revision = Epub.digest(xhtml)}
+            end
+            local manifest_path = pack_root .. "/manifests/m" .. spec.n .. ".json"
+            local mf = assert(io.open(manifest_path, "wb"))
+            mf:write(rapidjson.encode({base = pack_root, title = "大卷" .. spec.n, book_id = "big" .. spec.n, revision = "r" .. spec.n,
+                language = "zh-CN", source_url = "https://n.novelia.cc/novel/hameln/100",
+                chapters = chapters, assets = asset_list}))
+            mf:close()
+            local epub_path = out_dir .. "/manifest-" .. spec.n .. ".epub"
+            local pv, pe, dt = job("pack", {manifest = manifest_path}, function(r) copy(r.path, epub_path) end)
+            assert(pv, "manifest pack " .. spec.n .. ": " .. tostring(pe and pe.code))
+            assert(Verify.epub(epub_path), "Verify.epub passes on manifest " .. spec.n)
+            local spine_n, img_n = inspect_epub(epub_path)
+            local want_imgs = 16 + spec.uniq
+            assert(spine_n == spec.n and img_n == want_imgs,
+                string.format("manifest %d: spine=%d images=%d (want %d, %d)", spec.n, spine_n, img_n, spec.n, want_imgs))
+            results.manifest_packs[tostring(spec.n)] = {chapters = spine_n, images = img_n, ms = dt * 1000, bytes = pv.bytes}
+        end
+        results.worker_after_pack_256 = live_mem()
+        print(string.format("PASS manifest packs: 128 ch (80 imgs, %.0f ms) & 256 ch (144 imgs, %.0f ms) verified via libarchive",
+            results.manifest_packs["128"].ms, results.manifest_packs["256"].ms))
+    end
 
     -- 4. cover.
     local cover
@@ -305,60 +447,72 @@ local scenario = function()
         local SqlStore = require("kovelia.core.infra.sql_store")
         local AccountDB = require("kovelia.services.storage.account_db")
         local Library = require("kovelia.services.library")
-        local acct_root = staging .. "-p4-account"
-        os.execute("mkdir -p '" .. acct_root .. "'")
-        local acct = SqlStore.new{root = acct_root, methods = AccountDB.STORE_METHODS, generation_methods = AccountDB.GENERATION_METHODS,
-            open = function() return AccountDB.open(acct_root .. "/account.sqlite3", {account_key = "p4"}) end}
-        local commit_s
-        local v, e, total = job("wenku_volume", {novel_id = wid, volume_id = "p4.epub", profile = wzh}, function(r)
-            local c0 = Telemetry.monotonicNow()
-            assert(Library.new{}:commitPublication(acct, {book_key = "wenku:p4", kind = "wenku", family_key = "p4.epub",
-                profile_key = wzh.key, title = "P4", chapters = {}, pinned = true, format = "epub"}, r.path, r.sha256, r.bytes))
-            commit_s = Telemetry.monotonicNow() - c0
-        end)
-        acct:close()
-        os.execute("rm -rf '" .. acct_root .. "'")
-        assert(v, "P4 download: " .. tostring(e and e.code))
-        assert(v.sha256 == want, "streamed SHA-256 matches")
-        -- Two more downloads: the gates use the medians of three (one sample sits within noise of 20x).
-        local sha_runs, verify_runs = {v.sha256_s}, {v.verify_s}
-        for _ = 1, 2 do
-            local r = assert(job("wenku_volume", {novel_id = wid, volume_id = "p4.epub", profile = wzh}))
-            assert(r.sha256 == want)
-            sha_runs[#sha_runs + 1], verify_runs[#verify_runs + 1] = r.sha256_s, r.verify_s
+        -- Three full downloads + commits: the gates use the medians of three, and every round's
+        -- timings are retained verbatim so no field mixes round 1 with the median of 3.
+        local p4_runs, sha_runs, verify_runs, dl_runs, commit_runs, total_runs = {}, {}, {}, {}, {}, {}
+        local last_v
+        for run_i = 1, 3 do
+            local acct_root = staging .. "-p4-account-" .. run_i
+            os.execute("rm -rf '" .. acct_root .. "' && mkdir -p '" .. acct_root .. "'")
+            local acct = SqlStore.new{root = acct_root, methods = AccountDB.STORE_METHODS,
+                generation_methods = AccountDB.GENERATION_METHODS,
+                open = function() return AccountDB.open(acct_root .. "/account.sqlite3", {account_key = "p4"}) end}
+            local commit_s
+            local rv, re, rtotal = job("wenku_volume", {novel_id = wid, volume_id = "p4.epub", profile = wzh}, function(r)
+                local c0 = Telemetry.monotonicNow()
+                assert(Library.new{}:commitPublication(acct, {book_key = "wenku:p4", kind = "wenku", family_key = "p4.epub",
+                    profile_key = wzh.key, title = "P4", chapters = {}, pinned = true, format = "epub"}, r.path, r.sha256, r.bytes))
+                commit_s = Telemetry.monotonicNow() - c0
+            end)
+            acct:close()
+            os.execute("rm -rf '" .. acct_root .. "'")
+            assert(rv, "P4 download round " .. run_i .. ": " .. tostring(re and re.code))
+            assert(rv.sha256 == want, "streamed SHA-256 matches round " .. run_i)
+            last_v = rv
+            p4_runs[run_i] = {download_ms = rv.download_s * 1000, sha256_ms = rv.sha256_s * 1000,
+                verify_ms = rv.verify_s * 1000, verify_read_bytes = rv.verify_read_bytes,
+                parent_commit_ms = commit_s * 1000, total_ms = rtotal * 1000}
+            sha_runs[run_i], verify_runs[run_i] = rv.sha256_s * 1000, rv.verify_s * 1000
+            dl_runs[run_i], commit_runs[run_i], total_runs[run_i] = rv.download_s * 1000, commit_s * 1000, rtotal * 1000
         end
-        table.sort(sha_runs); table.sort(verify_runs)
-        v.sha256_s, v.verify_s = sha_runs[2], verify_runs[2]
-        results.p4 = {bytes = v.bytes, download_and_stream_sha256_ms = v.download_s * 1000, verify_ms = v.verify_s * 1000,
-            verify_read_bytes = v.verify_read_bytes, parent_commit_ms = commit_s * 1000, total_ms = total * 1000,
-            stream_sha256_ms = v.sha256_s * 1000, v01_sha256_ms = 558, runs = 3,
-            stream_sha256_runs_ms = {sha_runs[1] * 1000, sha_runs[2] * 1000, sha_runs[3] * 1000},
-            members = v.members, expanded_bytes = v.expanded_bytes}
+        local function med3(t) local c = {t[1], t[2], t[3]}; table.sort(c); return c[2] end
+        local sha_med, verify_med, dl_med, commit_med, total_med = med3(sha_runs), med3(verify_runs),
+            med3(dl_runs), med3(commit_runs), med3(total_runs)
+        results.p4 = {bytes = last_v.bytes, download_and_stream_sha256_ms = dl_med, verify_ms = verify_med,
+            verify_read_bytes = last_v.verify_read_bytes, parent_commit_ms = commit_med, total_ms = total_med,
+            stream_sha256_ms = sha_med, v01_sha256_ms = 558, runs = 3, per_run = p4_runs,
+            stream_sha256_runs_ms = sha_runs, verify_runs_ms = verify_runs,
+            members = last_v.members, expanded_bytes = last_v.expanded_bytes}
         -- BENCHMARK P4: the check after the download (v0.1: libarchive 22 ms + Lua SHA-256 558 ms on this
         -- sample, 591 ms) at least 10x faster. SHA-256 runs inside the download stream (it has no time of
         -- its own); the read-back pass's bytes are measured in the worker (rchar).
         results.p4.v01_after_download_ms = 591
         -- SHA-256 of the volume (v0.1: 558 ms of pure-Lua hashing on this sample) at least 20x faster;
         -- verification and SHA-256 are the medians of three downloads.
-        assert(v.sha256_s * 1000 * 20 <= 558, string.format("P4 SHA-256 %.1f ms", v.sha256_s * 1000))
-        assert(v.verify_read_bytes and v.verify_read_bytes > 0, "read-back bytes measured")
-        assert(v.verify_s * 1000 * 10 <= 591, string.format("P4 after-download check %.1f ms", v.verify_s * 1000))
-        print(string.format("PASS P4: %.2f MiB, download %.0f ms (SHA-256 in the stream %.1f ms), read-back verify %.0f ms (%.1f MiB read), parent commit %.1f ms",
-            v.bytes / 1048576, v.download_s * 1000, v.sha256_s * 1000, v.verify_s * 1000, v.verify_read_bytes / 1048576, commit_s * 1000))
+        assert(sha_med * 20 <= 558, string.format("P4 SHA-256 %.1f ms", sha_med))
+        assert(last_v.verify_read_bytes and last_v.verify_read_bytes > 0, "read-back bytes measured")
+        assert(verify_med * 10 <= 591, string.format("P4 after-download check %.1f ms", verify_med))
+        print(string.format("PASS P4: %.2f MiB, download med %.0f ms (SHA-256 in the stream med %.1f ms), read-back verify med %.0f ms (%.1f MiB read), parent commit med %.1f ms",
+            last_v.bytes / 1048576, dl_med, sha_med, verify_med, last_v.verify_read_bytes / 1048576, commit_med))
     end
 
-    -- P6: the worker settles back after the heavy tasks; a ping in between shows the state between tasks.
+    -- P6: the worker settles back after the heavy tasks; both RSS (frozen spec) and Anonymous heap
+    -- must be back within 2 MiB of idle, with whether it settled in place or via worker recycle recorded.
     local settle = Telemetry.monotonicNow() + 2
     while Telemetry.monotonicNow() < settle do coroutine.yield() end
     results.worker_settled = live_mem()
-    -- Back within 2 MiB of the idle heap, or replaced (heap_recycle) by a fresh worker at idle size.
     local again
     bus:submit("ping", {}, nil, function(v) again = v end)
     wait_until(function() return again end, 15, "ping")
     local bye = bus:lastBye()
     results.worker_recycled = again.pid ~= pong.pid and bye and bye.reason or nil
+    results.worker_settle_mode = results.worker_recycled and ("recycled:" .. results.worker_recycled) or "same_worker"
     results.worker_final = worker_mem(again.pid)
+    local rss_back = results.worker_final.rss_kib - results.worker_idle.rss_kib
     local heap_back = results.worker_final.anon_kib - results.worker_idle.anon_kib
+    results.worker_rss_delta_kib = rss_back
+    results.worker_anon_delta_kib = heap_back
+    assert(rss_back <= 2048, "RSS back within 2 MiB of idle: +" .. rss_back .. " KiB")
     assert(heap_back <= 2048, "heap back within 2 MiB of idle: +" .. heap_back .. " KiB")
     -- Peak over every worker of the run: the ones that exited (their bye) and the one alive now.
     local peak = assert(results.worker_final.hwm_kib, "peak of the live worker")
@@ -377,9 +531,8 @@ local scenario = function()
     end
     results.worker_peak_hwm_kib = peak
     assert(peak <= 64 * 1024, "task peak <= 64 MiB")
-    print(string.format("PASS P6: idle %d KiB (heap %d), task peak %d KiB, afterwards heap +%d KiB%s", results.worker_idle.rss_kib,
-        results.worker_idle.anon_kib, peak, heap_back,
-        results.worker_recycled and (" after " .. results.worker_recycled) or ""))
+    print(string.format("PASS P6: idle RSS %d KiB (anon %d), task peak %d KiB, afterwards RSS +%d KiB / anon +%d KiB (%s)",
+        results.worker_idle.rss_kib, results.worker_idle.anon_kib, peak, rss_back, heap_back, results.worker_settle_mode))
     bus:shutdown()
 end
 
