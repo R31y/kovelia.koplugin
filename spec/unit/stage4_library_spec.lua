@@ -204,6 +204,54 @@ return function(t)
         t.ok(lib:fragment(store, "web:hameln:1", "s2", "p1") and exists(f2.path), "the remaining record keeps its file")
     end)
 
+    t.test("Library: a failed retirement retried later never removes a revision committed again meanwhile", function()
+        local store = account()
+        local lib = Library.new{}
+        local SQ3 = require("lua-ljsqlite3/init")
+        local function on_db(sql)
+            local c = SQ3.open(store.root .. "/account.sqlite3")
+            local stmt = c:prepare(sql)
+            stmt:step(); stmt:close(); c:close()
+        end
+        now = 9001; local a = assert(lib:commitPublication(store, meta("rc"), staged("rca", "AAAA"), "sha-rca", 4))
+        now = 9002; local b = assert(lib:commitPublication(store, meta("rc"), staged("rcb", "BBBB"), "sha-rcb", 4))
+        on_db("CREATE TRIGGER kvl_keep_a BEFORE DELETE ON publications WHEN OLD.pub_id = '" .. a.pub_id
+            .. "' BEGIN SELECT RAISE(ABORT, 'test: kept'); END")
+        now = 9003; assert(lib:commitPublication(store, meta("rc"), staged("rcc", "CCCC"), "sha-rcc", 4))
+        t.ok(store:getPublication(a.pub_id) and #lib.retire_retry == 1, "A's retirement failed and waits")
+        on_db("DROP TRIGGER kvl_keep_a")
+        -- The same content again: A is the newest revision now; B is beyond the newest two.
+        now = 9004; local a2 = assert(lib:commitPublication(store, meta("rc"), staged("rca2", "AAAA"), "sha-rca", 4))
+        t.eq(a2.pub_id, a.pub_id)
+        local kept = store:getPublication(a.pub_id)
+        t.ok(kept and not kept.archived and exists(a.path), "A committed again stays readable with its file")
+        t.ok(store:getPublication(b.pub_id) == nil and not exists(b.path), "B retired instead")
+        t.eq(#lib.retire_retry, 0, "nothing left to retry")
+    end)
+
+    t.test("Library: a removal that failed is retried by a later instance of the same account's store", function()
+        local root = tmp .. "/acc-same"
+        mkdirs(root)
+        local function open_store()
+            return SqlStore.new{root = root, methods = AccountDB.STORE_METHODS, generation_methods = AccountDB.GENERATION_METHODS,
+                open = function() return AccountDB.open(root .. "/account.sqlite3", {account_key = "acct", clock = function() return now end}) end}
+        end
+        local store = open_store()
+        local lib = Library.new{}
+        now = 9101; local r1 = assert(lib:commitPublication(store, meta("same"), staged("s1"), "sha-s1", 100))
+        now = 9102; assert(lib:commitPublication(store, meta("same"), staged("s2"), "sha-s2", 100))
+        os.remove(r1.path); lfs.mkdir(r1.path); write(r1.path .. "/busy", "x")
+        now = 9103; assert(lib:commitPublication(store, meta("same"), staged("s3"), "sha-s3", 100))
+        t.ok(lfs.attributes(r1.path, "mode") == "directory", "left for later")
+        os.remove(r1.path .. "/busy")
+        store:retire()
+        -- Signed out and in again: a new store instance of the same account.
+        local again = open_store()
+        now = 9104; assert(lib:commitPublication(again, meta("next"), staged("n1"), "sha-n1", 100))
+        t.ok(lfs.attributes(r1.path, "mode") == nil, "removed through the new instance")
+        again:retire()
+    end)
+
     t.test("Library: a retired file that cannot be removed now is removed by the next maintenance", function()
         local store = account()
         local lib = Library.new{}

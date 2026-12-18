@@ -390,12 +390,15 @@ function Download:_retireBeyond(ctx, job, count)
     local prefix = job.spec.family_key .. "#"
     local covered = {}
     for _, id in ipairs(job.spec.chapter_ids or {}) do covered[id] = true end
-    for _, pub in ipairs(ctx.store:listPublications(job.book_key, job.spec.profile.key) or {}) do
+    local function is_beyond(_, pub)
         local rest = pub.kind == job.spec.kind and pub.family_key:sub(1, #prefix) == prefix and pub.family_key:sub(#prefix + 1)
         local n = rest and rest:match("^%d+$") and tonumber(rest)
-        local inside = n and n > count
-        for _, c in ipairs(inside and pub.chapters or {}) do if not covered[c.chapter_id] then inside = false end end
-        if inside then self.library:_retire(ctx.store, pub) end
+        if not (n and n > count) then return false end
+        for _, c in ipairs(pub.chapters or {}) do if not covered[c.chapter_id] then return false end end
+        return true
+    end
+    for _, pub in ipairs(ctx.store:listPublications(job.book_key, job.spec.profile.key) or {}) do
+        if is_beyond(ctx.store, pub) then self.library:_retire(ctx.store, pub, "beyond", is_beyond) end
     end
 end
 

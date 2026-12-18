@@ -182,6 +182,30 @@ return function(t)
         local NS = "http://www.idpf.org/2007/opf"
         local members = {["OEBPS/text/c1.xhtml"] = true, ["c&1.xhtml"] = true, ["c1.xhtml"] = true, ["Text/C1.xhtml"] = true}
         local ok = function(xml, path) return Verify.package(xml, path or "c.opf", members) end
+        -- Review r6 P1-8: a UTF-8 BOM at the start is allowed (container and OPF); one in the middle or
+        -- other text outside the root is not. Namespace URIs are bounded; many attributes sharing a long
+        -- URI are checked without copying it per attribute.
+        local BOM = "\239\187\191"
+        local base = '<?xml version="1.0"?><package xmlns="' .. NS .. '"><manifest><item id="a" href="c1.xhtml"/></manifest>'
+            .. '<spine><itemref idref="a"/></spine></package>'
+        t.ok(ok(BOM .. base), "OPF with a leading BOM")
+        t.ok(not ok(base:gsub("<package", BOM .. "<package", 1)), "a BOM after the XML declaration")
+        t.ok(not ok(base .. "x"), "text after the root")
+        local BOM_CNS = "urn:oasis:names:tc:opendocument:xmlns:container"
+        t.eq(Verify.rootfile(BOM .. '<container xmlns="' .. BOM_CNS .. '"><rootfiles><rootfile full-path="OEBPS/c.opf"/></rootfiles></container>'),
+            "OEBPS/c.opf", "container with a leading BOM")
+        t.ok(not ok((base:gsub('<package ', '<package xmlns:l="urn:' .. string.rep("u", 5000) .. '" '))), "namespace URI over the limit")
+        local uri = "urn:" .. string.rep("u", 4000)
+        local many = {}
+        for i = 1, 200 do many[#many + 1] = "l:k" .. i .. '="v"' end
+        t.ok(ok((base:gsub('<package ', '<package xmlns:l="' .. uri .. '" ' .. table.concat(many, " ") .. " "))),
+            "200 attributes in one long namespace")
+        local dup = {}
+        for i = 1, 3 do dup[#dup + 1] = "l" .. i .. ':k="v"' end
+        local decls = {}
+        for i = 1, 3 do decls[#decls + 1] = "xmlns:l" .. i .. '="' .. uri .. '"' end
+        t.ok(not ok((base:gsub('<package ', '<package ' .. table.concat(decls, " ") .. " " .. table.concat(dup, " ") .. " "))),
+            "the same expanded name through three prefixes")
         -- Mixed prefixes bound to the same namespace, OPF in a subdirectory, href with ../.
         t.ok(ok('<opf:package xmlns:opf="' .. NS .. '" xmlns="' .. NS .. '"><manifest><item id="a" href="../text/c1.xhtml"/>'
             .. '</manifest><spine><itemref idref="a"/></spine></opf:package>', "OEBPS/opf/content.opf"), "default and prefix mixed")
@@ -302,6 +326,16 @@ return function(t)
         t.ok(Verify.file(tmp .. "/brk_quote.txt", "卷.txt"), 'plain text starting with [" is accepted')
         write(tmp .. "/brk_chunk.txt", "[\n" .. string.rep("正文句子。\n", 40000))
         t.ok(Verify.file(tmp .. "/brk_chunk.txt", "卷.txt"), "cross-chunk plain text starting with '['")
+        -- Review r6 P2-6: a JSON body of any size is refused (streamed, not buffered); nesting beyond the
+        -- recognizer's depth while still JSON is refused; the same size of plain text is accepted.
+        write(tmp .. "/jbig.txt", '{"error": "' .. string.rep("x", 300 * 1024) .. '", "items": [' .. string.rep('"long string",', 20000) .. '0]}')
+        t.ok(not Verify.file(tmp .. "/jbig.txt", "卷.txt"), "a JSON object far beyond 64 KiB")
+        write(tmp .. "/jdeep.txt", string.rep("[", 80) .. string.rep("]", 80))
+        t.ok(not Verify.file(tmp .. "/jdeep.txt", "卷.txt"), "JSON nested beyond the depth limit")
+        write(tmp .. "/jbigtext.txt", "[" .. string.rep("第一章 正文开始了。", 30000))
+        t.ok(Verify.file(tmp .. "/jbigtext.txt", "卷.txt"), "plain text of the same size starting with '['")
+        write(tmp .. "/jtrail.txt", '{"a": 1} 之后是正文')
+        t.ok(Verify.file(tmp .. "/jtrail.txt", "卷.txt"), "a JSON-like start followed by text")
     end)
 
     t.test("Verify: TXT keeps its type; pages, errors, binary and mismatched types are refused", function()

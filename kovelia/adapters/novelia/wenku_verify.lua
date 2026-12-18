@@ -7,7 +7,6 @@
 -- in memory is bounded in total. TXT keeps its type; the whole file must be text (its first content no
 -- web page or error payload, no control bytes anywhere). Both yield every 256 KiB read.
 local Errors = require("kovelia.core.domain.errors")
-local JsonFast = require("kovelia.core.infra.json_fast")
 
 local Verify = {}
 
@@ -130,6 +129,7 @@ end
 
 Verify.MAX_ATTRIBUTES = 256
 Verify.MAX_PREFIXES = 64
+Verify.MAX_NS_URI_BYTES = 4096
 local YIELD_SCAN_BYTES = 64 * 1024
 -- XML names: ASCII letters, digits and punctuation, plus any byte of a UTF-8 sequence.
 -- Split into start-byte and continuation-byte classes so every match is strictly linear (no
@@ -153,8 +153,7 @@ local function split_qname(qname)
     return nil
 end
 
--- Accounts `delta` scanned bytes toward `since_ref`, yielding once per YIELD_SCAN_BYTES chunk so a
--- single huge token (long attribute value, long tag, comment) still yields periodically.
+-- Accounts `delta` scanned bytes toward `since_ref`, yielding once per YIELD_SCAN_BYTES chunk.
 local function account_bytes(delta, yield, since_ref)
     if delta <= 0 then return true end
     since_ref[1] = since_ref[1] + delta
@@ -165,37 +164,86 @@ local function account_bytes(delta, yield, since_ref)
     return true
 end
 
+-- Bounded chunk search for literal `needle` starting at `from`. Scans at most YIELD_SCAN_BYTES per
+-- chunk (so each byte is visited once and yield runs BEFORE scanning further). Returns match index,
+-- false if absent, or nil + err when cancelled.
+-- Windows start small and double up to YIELD_SCAN_BYTES, so a nearby match costs only the distance
+-- to it (no 64 KiB copy per short token) while a far one is still scanned chunk by chunk.
+local FIRST_WINDOW = 256
+local function find_literal_yield(xml, needle, from, yield, since_ref)
+    local pos, len, nlen, window = from, #xml, #needle, FIRST_WINDOW
+    while pos <= len do
+        local chunk_end = math.min(len, pos + window - 1)
+        window = math.min(window * 2, YIELD_SCAN_BYTES)
+        local slice_end = math.min(len, chunk_end + nlen - 1)
+        local rel = xml:sub(pos, slice_end):find(needle, 1, true)
+        if rel then
+            local found = pos + rel - 1
+            if not account_bytes(found + nlen - pos, yield, since_ref) then
+                return nil, Errors.new("CANCELLED", "已取消")
+            end
+            return found
+        end
+        if not account_bytes(chunk_end - pos + 1, yield, since_ref) then
+            return nil, Errors.new("CANCELLED", "已取消")
+        end
+        pos = chunk_end + 1
+    end
+    return false
+end
+
+-- Bounded chunk search for a single-byte character class pattern (no multi-byte matches).
+local function find_char_yield(xml, pat, from, yield, since_ref)
+    local pos, len, window = from, #xml, FIRST_WINDOW
+    while pos <= len do
+        local chunk_end = math.min(len, pos + window - 1)
+        window = math.min(window * 2, YIELD_SCAN_BYTES)
+        local rel = xml:sub(pos, chunk_end):find(pat)
+        if rel then
+            local found = pos + rel - 1
+            if not account_bytes(found - pos + 1, yield, since_ref) then
+                return nil, Errors.new("CANCELLED", "已取消")
+            end
+            return found
+        end
+        if not account_bytes(chunk_end - pos + 1, yield, since_ref) then
+            return nil, Errors.new("CANCELLED", "已取消")
+        end
+        pos = chunk_end + 1
+    end
+    return false
+end
+
 -- The attribute area of a start tag, consumed in order: name, '=', a quoted value, whitespace between.
 -- Linear scan without overlapping patterns; rejects raw '<' inside attribute values, repeated QNames,
--- malformed QNames, or anything left over. Calls yield per YIELD_SCAN_BYTES scanned.
--- Returns attrs (table) or false (malformed), or nil + err (cancelled).
+-- malformed QNames, or anything left over. Uses bounded chunk searches so huge attribute values yield
+-- as they are scanned. Returns attrs (table), false (malformed), or nil + err (cancelled).
 local function attributes(text, yield, since_ref)
     local out, n, pos, len = {}, 0, 1, #text
     while true do
-        local s = text:find("%S", pos)
-        if not s then
-            if not account_bytes(len - pos + 1, yield, since_ref) then return nil, Errors.new("CANCELLED", "已取消") end
-            return out
-        end
-        if not account_bytes(s - pos, yield, since_ref) then return nil, Errors.new("CANCELLED", "已取消") end
+        local s, se = find_char_yield(text, "%S", pos, yield, since_ref)
+        if s == nil then return nil, se end
+        if not s then return out end
         pos = s
-        -- Single linear scan of the attribute name (every byte matched once, no backtracking).
-        local name_end = text:find("[^%w_%.%-:\128-\255]", pos)
+        -- Single linear scan of the attribute name (bounded per chunk).
+        local name_end, ne = find_char_yield(text, "[^%w_%.%-:\128-\255]", pos, yield, since_ref)
+        if name_end == nil then return nil, ne end
         local name = name_end and text:sub(pos, name_end - 1) or text:sub(pos)
-        if not account_bytes(#name, yield, since_ref) then return nil, Errors.new("CANCELLED", "已取消") end
         if #name == 0 or not split_qname(name) then return false end
         pos = pos + #name
-        local eq = text:find("%S", pos)
+        local eq, eqe = find_char_yield(text, "%S", pos, yield, since_ref)
+        if eq == nil then return nil, eqe end
         if not eq or text:sub(eq, eq) ~= "=" then return false end
         pos = eq + 1
-        local qs = text:find("%S", pos)
+        local qs, qse = find_char_yield(text, "%S", pos, yield, since_ref)
+        if qs == nil then return nil, qse end
         if not qs then return false end
         local q = text:sub(qs, qs)
         if q ~= '"' and q ~= "'" then return false end
-        local close = text:find(q, qs + 1, true)
+        local close, ce = find_literal_yield(text, q, qs + 1, yield, since_ref)
+        if close == nil then return nil, ce end
         if not close then return false end
         local raw_val = text:sub(qs + 1, close - 1)
-        if not account_bytes(close - pos + 1, yield, since_ref) then return nil, Errors.new("CANCELLED", "已取消") end
         if raw_val:find("<", 1, true) then return false end
         if out[name] ~= nil then return false end
         n = n + 1
@@ -208,23 +256,19 @@ local function attributes(text, yield, since_ref)
 end
 
 -- The end of a DOCTYPE declaration starting at s ("<!DOCTYPE"): quoted literals, comments and
--- processing instructions inside the internal subset are skipped, so a '>' or ']' in them does not end
--- it. Returns the position of its closing '>', false for malformed, or nil + err when cancelled.
+-- processing instructions inside the internal subset are skipped with bounded chunk searches.
+-- Returns the position of its closing '>', false for malformed, or nil + err when cancelled.
 local function doctype_end(xml, s, yield, since_ref)
     local i, subset = s + 9, false
     while true do
-        local j = xml:find(subset and "[\"'<%]]" or "[\"'%[>]", i)
+        local j, je = find_char_yield(xml, subset and "[\"'<%]]" or "[\"'%[>]", i, yield, since_ref)
+        if j == nil then return nil, je end
         if not j then return false end
-        since_ref[1] = since_ref[1] + (j - i + 1)
-        if since_ref[1] >= YIELD_SCAN_BYTES then
-            since_ref[1] = 0
-            if yield and not yield() then return nil, Errors.new("CANCELLED", "已取消") end
-        end
         local ch = xml:sub(j, j)
         if ch == '"' or ch == "'" then
-            local k = xml:find(ch, j + 1, true)
+            local k, ke = find_literal_yield(xml, ch, j + 1, yield, since_ref)
+            if k == nil then return nil, ke end
             if not k then return false end
-            since_ref[1] = since_ref[1] + (k - j)
             i = k + 1
         elseif ch == "[" then
             subset, i = true, j + 1
@@ -233,14 +277,14 @@ local function doctype_end(xml, s, yield, since_ref)
         elseif ch == ">" then
             return j
         elseif xml:sub(j, j + 3) == "<!--" then
-            local k = xml:find("-->", j + 4, true)
+            local k, ke = find_literal_yield(xml, "-->", j + 4, yield, since_ref)
+            if k == nil then return nil, ke end
             if not k then return false end
-            since_ref[1] = since_ref[1] + (k + 2 - j)
             i = k + 3
         elseif xml:sub(j, j + 1) == "<?" then
-            local k = xml:find("?>", j + 2, true)
+            local k, ke = find_literal_yield(xml, "?>", j + 2, yield, since_ref)
+            if k == nil then return nil, ke end
             if not k then return false end
-            since_ref[1] = since_ref[1] + (k + 1 - j)
             i = k + 2
         else
             i = j + 1
@@ -248,63 +292,27 @@ local function doctype_end(xml, s, yield, since_ref)
     end
 end
 
--- Scans forward in `xml` from `from` for literal `needle` while accounting bytes toward `since_ref`
--- so large comments/CDATA/PIs yield every YIELD_SCAN_BYTES. Returns match index, false, or nil + err.
-local function find_literal_yield(xml, needle, from, yield, since_ref)
-    local pos, len = from, #xml
-    while pos <= len do
-        local e = xml:find(needle, pos, true)
-        local span = (e and (e + #needle - 1) or len) - pos + 1
-        if span > YIELD_SCAN_BYTES then
-            -- Advance in YIELD_SCAN_BYTES chunks so long skips still check cancellation periodically.
-            local step = math.min(pos + YIELD_SCAN_BYTES - 1, e and (e + #needle - 1) or len)
-            since_ref[1] = since_ref[1] + (step - pos + 1)
-            if since_ref[1] >= YIELD_SCAN_BYTES then
-                since_ref[1] = 0
-                if yield and not yield() then return nil, Errors.new("CANCELLED", "已取消") end
-            end
-            if e and step >= e then return e end
-            pos = step + 1
-        else
-            since_ref[1] = since_ref[1] + span
-            if since_ref[1] >= YIELD_SCAN_BYTES then
-                since_ref[1] = 0
-                if yield and not yield() then return nil, Errors.new("CANCELLED", "已取消") end
-            end
-            return e or false
-        end
-    end
-    return false
-end
-
 -- Walks the elements of `xml` in document order, with their namespace (resolved through the xmlns
 -- declarations in scope) and parent: fn(element) for every start tag, where element = {name (local),
--- uri, attrs, parent}. Comments, CDATA, processing instructions and the DOCTYPE are skipped; only
--- whitespace, comments, PIs and (before root) DOCTYPE are allowed outside the root element; every
--- element and attribute prefix must be bound in scope, and expanded attribute names must be unique;
--- raw '<' is forbidden inside attribute values; every end tag must close the open element; exactly one
--- root element. Bounded in elements, depth, attributes and prefixes in scope; yields every
--- YIELD_ELEMENTS elements and every YIELD_SCAN_BYTES scanned across all branches.
+-- uri, attrs, parent}. An optional UTF-8 BOM at byte 1 is consumed; only whitespace, comments, PIs
+-- and (before root) DOCTYPE are allowed outside the root element; every element and attribute prefix
+-- must be bound in scope; expanded attribute names are checked via nested tables (zero URI copying);
+-- xmlns URIs are capped at MAX_NS_URI_BYTES; raw '<' is forbidden inside attribute values; every end
+-- tag must close the open element; exactly one root element. All scanning branches advance in bounded
+-- YIELD_SCAN_BYTES chunks.
 local function walk(xml, fn, yield)
     local pos, count, roots, since_ref = 1, 0, 0, {0}
+    if xml:sub(1, 3) == "\239\187\191" then pos = 4 end
     local top = {ns = {xml = "http://www.w3.org/XML/1998/namespace"}, prefixes = 1, depth = 0}
     while true do
-        local s = xml:find("<", pos, true)
+        local s, se = find_literal_yield(xml, "<", pos, yield, since_ref)
+        if s == nil then return nil, se end
         if not s then
             -- Text after the closing root tag must be whitespace only.
             if pos <= #xml and xml:find("%S", pos) then return false end
-            since_ref[1] = since_ref[1] + (#xml - pos + 1)
-            if since_ref[1] >= YIELD_SCAN_BYTES and yield and not yield() then
-                return nil, Errors.new("CANCELLED", "已取消")
-            end
             return top.depth == 0 and roots == 1
         end
         if top.depth == 0 and s > pos and xml:sub(pos, s - 1):find("%S") then return false end
-        since_ref[1] = since_ref[1] + (s - pos)
-        if since_ref[1] >= YIELD_SCAN_BYTES then
-            since_ref[1] = 0
-            if yield and not yield() then return nil, Errors.new("CANCELLED", "已取消") end
-        end
         if xml:sub(s, s + 3) == "<!--" then
             local e, ce = find_literal_yield(xml, "-->", s + 4, yield, since_ref)
             if e == nil then return nil, ce end
@@ -332,13 +340,14 @@ local function walk(xml, fn, yield)
         else
             local i, quote = s + 1, nil
             while true do
-                local next_i = xml:find(quote or "[\"'>]", i, quote ~= nil)
-                if not next_i then return false end
-                since_ref[1] = since_ref[1] + (next_i - i + 1)
-                if since_ref[1] >= YIELD_SCAN_BYTES then
-                    since_ref[1] = 0
-                    if yield and not yield() then return nil, Errors.new("CANCELLED", "已取消") end
+                local next_i, ne
+                if quote then
+                    next_i, ne = find_literal_yield(xml, quote, i, yield, since_ref)
+                else
+                    next_i, ne = find_char_yield(xml, "[\"'>]", i, yield, since_ref)
                 end
+                if next_i == nil then return nil, ne end
+                if not next_i then return false end
                 local ch = xml:sub(next_i, next_i)
                 if quote then quote = nil
                 elseif ch == ">" then i = next_i; break
@@ -373,6 +382,7 @@ local function walk(xml, fn, yield)
                     local prefix = k == "xmlns" and "" or k:match("^xmlns:(.+)$")
                     if prefix then
                         if prefix ~= "" and not prefix:find("^" .. NAME .. "$") then return false end
+                        if #v > Verify.MAX_NS_URI_BYTES then return false end
                         if ns == top.ns then
                             ns = {}
                             for a, b in pairs(top.ns) do ns[a] = b end
@@ -382,7 +392,8 @@ local function walk(xml, fn, yield)
                         ns[prefix] = v
                     end
                 end
-                -- Verify attribute prefixes are bound and expanded names ({uri}local) are unique.
+                -- Verify attribute prefixes are bound and expanded names are unique using nested
+                -- tables (expanded[uri][local] = true) so namespace URIs are never copied per attr.
                 local expanded = {}
                 for k in pairs(attrs) do
                     if k ~= "xmlns" and not k:match("^xmlns:") then
@@ -393,9 +404,10 @@ local function walk(xml, fn, yield)
                             auri = ns[ap]
                             if auri == nil or auri == "" then return false end
                         end
-                        local ek = auri .. "\0" .. al
-                        if expanded[ek] then return false end
-                        expanded[ek] = true
+                        local bucket = expanded[auri]
+                        if not bucket then bucket = {}; expanded[auri] = bucket end
+                        if bucket[al] then return false end
+                        bucket[al] = true
                     end
                 end
                 local prefix = colon == ":" and prefix_or_name or ""
@@ -472,7 +484,7 @@ function Verify.package(xml, opf_path, members, yield)
         return false
     end
     local base_dir = opf_path:match("^(.*)/[^/]*$") or ""
-    local resolved = {}
+    local resolved, resolve_bytes = {}, 0
     for idx, idref in ipairs(itemrefs) do
         local href = items[idref]
         if not href then return false end
@@ -480,78 +492,173 @@ function Verify.package(xml, opf_path, members, yield)
         if member == nil then
             member = resolve(base_dir, href) or false
             resolved[href] = member
+            resolve_bytes = resolve_bytes + #href
         end
         if not member or not (members and members[member]) then return false end
-        if idx % YIELD_ELEMENTS == 0 and yield and not yield() then return nil, Errors.new("CANCELLED", "已取消") end
+        if (idx % YIELD_ELEMENTS == 0 or resolve_bytes >= YIELD_SCAN_BYTES) then
+            resolve_bytes = 0
+            if yield and not yield() then return nil, Errors.new("CANCELLED", "已取消") end
+        end
     end
     return true
 end
 
 -- The whole file is read: control bytes anywhere mean binary data, not text; the first content after a
--- BOM and blank space (wherever it starts) must not be a web page or an error payload. A candidate
--- JSON body ('{' or '[') is buffered up to MAX_JSON_PROBE_BYTES: valid JSON objects or arrays are
--- rejected while plain text starting with '[' (e.g. "[1] 第一章", '["台词"]') or exceeding the probe
--- cap is accepted as novel text.
-Verify.MAX_JSON_PROBE_BYTES = 64 * 1024
+-- BOM and blank space (wherever it starts) must not be a web page or an error payload. When the first
+-- non-blank byte is '{' or '[', an O(1)-memory streaming RFC 8259 JSON recognizer runs across chunks:
+--   * any invalid JSON syntax immediately marks it plain text (so "[1] 第一章", '["台词" 并非 JSON]'
+--     and arbitrarily large novels starting with '[' are accepted);
+--   * a complete valid JSON object or array of ANY size is rejected;
+--   * nesting deeper than MAX_JSON_DEPTH while remaining valid JSON syntax is conservatively rejected
+--     as a JSON payload rather than silently accepted.
+Verify.MAX_JSON_DEPTH = 64
 
 local function page_like(text)
     local content = text:lower()
     return content:match("^<!doctype") or content:match("^<html") or content:match("^<%?xml")
 end
 
--- Streams bytes into a bounded JSON probe buffer, collapsing whitespace outside quoted strings
--- so heavily-indented JSON error bodies still fit under MAX_JSON_PROBE_BYTES.
-local function append_json_probe(state, chunk)
-    local out = state.buf
+-- O(1)-memory streaming RFC 8259 JSON recognizer (for root objects/arrays).
+-- status: "active" | "done" (valid complete JSON) | "not_json" | "too_deep"
+local function json_stream_new()
+    return {status = "active", stack = {}, expect = "value", str_esc = false, str_u = 0,
+        lit = nil, lit_pos = 0, num = nil}
+end
+
+local function json_after_value(st)
+    local n = #st.stack
+    if n == 0 then
+        st.expect = "eof"
+    elseif st.stack[n] == "{" then
+        st.expect = "obj_comma_or_end"
+    else
+        st.expect = "arr_comma_or_end"
+    end
+end
+
+local function json_stream_feed(st, chunk)
     local i, len = 1, #chunk
-    while i <= len do
+    while i <= len and st.status == "active" do
         local ch = chunk:sub(i, i)
-        if state.in_str then
-            if state.esc then
-                state.esc = false
-                out[#out + 1] = ch; state.bytes = state.bytes + 1
+        local ex = st.expect
+        if ex == "string" or ex == "obj_key_str" then
+            if st.str_u > 0 then
+                if not ch:match("%x") then st.status = "not_json"; return end
+                st.str_u = st.str_u - 1
+                i = i + 1
+            elseif st.str_esc then
+                st.str_esc = false
+                if ch == "u" then
+                    st.str_u = 4
+                elseif not ch:match('^["\\/bfnrt]$') then
+                    st.status = "not_json"; return
+                end
                 i = i + 1
             elseif ch == "\\" then
-                state.esc = true
-                out[#out + 1] = ch; state.bytes = state.bytes + 1
+                st.str_esc = true; i = i + 1
+            elseif ch == '"' then
+                i = i + 1
+                if ex == "obj_key_str" then st.expect = "obj_colon" else json_after_value(st) end
+            else
+                -- Fast skip to next quote or backslash inside long JSON strings.
+                local next_sp = chunk:find('["\\]', i)
+                i = next_sp or (len + 1)
+            end
+        elseif ex == "lit" then
+            if ch ~= st.lit:sub(st.lit_pos, st.lit_pos) then st.status = "not_json"; return end
+            st.lit_pos = st.lit_pos + 1
+            i = i + 1
+            if st.lit_pos > #st.lit then st.lit = nil; json_after_value(st) end
+        elseif ex == "num" then
+            local phase = st.num
+            if phase == "sign" then
+                if ch == "0" then st.num = "zero"; i = i + 1
+                elseif ch:match("[1-9]") then st.num = "int"; i = i + 1
+                else st.status = "not_json"; return end
+            elseif phase == "zero" then
+                if ch == "." then st.num = "dot"; i = i + 1
+                elseif ch == "e" or ch == "E" then st.num = "exp_sign"; i = i + 1
+                else st.num = nil; json_after_value(st) end
+            elseif phase == "int" then
+                if ch:match("%d") then i = i + 1
+                elseif ch == "." then st.num = "dot"; i = i + 1
+                elseif ch == "e" or ch == "E" then st.num = "exp_sign"; i = i + 1
+                else st.num = nil; json_after_value(st) end
+            elseif phase == "dot" then
+                if ch:match("%d") then st.num = "frac"; i = i + 1 else st.status = "not_json"; return end
+            elseif phase == "frac" then
+                if ch:match("%d") then i = i + 1
+                elseif ch == "e" or ch == "E" then st.num = "exp_sign"; i = i + 1
+                else st.num = nil; json_after_value(st) end
+            elseif phase == "exp_sign" then
+                if ch == "+" or ch == "-" then st.num = "exp_d"; i = i + 1
+                elseif ch:match("%d") then st.num = "exp"; i = i + 1
+                else st.status = "not_json"; return end
+            elseif phase == "exp_d" then
+                if ch:match("%d") then st.num = "exp"; i = i + 1 else st.status = "not_json"; return end
+            elseif phase == "exp" then
+                if ch:match("%d") then i = i + 1 else st.num = nil; json_after_value(st) end
+            end
+        elseif ch == " " or ch == "\t" or ch == "\r" or ch == "\n" then
+            local ns = chunk:find("[^ \t\r\n]", i)
+            i = ns or (len + 1)
+        elseif ex == "eof" then
+            st.status = "not_json"; return
+        elseif ex == "obj_key_or_end" then
+            if ch == "}" then st.stack[#st.stack] = nil; i = i + 1; json_after_value(st)
+            elseif ch == '"' then st.expect = "obj_key_str"; i = i + 1
+            else st.status = "not_json"; return end
+        elseif ex == "obj_key" then
+            if ch == '"' then st.expect = "obj_key_str"; i = i + 1
+            else st.status = "not_json"; return end
+        elseif ex == "obj_colon" then
+            if ch == ":" then st.expect = "value"; i = i + 1
+            else st.status = "not_json"; return end
+        elseif ex == "obj_comma_or_end" then
+            if ch == "," then st.expect = "obj_key"; i = i + 1
+            elseif ch == "}" then st.stack[#st.stack] = nil; i = i + 1; json_after_value(st)
+            else st.status = "not_json"; return end
+        elseif ex == "arr_val_or_end" then
+            if ch == "]" then st.stack[#st.stack] = nil; i = i + 1; json_after_value(st)
+            else st.expect = "value" end
+        elseif ex == "arr_comma_or_end" then
+            if ch == "," then st.expect = "value"; i = i + 1
+            elseif ch == "]" then st.stack[#st.stack] = nil; i = i + 1; json_after_value(st)
+            else st.status = "not_json"; return end
+        elseif ex == "value" then
+            if ch == "{" or ch == "[" then
+                if #st.stack >= Verify.MAX_JSON_DEPTH then st.status = "too_deep"; return end
+                st.stack[#st.stack + 1] = ch
+                st.expect = ch == "{" and "obj_key_or_end" or "arr_val_or_end"
                 i = i + 1
             elseif ch == '"' then
-                state.in_str = false
-                out[#out + 1] = ch; state.bytes = state.bytes + 1
-                i = i + 1
+                st.expect = "string"; i = i + 1
+            elseif ch == "t" then
+                st.expect = "lit"; st.lit = "true"; st.lit_pos = 2; i = i + 1
+            elseif ch == "f" then
+                st.expect = "lit"; st.lit = "false"; st.lit_pos = 2; i = i + 1
+            elseif ch == "n" then
+                st.expect = "lit"; st.lit = "null"; st.lit_pos = 2; i = i + 1
+            elseif ch == "-" then
+                st.expect = "num"; st.num = "sign"; i = i + 1
+            elseif ch == "0" then
+                st.expect = "num"; st.num = "zero"; i = i + 1
+            elseif ch:match("[1-9]") then
+                st.expect = "num"; st.num = "int"; i = i + 1
             else
-                local next_special = chunk:find('["\\]', i)
-                local slice = next_special and chunk:sub(i, next_special - 1) or chunk:sub(i)
-                out[#out + 1] = slice; state.bytes = state.bytes + #slice
-                i = next_special or (len + 1)
+                st.status = "not_json"; return
             end
-        else
-            if ch:match("%s") then
-                if not state.ws then
-                    out[#out + 1] = " "; state.bytes = state.bytes + 1
-                    state.ws = true
-                end
-                local ns = chunk:find("%S", i)
-                i = ns or (len + 1)
-            else
-                state.ws = false
-                if ch == '"' then
-                    state.in_str = true
-                    out[#out + 1] = ch; state.bytes = state.bytes + 1
-                    i = i + 1
-                else
-                    local next_br = chunk:find('[%s"]', i)
-                    local slice = next_br and chunk:sub(i, next_br - 1) or chunk:sub(i)
-                    out[#out + 1] = slice; state.bytes = state.bytes + #slice
-                    i = next_br or (len + 1)
-                end
-            end
-        end
-        if state.bytes > Verify.MAX_JSON_PROBE_BYTES then
-            state.aborted = true; state.buf = nil
-            return
         end
     end
+end
+
+local function json_stream_finish(st)
+    if st.status == "too_deep" then return true end
+    if st.status == "not_json" then return false end
+    if st.expect == "num" and (st.num == "zero" or st.num == "int" or st.num == "frac" or st.num == "exp") then
+        st.num = nil; json_after_value(st)
+    end
+    return st.expect == "eof" and #st.stack == 0
 end
 
 function Verify.txt(path, yield)
@@ -577,7 +684,7 @@ function Verify.txt(path, yield)
             if lead == "" then content = chunk:match("^%s*(.*)$") end
             if lead == "" and content ~= "" then
                 local c1 = content:sub(1, 1)
-                if c1 == "{" or c1 == "[" then jstate = {buf = {}, bytes = 0, in_str = false, esc = false, ws = false, aborted = false} end
+                if c1 == "{" or c1 == "[" then jstate = json_stream_new() end
             end
             lead = lead .. content:sub(1, 32 - #lead)
             if #lead >= 16 then
@@ -585,8 +692,12 @@ function Verify.txt(path, yield)
                 if page_like(lead) then f:close(); return bad("TXT 内容包含网页、错误响应或不支持的编码") end
             end
         end
-        if jstate and not jstate.aborted and content ~= "" then
-            append_json_probe(jstate, content)
+        if jstate and jstate.status == "active" and content ~= "" then
+            json_stream_feed(jstate, content)
+            if jstate.status == "too_deep" then
+                f:close()
+                return bad("TXT 内容包含网页、错误响应或不支持的编码")
+            end
         end
         if yield and not yield() then f:close(); return nil, Errors.new("CANCELLED", "已取消") end
     end
@@ -594,12 +705,8 @@ function Verify.txt(path, yield)
         if lead == "" then return bad("下载文件为空") end
         if page_like(lead) then return bad("TXT 内容包含网页、错误响应或不支持的编码") end
     end
-    if jstate and not jstate.aborted and jstate.buf then
-        local body = table.concat(jstate.buf)
-        local decoded = JsonFast.decode(body, {max_bytes = Verify.MAX_JSON_PROBE_BYTES})
-        if type(decoded) == "table" then
-            return bad("TXT 内容包含网页、错误响应或不支持的编码")
-        end
+    if jstate and json_stream_finish(jstate) then
+        return bad("TXT 内容包含网页、错误响应或不支持的编码")
     end
     return {format = "txt", bytes_read = bytes}
 end

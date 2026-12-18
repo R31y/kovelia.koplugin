@@ -31,7 +31,7 @@ function Library.new(opts)
     opts = opts or {}
     return setmetatable({lfs = filesystem(), is_protected = opts.is_protected or Library.hasSidecar,
         prefetch_budget = opts.prefetch_budget or Library.PREFETCH_BUDGET, active = opts.active, pins = {},
-        orphans = {}, leftover = {}, retire_retry = {}}, Library)
+        orphans = {}, leftover = {}, retire_retry = {}, stores = {}}, Library)
 end
 
 local function fkey(book_key, chapter_id, profile_key) return book_key .. "\0" .. chapter_id .. "\0" .. profile_key end
@@ -121,47 +121,114 @@ function Library:commitFragment(store, book_key, res)
     return rec
 end
 
--- A file to remove. One that cannot be removed now stays listed and is tried again by maintenance.
+-- Stable key for an account store: its root directory (derived from the account, never nil, and the
+-- same for every instance a re-login opens), so it survives store retirement across account switches.
+local function acct_key(store)
+    return store and store.root or "default"
+end
+
+-- A file to remove. One that cannot be removed now stays listed under the account key and is tried
+-- again by maintenance.
 function Library:_unlink(store, path)
     if os.remove(path) or self.lfs.attributes(path, "mode") == nil then
         self.leftover[path] = nil
         return true
     end
-    self.leftover[path] = store
+    self.leftover[path] = acct_key(store)
     return false
 end
 
--- Removes the files of `paths` (a set) that no stored fragment refers to. false when the fragments
--- cannot be read (nothing is removed then).
+-- Removes the files of `paths` (a set) that no stored fragment refers to. When fragments cannot be
+-- read, every candidate stays queued in leftover under the account key for later maintenance.
 function Library:_removeUnreferenced(store, paths)
+    local akey = acct_key(store)
+    self.stores[akey] = store
     local fragments = store:allFragments()
-    if not fragments then return false end
+    if not fragments then
+        for path in pairs(paths) do
+            if self.pins[path] then self.orphans[path] = akey else self.leftover[path] = akey end
+        end
+        return false
+    end
     for _, f in ipairs(fragments) do
         paths[f.path] = nil
         for _, a in ipairs(f.assets) do paths[a.path] = nil end
     end
     for path in pairs(paths) do
         -- A pinned file goes when its last pin is released (unpinFiles checks it again then).
-        if self.pins[path] then self.orphans[path] = store else self:_unlink(store, path) end
+        if self.pins[path] then self.orphans[path] = akey else self:_unlink(store, path) end
     end
     return true
 end
 
--- Retirements and removals that failed before: tried again (a store of another account is left to
--- its own maintenance).
+-- Drops any queued retirement targeting `pub_id` in `store`'s account (e.g. when the publication is
+-- freshly re-committed and is now current again).
+function Library:_cancelRetire(store, pub_id)
+    local akey = acct_key(store)
+    local kept = {}
+    for _, item in ipairs(self.retire_retry) do
+        if not (item.account == akey and item.pub.pub_id == pub_id) then kept[#kept + 1] = item end
+    end
+    self.retire_retry = kept
+end
+
+-- Re-checks whether a previously failed retirement is still stale before executing it. A
+-- publication re-committed in the meantime has a newer created_at/family position and stays alive.
+function Library:_stillStale(store, item)
+    local cur = store:getPublication(item.pub.pub_id)
+    if not cur or cur.archived then return false end
+    if item.kind == "revision" then
+        local fam = {}
+        for _, p in ipairs(store:listPublications(cur.book_key, cur.profile_key) or {}) do
+            if p.kind == cur.kind and p.family_key == cur.family_key and not p.archived then
+                fam[#fam + 1] = p
+            end
+        end
+        for i = 1, math.min(Library.KEEP_REVISIONS, #fam) do
+            if fam[i].pub_id == cur.pub_id then return false end
+        end
+        return true
+    elseif item.kind == "beyond" then
+        return item.still_beyond and item.still_beyond(store, cur) or false
+    end
+    return false
+end
+
+-- Retirements, unpinned orphans and removals that failed before: tried again under the account's
+-- stable key (survives account switch and re-login).
 function Library:_maintain(store)
+    local akey = acct_key(store)
+    self.stores[akey] = store
     local retry = self.retire_retry
     self.retire_retry = {}
     for _, item in ipairs(retry) do
-        if item.store == store then self:_retire(store, item.pub) else self.retire_retry[#self.retire_retry + 1] = item end
+        if item.account == akey then
+            if self:_stillStale(store, item) then
+                self:_retire(store, item.pub, item.kind, item.still_beyond)
+            end
+        else
+            self.retire_retry[#self.retire_retry + 1] = item
+        end
     end
     local files = {}
-    for path, s in pairs(self.leftover) do if s == store then files[path] = true end end
+    for path, ak in pairs(self.leftover) do if ak == akey then files[path] = true end end
+    for path, ak in pairs(self.orphans) do
+        if ak == akey and not self.pins[path] then
+            files[path] = true
+            self.orphans[path] = nil
+        end
+    end
     if next(files) then
         -- Content files go only while no fragment refers to them; publication files are no record's.
         local pubs = store:allPublications()
-        if not pubs then return end
-        for _, pub in ipairs(pubs) do files[pub.path] = nil end
+        if not pubs then
+            for path in pairs(files) do self.leftover[path] = akey end
+            return
+        end
+        for _, pub in ipairs(pubs) do
+            files[pub.path] = nil
+            self.leftover[pub.path] = nil
+        end
         self:_removeUnreferenced(store, files)
     end
 end
@@ -181,7 +248,10 @@ function Library:commitPublication(store, meta, staged, sha256, bytes)
     local pub_id = Hash.sha256(table.concat({meta.book_key, meta.kind, meta.family_key, meta.profile_key, sha256}, "\0")):sub(1, 40)
     local path = store.root .. "/files/" .. pub_id .. "." .. format
     local placed, created = self:_place(staged, path)
-    if not placed then return nil, Errors.new("DISK_FULL", "无法保存书籍文件") end
+    if not placed then
+        self:evictPrefetch(store)
+        return nil, Errors.new("DISK_FULL", "无法保存书籍文件")
+    end
     local res, e = store:commitPublication({pub_id = pub_id, book_key = meta.book_key, kind = meta.kind,
         family_key = meta.family_key, profile_key = meta.profile_key, revision = sha256, path = path, format = format,
         bytes = bytes, title = meta.title, chapters = meta.chapters, pinned = meta.pinned}, Library.KEEP_REVISIONS)
@@ -191,17 +261,19 @@ function Library:commitPublication(store, meta, staged, sha256, bytes)
         self:evictPrefetch(store)
         return nil, e
     end
-    for _, old in ipairs(res.stale) do self:_retire(store, old) end
+    -- A re-committed publication is now current again: cancel any stale queued retirement for it.
+    self:_cancelRetire(store, pub_id)
+    self.leftover[path] = nil
+    for _, old in ipairs(res.stale) do self:_retire(store, old, "revision") end
     self:_maintain(store)
     if not meta.pinned then self:evictPrefetch(store, path) end
     return store:getPublication(pub_id)
 end
 
 -- The record goes first: a failed removal leaves file and record as they were (never a record without
--- its file).
--- A retirement the database refused stays listed for maintenance; so does a file that cannot be
--- removed.
-function Library:_retire(store, pub)
+-- its file). A retirement the database refused stays listed with its staleness condition so
+-- maintenance re-checks it before retrying.
+function Library:_retire(store, pub, kind, still_beyond)
     local ok, e
     if self.is_protected(pub.path) then
         ok, e = store:archivePublication(pub.pub_id)
@@ -209,7 +281,10 @@ function Library:_retire(store, pub)
         ok, e = store:removePublication(pub.pub_id)
         if ok then self:_unlink(store, pub.path) end
     end
-    if not ok then self.retire_retry[#self.retire_retry + 1] = {store = store, pub = pub} end
+    if not ok then
+        self.retire_retry[#self.retire_retry + 1] = {account = acct_key(store), pub = pub,
+            kind = kind or "revision", still_beyond = still_beyond}
+    end
     return ok, e
 end
 
@@ -306,14 +381,20 @@ function Library:pinFiles(paths)
     return paths
 end
 
-function Library:unpinFiles(paths)
+function Library:unpinFiles(paths, store)
     for _, path in ipairs(paths or {}) do
         local n = (self.pins[path] or 0) - 1
         self.pins[path] = n > 0 and n or nil
-        local store = n <= 0 and self.orphans[path]
-        -- Listed until the check could be made.
-        if store and self:_removeUnreferenced(store, {[path] = true}) and not self.pins[path] then
-            if self.orphans[path] == store then self.orphans[path] = nil end
+        if n <= 0 and self.orphans[path] then
+            local akey = self.orphans[path]
+            local s = (store and acct_key(store) == akey) and store or self.stores[akey]
+            if s and self:_removeUnreferenced(s, {[path] = true}) then
+                if not self.pins[path] and self.orphans[path] == akey then self.orphans[path] = nil end
+            else
+                -- Store unavailable or query failed: _maintain(store) will collect this unpinned orphan.
+                self.leftover[path] = akey
+                self.orphans[path] = nil
+            end
         end
     end
 end
