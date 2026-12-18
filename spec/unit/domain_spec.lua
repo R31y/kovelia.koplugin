@@ -32,6 +32,21 @@ return function(t)
         t.eq(kept.mode, "ja_zh"); t.eq(table.concat(kept.translators, ","), "baidu,gpt")
     end)
 
+    t.test("Language.fromKey rebuilds the profile of a stored key", function()
+        local cases = {{"web", {mode = "zh", translators = {"sakura"}}}, {"web", {mode = "zh_ja", translators = {"gpt", "sakura"}}},
+            {"web", {mode = "ja_zh", translators = {"baidu", "youdao", "gpt", "sakura"}}}, {"wenku", {mode = "zh", translators = {"youdao", "sakura"}}}}
+        for _, c in ipairs(cases) do
+            local want = assert(Language.effective(c[2], c[1]))
+            local got = Language.fromKey(c[1], want.key)
+            t.ok(got and got.key == want.key and got.mode == want.mode and table.concat(got.translators, ",") == table.concat(want.translators, ","),
+                c[1] .. " " .. c[2].mode .. " " .. table.concat(c[2].translators, ","))
+        end
+        local ja = assert(Language.original("web"))
+        t.eq(Language.fromKey("web", ja.key).mode, "ja")
+        t.eq(Language.fromKey("web", "p1:0000000000000000"), nil)
+        t.eq(Language.fromKey("wenku", ja.key), nil, "a key of another kind")
+    end)
+
     t.test("Effective profile: web keeps only available translators, ja drops them", function()
         local settings = {mode = "zh", translators = {"baidu", "sakura", "gpt"}}
         local p = assert(Language.effective(settings, "web", {sakura = true, baidu = true}))

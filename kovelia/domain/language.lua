@@ -101,6 +101,40 @@ function Language.original(kind)
         key = Language.key(kind, "ja", {}, Language.RENDERER)}
 end
 
+-- The profile a stored key was built from (keys are one-way hashes; every mode and ordered selection of
+-- translators of this renderer is tried, about 130 hashes). nil for a key of another renderer or kind.
+function Language.fromKey(kind, key)
+    if not KINDS[kind] or type(key) ~= "string" then return nil end
+    local function profile(mode, translators)
+        return {kind = kind, mode = mode, translators = translators, renderer = Language.RENDERER,
+            protocol_mode = PROTOCOL_MODE[mode], key = Language.key(kind, mode, translators, Language.RENDERER)}
+    end
+    if Language.key(kind, "ja", {}, Language.RENDERER) == key then return profile("ja", {}) end
+    local found
+    local function walk(prefix, used)
+        if found then return end
+        if #prefix > 0 then
+            for _, mode in ipairs(Language.MODES) do
+                if mode ~= "ja" and Language.key(kind, mode, prefix, Language.RENDERER) == key then
+                    found = profile(mode, {unpack(prefix)})
+                    return
+                end
+            end
+        end
+        for _, name in ipairs(Language.TRANSLATORS) do
+            if not used[name] then
+                used[name] = true
+                prefix[#prefix + 1] = name
+                walk(prefix, used)
+                prefix[#prefix] = nil
+                used[name] = nil
+            end
+        end
+    end
+    walk({}, {})
+    return found
+end
+
 -- Set of translators with at least one translated chapter, from web list/detail counters.
 function Language.availableFromCounts(dto)
     local out = {}

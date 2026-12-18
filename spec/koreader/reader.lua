@@ -895,6 +895,15 @@ local scenario = function()
         if pub.family_key == "budget#1" then first_book = pub end
     end
     assert(first_book, "budget#1 downloaded")
+    -- Profile B's chapters 3 and 4, each its own book, for the switch while offline (review r5 P1-5).
+    local b_settings = {mode = "zh_ja", translators = {"gpt", "sakura"}}
+    local b_profile = assert(app.reading:profile(book, nil, b_settings))
+    assert(app:setLanguageSettings(b_settings))
+    for _, id in ipairs({"3", "4"}) do
+        local bj = assert(app.download:enqueue(book, {kind = "range", title = "B" .. id, chapter_ids = {id}, family_key = "offB" .. id}))
+        wait_until(function() return app:account():getJob(bj.job_id).state == "done" end, 30, "B book " .. id)
+    end
+    assert(app:setLanguageSettings({mode = "zh", translators = translators}))
     reader_open(function() ReaderUI.instance:switchDocument(first_book.path, true) end, "history open of budget#1")
     -- After a restart nothing of the work is in memory (this process kept the context of the same book).
     p.context, p.context_book = nil, nil
@@ -910,6 +919,14 @@ local scenario = function()
     sleep(0.2)
     reader_open(function() controller():step(1) end, "next book offline")
     assert(p:position().chapter_id == "3", "chapter 3 from the next downloaded book: " .. tostring(p:position().chapter_id))
+    -- Still offline, switched to B: the next file is B's chapter 4, not the first book's profile again.
+    reader_open(function() controller():switchLanguage(b_settings) end, "switched to B offline")
+    assert(p.publication.profile_key == b_profile.key and p:position().chapter_id == "3", "B's chapter 3")
+    ReaderUI.instance.rolling:onGotoPercent(100)
+    sleep(0.2)
+    reader_open(function() controller():step(1) end, "next file under B")
+    assert(p:position().chapter_id == "4" and p.publication.profile_key == b_profile.key,
+        "B's chapter 4: " .. tostring(p:position().chapter_id) .. " " .. tostring(p.publication.profile_key == profile.key and "A" or "?"))
     assert(app:setLanguageSettings({mode = "zh", translators = translators}))
     bus:onNetworkConnected()
     app:onNetworkConnected()
@@ -1072,6 +1089,21 @@ local scenario = function()
         sleep(0.3)
         assert(count(g3.path) == 0 and count(g5.path) == 1, "only the later request opened")
         assert(not ReaderPort.isPending(g3.path) and not ReaderPort.isRequested(g3.path), "nothing left of the earlier request")
+        -- (f) Requests whose document does not open leave nothing pending or protected: a missing file, a
+        -- file KOReader has no engine for.
+        local root = app:account().root
+        local junk = root .. "/files/not-a-book.kvljunk"
+        local jf = assert(io.open(junk, "wb")); jf:write("x"); jf:close()
+        for _, path in ipairs({root .. "/files/missing.epub", junk}) do
+            local fake = {}
+            for k, v in pairs(g5) do fake[k] = v end
+            fake.path = path
+            assert(ReaderPort.open(fake, {chapter_id = "5"}), "requested " .. path)
+            sleep(0.5)
+            assert(not ReaderPort.isPending(path) and not ReaderPort.isRequested(path) and not K.isProtected(path),
+                "nothing left of a request that did not open: " .. path)
+        end
+        os.remove(junk)
         ReaderUI.doShowReader = real_do
         local back = assert(call(function(cb) app.reading:openChapter(book, "1", {}, cb) end, "guest chapter 1"))
         reader_open(function() ReaderPort.open(back, {chapter_id = "1", user = true, context = book}) end, "reader for the exit checks")

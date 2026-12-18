@@ -95,8 +95,10 @@ end
 -- Book data for the attached publication: in memory, or the cached detail (no network). done(nil) when
 -- the publication changed meanwhile.
 function Controller:book(done)
-    if self.port.context then return done(self.port.context) end
     local pub = self.port.publication
+    local cached = self.port.context
+    -- An offline book's fixed profile belongs to the publication it was built for.
+    if cached and not (cached.fixed_profile and pub and cached.fixed_profile.key ~= pub.profile_key) then return done(cached) end
     local ref = pub and Identity.fromKey(pub.book_key)
     if not ref then return done(nil) end
     local function keep(book)
@@ -122,20 +124,19 @@ function Controller:book(done)
             for _, v in ipairs(state.volumes) do
                 for _, id in ipairs(v.chapter_ids or {}) do chapters[#chapters + 1] = {id = id} end
             end
-            -- The work's data as the download that made this book recorded it, and that download's fixed
-            -- profile: neighbours are looked for under the profile of the open book, not one computed
-            -- from whatever another download recorded.
-            local made
+            -- Neighbours are looked for under the open book's own profile (rebuilt from its key), the
+            -- work's data from a download of the work under that profile when there is one.
+            local meta
             for _, job in ipairs(store:listJobs() or {}) do
                 local spec = job.spec or {}
                 if job.book_key == pub.book_key and spec.profile and spec.profile.key == pub.profile_key
                     and type(spec.meta) == "table" then
-                    made = made or job
-                    if pub.family_key:sub(1, #(spec.family_key or "") + 1) == (spec.family_key or "") .. "#" then made = job end
+                    meta = spec.meta
+                    if pub.family_key:sub(1, #(spec.family_key or "") + 1) == (spec.family_key or "") .. "#" then break end
                 end
             end
-            return keep({ref = ref, detail = made and made.spec.meta or {}, toc = {chapters = chapters},
-                fixed_profile = made and made.spec.profile or nil})
+            return keep({ref = ref, detail = meta or {}, toc = {chapters = chapters},
+                fixed_profile = Language.fromKey(ref.kind, pub.profile_key)})
         end
         if self.app.bus:isNetworkDown() then return keep(nil) end
         fetch({max_age = math.huge})
@@ -179,13 +180,24 @@ end
 -- Opens a chapter of `book` (under opts.profile, or the saved settings). on_opened runs once the file
 -- exists, before it is opened; false from it cancels the open. The newest request wins in ReaderPort
 -- (an older one that completes later never switches the document).
+-- The book data handed on with publication `pub`: an offline book's fixed profile follows the
+-- publication (a language switch opens one of another profile).
+local function context_for(book, pub, profile)
+    if not (book and book.fixed_profile) or book.fixed_profile.key == pub.profile_key then return book end
+    local copy = {}
+    for k, v in pairs(book) do copy[k] = v end
+    copy.fixed_profile = (profile and profile.key == pub.profile_key) and profile or Language.fromKey(book.ref.kind, pub.profile_key)
+    return copy
+end
+
 function Controller:_open(op, book, chapter_id, target, opts, on_opened)
     self.app.reading:openChapter(book, chapter_id, opts, function(pub, err)
         if not self:_live(op) then return self:_end(op) end
         self:_end(op)
         if not pub then return self:_failed(book, chapter_id, target, err, opts and opts.candidate) end
         if on_opened and on_opened() == false then return end
-        ReaderPort.open(pub, {chapter_id = chapter_id, at_end = target and target.at_end, user = true, context = book})
+        ReaderPort.open(pub, {chapter_id = chapter_id, at_end = target and target.at_end, user = true,
+            context = context_for(book, pub, opts and opts.profile)})
     end)
 end
 
@@ -295,7 +307,7 @@ function Controller:switchLanguage(settings)
             self:_end(op)
             if not target then return notice((err and err.message or "切换失败") .. "，仍在阅读当前译本。") end
             if not commit() then return end
-            ReaderPort.open(target, {at_start = true, user = true, context = book})
+            ReaderPort.open(target, {at_start = true, user = true, context = context_for(book, target, profile)})
             notice("已切换译本，已回到本卷开头。")
         end)
     end)
