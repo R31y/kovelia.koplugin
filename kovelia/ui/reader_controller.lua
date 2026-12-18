@@ -118,7 +118,15 @@ function Controller:book(done)
             for _, v in ipairs(state.volumes) do
                 for _, id in ipairs(v.chapter_ids or {}) do chapters[#chapters + 1] = {id = id} end
             end
-            return keep({ref = ref, detail = {}, toc = {chapters = chapters}})
+            -- The work's titles and translation counts as a download of it recorded them: the profile
+            -- then matches the one the downloaded books were made under.
+            local detail = {}
+            for _, job in ipairs(store:listJobs() or {}) do
+                if job.book_key == pub.book_key and type(job.spec.meta) == "table" and job.spec.meta.counts then
+                    detail = job.spec.meta
+                end
+            end
+            return keep({ref = ref, detail = detail, toc = {chapters = chapters}})
         end
         if self.app.bus:isNetworkDown() then return keep(nil) end
         fetch({max_age = math.huge})

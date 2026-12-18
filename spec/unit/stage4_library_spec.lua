@@ -168,6 +168,34 @@ return function(t)
         t.ok(not exists(rb.path) and store:getPublication(rb.pub_id) == nil, "B, the oldest by commit, retired")
     end)
 
+    t.test("Library: a replaced fragment's files stay while pinned and go with the last pin", function()
+        local store = account()
+        local lib = Library.new{}
+        local function commit(text, sha, img_sha)
+            return assert(lib:commitFragment(store, "web:hameln:1", {xhtml_path = staged("pin" .. sha, text),
+                xhtml_sha256 = string.rep(sha, 64), chapter_id = "9", profile_key = "p1", content_revision = "r" .. sha, bytes = #text,
+                title = "9", complete = img_sha ~= nil, assets = img_sha and {{name = "images/i.png", path = staged("pimg" .. img_sha, "PNG" .. img_sha),
+                    sha256 = string.rep(img_sha, 64), media_type = "image/png", content_revision = "i", bytes = 4}} or {}}))
+        end
+        local old = commit("<p>旧</p>", "c", "d")
+        -- A pack manifest lists the old files.
+        local pinned = lib:pinFiles(Library.filesOf(old))
+        local new = commit("<p>新</p>", "e", "f")
+        t.ok(new.path ~= old.path)
+        t.ok(exists(old.path) and exists(old.assets[1].path), "pinned files of the replaced record stay")
+        lib:unpinFiles(pinned)
+        t.ok(not exists(old.path) and not exists(old.assets[1].path), "removed with the last pin")
+        t.ok(exists(new.path) and exists(new.assets[1].path), "the current record's files stay")
+        -- Two pins on one file: it stays until both are released.
+        local again = commit("<p>再</p>", "a", nil)
+        local p1, p2 = lib:pinFiles({again.path}), lib:pinFiles({again.path})
+        commit("<p>再新</p>", "b", nil)
+        lib:unpinFiles(p1)
+        t.ok(exists(again.path), "one pin left")
+        lib:unpinFiles(p2)
+        t.ok(not exists(again.path), "gone with the second")
+    end)
+
     t.test("Library: fragments of a running operation survive prefetch eviction; a failed query collects nothing", function()
         local store = account()
         local active = {}

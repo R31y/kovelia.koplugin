@@ -36,7 +36,7 @@ function Volume.run(ctx, payload)
     local r1 = rchar()
     return {path = res.path, bytes = res.bytes, sha256 = res.sha256, format = verified.format,
         members = verified.members, expanded_bytes = verified.expanded_bytes, filename = route.filename,
-        download_s = t1 - t0, verify_s = t2 - t1, verify_read_bytes = r0 and r1 and r1 - r0 or nil}
+        download_s = t1 - t0, sha256_s = res.sha256_s, verify_s = t2 - t1, verify_read_bytes = r0 and r1 and r1 - r0 or nil}
 end
 
 return Volume

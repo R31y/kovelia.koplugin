@@ -294,15 +294,18 @@ local scenario = function()
         assert(v.sha256 == want, "streamed SHA-256 matches")
         results.p4 = {bytes = v.bytes, download_and_stream_sha256_ms = v.download_s * 1000, verify_ms = v.verify_s * 1000,
             verify_read_bytes = v.verify_read_bytes, parent_commit_ms = commit_s * 1000, total_ms = total * 1000,
+            stream_sha256_ms = v.sha256_s * 1000, v01_sha256_ms = 558,
             members = v.members, expanded_bytes = v.expanded_bytes}
         -- BENCHMARK P4: the check after the download (v0.1: libarchive 22 ms + Lua SHA-256 558 ms on this
         -- sample, 591 ms) at least 10x faster. SHA-256 runs inside the download stream (it has no time of
         -- its own); the read-back pass's bytes are measured in the worker (rchar).
         results.p4.v01_after_download_ms = 591
+        -- SHA-256 of the volume (v0.1: 558 ms of pure-Lua hashing on this sample) at least 20x faster.
+        assert(v.sha256_s * 1000 * 20 <= 558, string.format("P4 SHA-256 %.1f ms", v.sha256_s * 1000))
         assert(v.verify_read_bytes and v.verify_read_bytes > 0, "read-back bytes measured")
         assert(v.verify_s * 1000 * 10 <= 591, string.format("P4 after-download check %.1f ms", v.verify_s * 1000))
-        print(string.format("PASS P4: %.2f MiB, download+SHA-256 %.0f ms, read-back verify %.0f ms (%.1f MiB read), parent commit %.1f ms",
-            v.bytes / 1048576, v.download_s * 1000, v.verify_s * 1000, v.verify_read_bytes / 1048576, commit_s * 1000))
+        print(string.format("PASS P4: %.2f MiB, download %.0f ms (SHA-256 in the stream %.1f ms), read-back verify %.0f ms (%.1f MiB read), parent commit %.1f ms",
+            v.bytes / 1048576, v.download_s * 1000, v.sha256_s * 1000, v.verify_s * 1000, v.verify_read_bytes / 1048576, commit_s * 1000))
     end
 
     -- P6: the worker settles back after the heavy tasks; a ping in between shows the state between tasks.

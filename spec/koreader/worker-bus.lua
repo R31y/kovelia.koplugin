@@ -402,13 +402,19 @@ scenario = function()
     assert(not cancelled_called, "a cancelled job gets no callback")
 
     -- 9. Account change, network loss and suspend fail in-flight work with lifecycle errors.
-    local function lifecycle(trigger, code)
+    -- The reason survives whatever the task makes of the cancellation (op "wrapped" returns a plain
+    -- CANCELLED of its own).
+    local function lifecycle(trigger, code, op)
         local got
-        bus:submit("slow", {seconds = 30}, nil, function(_, e) got = e end)
+        bus:submit(op or "slow", {seconds = 30}, nil, function(_, e) got = e end)
         sleep(0.3)
         trigger()
         wait_until(function() return got ~= nil end, 5, code)
-        assert(got.code == code, "expected " .. code .. ", got " .. tostring(got.code))
+        -- Suspend and network loss are lifecycle cancellations (the work resumes later); an account
+        -- change is its own code.
+        local want_lifecycle = code ~= "ACCOUNT_CHANGED"
+        assert(got.code == code and (got.lifecycle == true) == want_lifecycle, "expected " .. code .. ", got " .. tostring(got.code)
+            .. " " .. tostring(got.lifecycle))
     end
     lifecycle(function() bus:onSessionChanged(nil, {token = "token-C"}) end, "ACCOUNT_CHANGED")
     lifecycle(function() bus:onNetworkDisconnected() end, "NETWORK_OFFLINE")
@@ -417,6 +423,10 @@ scenario = function()
     bus:onNetworkConnected()
     assert((await("raw_api", {origin = "api", path = "/api/item/12"})).status == 200)
     lifecycle(function() bus:onSuspend() end, "SUSPENDED")
+    bus:onResume()
+    lifecycle(function() bus:onNetworkDisconnected() end, "NETWORK_OFFLINE", "wrapped")
+    bus:onNetworkConnected()
+    lifecycle(function() bus:onSuspend() end, "SUSPENDED", "wrapped")
     bus:onResume()
     print("PASS lifecycle: cancel, account change, network loss, suspend (0 polls while suspended)")
 

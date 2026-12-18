@@ -1,24 +1,133 @@
--- Stage 4 P10 from a cold start: a Kovelia publication opened from KOReader's own history in a process
--- where the plugin has not built its Application yet. Store calls are counted from before the plugin
--- exists: opening (ReaderReady and the first repaint, and the time a reader needs to look at the page)
--- costs at most the one lookup of the file; building the reader menu and evaluating its checks costs
--- none. Queued work (downloads, sync) starts only after the start-up delay.
+-- Stage 4 P10 from a cold start, in separate KOReader processes (the driver runs each phase as its own
+-- process; nothing is shared but the files on disk):
+--   prep     an earlier session: an Application stores a chapter publication and the language settings
+--            (mirrored into KOReader's settings, flushed); the file is opened through KOReader with the
+--            plugin and closed, leaving its history entry and sidecar.
+--   measure  a new process loads the settings from disk and the plugin, then opens the file from
+--            history. Counted from before the plugin loads: store calls by name, and SQLite statements
+--            executed, split into those run while a database opens (schema and owner checks, pragmas)
+--            and the rest. Opening (until the first repaint and a moment to look at the page) costs at
+--            most one store call; building the reader menu and evaluating its checks costs none.
+-- measure runs three times: with the mirror as left (expect "mirror"), with an outdated mirror (the
+-- open still costs one call; after the start-up delay GlobalDB's choice replaces it, in memory and in
+-- the mirror), and without a mirror (the settings come from GlobalDB: one more call).
 -- luacheck: globals G_defaults G_reader_settings
 require("setupkoenv")
 local source = assert(os.getenv("KOVELIA_SOURCE_DIR"))
 local evidence = assert(os.getenv("KOVELIA_EVIDENCE_DIR"))
 local result_file = os.getenv("KOVELIA_RESULT_FILE")
+local phase = os.getenv("KOVELIA_COLDOPEN_PHASE")
 package.path = source .. "/?.lua;" .. package.path
-G_defaults = require("luadefaults"):open()
-G_reader_settings = require("luasettings"):open(evidence .. "/settings.reader.lua")
-G_reader_settings:saveSetting("extra_plugin_paths", {evidence .. "/plugins"})
-G_reader_settings:saveSetting("reader_font_face", "Noto Serif CJK SC")
 local rapidjson = require("rapidjson")
 
+local function read_json(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local text = f:read("*a"); f:close()
+    return rapidjson.decode(text)
+end
+local function write_json(path, value)
+    local f = assert(io.open(path, "w")); f:write(rapidjson.encode(value)); f:close()
+end
+
+local SAVED = {mode = "zh_ja", translators = {"gpt", "sakura"}}
+
+-- The driver: one process per phase.
+if not phase then
+    local root = (os.getenv("KOVELIA_DATA_TMP") or "/tmp") .. "/kovelia-coldopen-" .. os.time() .. "-" .. math.random(1e6)
+    os.execute("mkdir -p '" .. root .. "'")
+    local script = arg[0]
+    local function run(name, expect)
+        local cmd = string.format("KOVELIA_COLDOPEN_PHASE=%s KOVELIA_COLDOPEN_ROOT='%s' KOVELIA_COLDOPEN_EXPECT=%s ./luajit '%s'",
+            name, root, expect or "", script)
+        local rc = os.execute(cmd)
+        assert(rc == 0 or rc == true, "phase " .. name .. " " .. tostring(expect) .. " failed")
+    end
+    local function set_mirror(value)
+        G_reader_settings = require("luasettings"):open(evidence .. "/settings.reader.lua")
+        if value then G_reader_settings:saveSetting("kovelia_language", value) else G_reader_settings:delSetting("kovelia_language") end
+        G_reader_settings:flush()
+    end
+    run("prep")
+    run("measure", "mirror")
+    set_mirror({mode = "zh", translators = {"sakura"}})
+    run("measure", "stale")
+    set_mirror(nil)
+    run("measure", "none")
+    local results = {}
+    for _, name in ipairs({"mirror", "stale", "none"}) do results[name] = assert(read_json(root .. "/measure-" .. name .. ".json")) end
+    os.execute("rm -rf '" .. root .. "'")
+    if result_file then write_json(result_file, results) end
+    print("PASS coldopen: all checks")
+    os.exit(0)
+end
+
+local root = assert(os.getenv("KOVELIA_COLDOPEN_ROOT"))
+local expect = os.getenv("KOVELIA_COLDOPEN_EXPECT")
+G_defaults = require("luadefaults"):open()
+G_reader_settings = require("luasettings"):open(evidence .. "/settings.reader.lua")
+if phase == "prep" then
+    G_reader_settings:saveSetting("extra_plugin_paths", {evidence .. "/plugins"})
+    G_reader_settings:saveSetting("reader_font_face", "Noto Serif CJK SC")
+    G_reader_settings:flush()
+end
 local DataStorage = require("datastorage")
-local data_root = (os.getenv("KOVELIA_DATA_TMP") or "/tmp") .. "/kovelia-coldopen-" .. os.time() .. "-" .. math.random(1e6)
+local data_root = root .. "/data"
 os.execute("mkdir -p '" .. data_root .. "/cache' '" .. data_root .. "/history' '" .. data_root .. "/settings' '" .. data_root .. "/docsettings'")
 DataStorage.getDataDir = function() return data_root end
+
+-- Counting, installed before anything opens a database.
+local calls, statements = {}, {init = 0, other = 0}
+local in_open = 0
+local function pack(...) return {n = select("#", ...), ...} end
+do
+    local SQ3 = require("lua-ljsqlite3/init")
+    local real_open = SQ3.open
+    local function stmt_proxy(stmt)
+        local fresh = true
+        return setmetatable({}, {__index = function(_, k)
+            local v = stmt[k]
+            if type(v) ~= "function" then return v end
+            return function(_, ...)
+                if k == "step" and fresh then
+                    fresh = false
+                    if in_open > 0 then statements.init = statements.init + 1 else statements.other = statements.other + 1 end
+                elseif k == "reset" then
+                    fresh = true
+                end
+                return v(stmt, ...)
+            end
+        end})
+    end
+    SQ3.open = function(...)
+        local conn = real_open(...)
+        if type(conn) ~= "table" and type(conn) ~= "cdata" and type(conn) ~= "userdata" then return conn end
+        return setmetatable({}, {__index = function(_, k)
+            local v = conn[k]
+            if type(v) ~= "function" then return v end
+            return function(_, ...)
+                local r = pack(v(conn, ...))
+                if k == "prepare" then return stmt_proxy(r[1]) end
+                return unpack(r, 1, r.n)
+            end
+        end})
+    end
+    local Db = require("kovelia.core.infra.db")
+    local real_db_open = Db.open
+    Db.open = function(...)
+        in_open = in_open + 1
+        local r = pack(pcall(real_db_open, ...))
+        in_open = in_open - 1
+        if not r[1] then error(r[2], 0) end
+        return unpack(r, 2, r.n)
+    end
+    local SqlStore = require("kovelia.core.infra.sql_store")
+    local real_call = SqlStore._call
+    SqlStore._call = function(store, name, ...)
+        calls[#calls + 1] = name
+        return real_call(store, name, ...)
+    end
+end
 
 local Device = require("device")
 require("document/canvascontext"):init(Device)
@@ -26,49 +135,51 @@ require("ui/bidi").setup("zh_CN")
 local UIManager = require("ui/uimanager")
 local ReaderUI = require("apps/reader/readerui")
 local Telemetry = require("kovelia.core.infra.telemetry")
-local Epub = require("kovelia.core.infra.epub_writer")
-local Hash = require("kovelia.core.infra.hash")
-local SqlStore = require("kovelia.core.infra.sql_store")
 local Config = require("kovelia.core.config")
 local Identity = require("kovelia.domain.identity")
 local now = Telemetry.monotonicNow
 
--- Every store call of every SqlStore (GlobalDB and AccountDB), by name.
-local calls = {}
-local real_call = SqlStore._call
-SqlStore._call = function(store, name, ...)
-    calls[#calls + 1] = name
-    return real_call(store, name, ...)
+local function wait_until(pred, timeout, what)
+    local deadline = now() + (timeout or 20)
+    while not pred() do
+        assert(now() < deadline, "timed out: " .. tostring(what))
+        coroutine.yield()
+    end
+end
+local function sleep(seconds) local t = now() + seconds; while now() < t do coroutine.yield() end end
+local function mirror_now()
+    return require("luasettings"):open(evidence .. "/settings.reader.lua"):readSetting("kovelia_language")
 end
 
--- 1. An earlier session: a separate Application stores a chapter publication and the language settings
---    (mirrored into KOReader's settings the way the plugin does), then closes.
-local data_dir = data_root .. "/" .. Config.data_dir
-local book_key = Identity.book("web", "hameln", "100").key
-local path
-do
+local path_file = root .. "/path.txt"
+if phase == "prep" then
+    local Epub = require("kovelia.core.infra.epub_writer")
+    local Hash = require("kovelia.core.infra.hash")
     local Application = require("kovelia.services.application")
     local Source = require("kovelia.adapters.novelia.data_source")
     local Bus = require("kovelia.core.worker.bus")
     local bus = Bus.new{plugin_root = source, staging_dir = data_root .. "/staging", idle_timeout_s = 5}
-    local app = Application.new{data_dir = data_dir, source = Source.new{bus = bus}, bus = bus,
+    local app = Application.new{data_dir = data_root .. "/" .. Config.data_dir, source = Source.new{bus = bus}, bus = bus,
         language_mirror = {get = function() return G_reader_settings:readSetting("kovelia_language") end,
-            set = function(v) G_reader_settings:saveSetting("kovelia_language", {mode = v.mode, translators = v.translators}) end}}
-    assert(app:setLanguageSettings({mode = "zh_ja", translators = {"gpt", "sakura"}}))
+            set = function(v)
+                G_reader_settings:saveSetting("kovelia_language", {mode = v.mode, translators = v.translators})
+                G_reader_settings:flush()
+            end}}
+    assert(app:setLanguageSettings(SAVED))
     local staged = data_root .. "/staged.epub"
     assert(Epub.build{path = staged, title = "冷启动 — 第1话", language = "zh-CN", source_url = "https://n.novelia.cc/novel/hameln/100",
         book_id = "b", revision = "1", chapters = {{chapter_key = "1", title = "第1话",
             xhtml = string.rep("<p>冷启动正文。</p>", 300)}}})
     local f = assert(io.open(staged, "rb")); local bytes = f:read("*a"); f:close()
-    local pub = assert(app.library:commitPublication(app:account(), {book_key = book_key, kind = "chapter", family_key = "1",
-        profile_key = "p", title = "冷启动 — 第1话", chapters = {{chapter_id = "1", title = "第1话"}}, pinned = false,
-        format = "epub"}, staged, Hash.sha256(bytes), #bytes))
-    path = pub.path
+    local pub = assert(app.library:commitPublication(app:account(), {book_key = Identity.book("web", "hameln", "100").key,
+        kind = "chapter", family_key = "1", profile_key = "p", title = "冷启动 — 第1话", chapters = {{chapter_id = "1", title = "第1话"}},
+        pinned = false, format = "epub"}, staged, Hash.sha256(bytes), #bytes))
     app:close()
     bus:shutdown()
+    local pf = assert(io.open(path_file, "w")); pf:write(pub.path); pf:close()
 end
+local path = assert(io.open(path_file, "rb")):read("*a")
 
--- 2. A new process state for the plugin: KOReader loads it, the file is opened from history.
 local PluginLoader = require("pluginloader")
 local K
 for _, p in ipairs(PluginLoader:loadPlugins()) do if p.name == "kovelia" then K = p end end
@@ -89,46 +200,66 @@ UIManager._repaint = function(self, ...)
 end
 
 local results = {}
-local function wait_until(pred, timeout, what)
-    local deadline = now() + (timeout or 20)
-    while not pred() do
-        assert(now() < deadline, "timed out: " .. tostring(what))
-        coroutine.yield()
+local scenario
+if phase == "prep" then
+    scenario = function()
+        ReaderUI:showReader(path)
+        wait_until(function() return paint_at and K.port and K.port().ready end, 60, "first open")
+        sleep(0.3)
+        ReaderUI.instance:onClose()
+        K.bus():shutdown()
+        G_reader_settings:flush()
+        local sidecar = require("docsettings"):hasSidecarFile(path)
+        assert(sidecar, "the first open left a sidecar")
+        assert(require("readhistory"):getIndexByFile(path), "the first open left a history entry")
+        print("PASS coldopen prep: publication, settings, history and sidecar on disk")
     end
-end
-local function sleep(seconds) local t = now() + seconds; while now() < t do coroutine.yield() end end
-
-local scenario = function()
-    calls = {}
-    ReaderUI:showReader(path)
-    wait_until(function() return paint_at and K.port and K.port().ready end, 60, "cold open")
-    sleep(0.5)
-    local open_calls = calls
-    results.open_calls = open_calls
-    assert(#open_calls <= 1, "a cold open costs at most one store query: " .. table.concat(open_calls, ","))
-    assert(K.port().publication and K.port().publication.path == path, "the publication is attached")
-    calls = {}
-    local c = ReaderUI.instance.kovelia.reader_controller
-    local function walk(items)
-        for _, item in ipairs(items) do
-            if item.enabled_func then item.enabled_func() end
-            if item.checked_func then item.checked_func() end
-            if item.sub_item_table then walk(item.sub_item_table) end
+else
+    scenario = function()
+        -- From KOReader's history, as a user does after a restart.
+        local entry = require("readhistory"):getIndexByFile(path)
+        assert(entry, "the file is in KOReader's history")
+        ReaderUI:showReader(path)
+        wait_until(function() return paint_at and K.port and K.port().ready end, 60, "cold open")
+        sleep(0.5)
+        local open_calls, open_statements = calls, {init = statements.init, other = statements.other}
+        results.open_calls, results.open_statements = open_calls, open_statements
+        local budget = expect == "none" and 2 or 1
+        assert(#open_calls <= budget, "a cold open costs at most " .. budget .. " store call(s): " .. table.concat(open_calls, ","))
+        assert(K.port().publication and K.port().publication.path == path, "the publication is attached")
+        calls = {}
+        local s0 = statements.init + statements.other
+        local c = ReaderUI.instance.kovelia.reader_controller
+        local function walk(items)
+            for _, item in ipairs(items) do
+                if item.enabled_func then item.enabled_func() end
+                if item.checked_func then item.checked_func() end
+                if item.sub_item_table then walk(item.sub_item_table) end
+            end
         end
+        walk(c:menuItems())
+        results.menu_calls, results.menu_statements = calls, statements.init + statements.other - s0
+        assert(#calls == 0 and results.menu_statements == 0, "menu and its checks touch no database: " .. table.concat(calls, ","))
+        local mode = K.app():languageSettings().mode
+        results.mode_at_open = mode
+        if expect == "stale" then
+            assert(mode == "zh", "an outdated mirror is used at the open")
+        else
+            assert(mode == SAVED.mode, "the saved language")
+        end
+        calls = {}
+        sleep(2.5)
+        results.after_start_delay = calls
+        local settled = K.app():languageSettings()
+        assert(settled.mode == SAVED.mode and settled.translators[1] == "gpt", "GlobalDB's choice after the start-up delay")
+        local mirror = mirror_now()
+        assert(mirror and mirror.mode == SAVED.mode, "the mirror holds GlobalDB's choice")
+        print(string.format("PASS coldopen %s: open %d store call(s) [%s], %d statements at database open + %d others, menu 0, "
+            .. "after the delay [%s]", expect, #open_calls, table.concat(open_calls, ","), open_statements.init, open_statements.other,
+            table.concat(calls, ",")))
+        ReaderUI.instance:onClose()
+        K.bus():shutdown()
     end
-    walk(c:menuItems())
-    local mode = K.app():languageSettings().mode
-    results.menu_calls = calls
-    assert(#calls == 0, "menu and its checks touch no store: " .. table.concat(calls, ","))
-    assert(mode == "zh_ja", "the saved language from the mirror")
-    -- After the start-up delay the queued work looks for jobs once.
-    calls = {}
-    sleep(2.5)
-    results.after_start_delay = calls
-    print(string.format("PASS coldopen: open %d store call(s) [%s], menu 0, start-up work after the delay [%s]",
-        #open_calls, table.concat(open_calls, ","), table.concat(calls, ",")))
-    ReaderUI.instance:onClose()
-    K.bus():shutdown()
 end
 
 local co = coroutine.create(scenario)
@@ -146,8 +277,6 @@ end
 UIManager:show(require("ui/widget/container/widgetcontainer"):new{dimen = Device.screen:getSize():copy(), covers_fullscreen = true})
 UIManager:scheduleIn(0.05, tick)
 UIManager:run()
-os.execute("rm -rf '" .. data_root .. "'")
-if result_file then local f = assert(io.open(result_file, "w")); f:write(rapidjson.encode(results)); f:close() end
+if phase == "measure" then write_json(root .. "/measure-" .. expect .. ".json", results) end
 assert(finished and not failure, failure or "scenario did not finish")
-print("PASS coldopen: all checks")
 os.exit(0)

@@ -913,7 +913,7 @@ function Bus:onSuspend()
     local pending = self._jobs
     self._jobs = {}
     self._in_flight = 0
-    local err = {code = "SUSPENDED", message = "设备进入休眠，已暂停操作", retryable = true}
+    local err = {code = "SUSPENDED", message = "设备进入休眠，已暂停操作", retryable = true, lifecycle = true}
     for id, job in pairs(pending) do
         self._cancelled_acks[id] = true
         if job.on_done then callbacks[#callbacks + 1] = {fn = job.on_done, err = err} end

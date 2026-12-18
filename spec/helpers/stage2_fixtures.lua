@@ -10,6 +10,7 @@ Fixtures.specs = {
     echo = {lane = "interactive"},
     big = {lane = "interactive"},
     hog = {lane = "interactive"},
+    wrapped = {lane = "background"},
     stage_file = {lane = "interactive"},
     slow = {lane = "background", slot = "background"},
     slow_fg = {lane = "interactive", slot = "foreground"},
@@ -50,6 +51,17 @@ local RUN = {
         end
         Fixtures.retained = kept
         return {items = #kept}
+    end,
+    -- Yields until `seconds` pass; a refused yield (cancellation) becomes its own plain CANCELLED, the
+    -- way the EPUB writer and the archive check report it.
+    wrapped = function(ctx, payload)
+        local deadline = Telemetry.monotonicNow() + (tonumber(payload.seconds) or 30)
+        while Telemetry.monotonicNow() < deadline do
+            if not ctx.yield(Telemetry.monotonicNow() + 0.05) then
+                return nil, {code = "CANCELLED", message = "已取消", retryable = false}
+            end
+        end
+        return {done = true}
     end,
     stage_file = function(ctx, payload)
         local path, e = ctx.stage("payload.bin", string.rep("k", tonumber(payload.bytes) or 1024))

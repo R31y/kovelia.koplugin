@@ -48,7 +48,9 @@ function Transport.download(ctx, payload)
     if not target then return nil, pe end
     local file = io.open(target, "wb")
     if not file then return nil, {code = "DISK_FULL", message = "无法创建下载文件", retryable = false} end
-    local digest, size = Hash.newSha256(), 0
+    -- sha256_s: time spent hashing inside the stream (P4 reports it on its own).
+    local digest, size, hash_s = Hash.newSha256(), 0, 0
+    local now = require("kovelia.core.infra.telemetry").monotonicNow
     local http = client(ctx, {origin = Trust.API, timeout = tonumber(payload.timeout) or VOLUME_TIMEOUT})
     local res, err = http:request{origin = Trust.API, path = payload.path, allow_gzip = false,
         max_bytes = math.min(tonumber(payload.max_bytes) or MAX_VOLUME_BYTES, MAX_VOLUME_BYTES),
@@ -56,7 +58,9 @@ function Transport.download(ctx, payload)
             local ok = file:write(chunk)
             if not ok then return nil, {code = "DISK_FULL", message = "存储空间不足", retryable = false} end
             size = size + #chunk
+            local h0 = now()
             digest:update(chunk)
+            hash_s = hash_s + (now() - h0)
             return true
         end}
     local closed = file:close()
@@ -64,7 +68,10 @@ function Transport.download(ctx, payload)
         os.remove(target)
         return nil, err or {code = "DISK_FULL", message = "写入下载文件失败", retryable = false}
     end
-    return {path = target, bytes = size, sha256 = digest:finish(), content_type = res.headers["content-type"],
+    local h0 = now()
+    local sha256 = digest:finish()
+    hash_s = hash_s + (now() - h0)
+    return {path = target, bytes = size, sha256 = sha256, sha256_s = hash_s, content_type = res.headers["content-type"],
         content_disposition = res.headers["content-disposition"], final_path = res.final_path}
 end
 

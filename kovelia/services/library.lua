@@ -30,7 +30,8 @@ end
 function Library.new(opts)
     opts = opts or {}
     return setmetatable({lfs = filesystem(), is_protected = opts.is_protected or Library.hasSidecar,
-        prefetch_budget = opts.prefetch_budget or Library.PREFETCH_BUDGET, active = opts.active, pins = {}}, Library)
+        prefetch_budget = opts.prefetch_budget or Library.PREFETCH_BUDGET, active = opts.active, pins = {},
+        orphans = {}}, Library)
 end
 
 local function fkey(book_key, chapter_id, profile_key) return book_key .. "\0" .. chapter_id .. "\0" .. profile_key end
@@ -128,7 +129,10 @@ function Library:_removeUnreferenced(store, paths)
         paths[f.path] = nil
         for _, a in ipairs(f.assets) do paths[a.path] = nil end
     end
-    for path in pairs(paths) do if not self.pins[path] then os.remove(path) end end
+    for path in pairs(paths) do
+        -- A pinned file goes when its last pin is released (unpinFiles checks it again then).
+        if self.pins[path] then self.orphans[path] = store else os.remove(path) end
+    end
 end
 
 -- A stored fragment whose files are all present, or nil.
@@ -252,6 +256,11 @@ function Library:unpinFiles(paths)
     for _, path in ipairs(paths or {}) do
         local n = (self.pins[path] or 0) - 1
         self.pins[path] = n > 0 and n or nil
+        local store = n <= 0 and self.orphans[path]
+        if store then
+            self.orphans[path] = nil
+            self:_removeUnreferenced(store, {[path] = true})
+        end
     end
 end
 

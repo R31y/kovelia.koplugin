@@ -571,6 +571,150 @@ local scenario = function()
     results.account_isolation = {requests_after_signout = #later}
     print("PASS reader: account switch drops the previous account's reading and download work")
 
+    -- Review r3 regressions (guest from here unless signed in).
+    local function chapter_requests(id)
+        local n = 0
+        for _, e in ipairs(server_log()) do if e.path:match("/chapter/([^/?]+)$") == id then n = n + 1 end end
+        return n
+    end
+
+    -- P0-1: a failed job of alice's, kept as an object, retried after the switch to the guest: refused,
+    -- nothing written for the guest, nothing requested.
+    assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "sign-in for the retry check"))
+    assert(app:account():deleteFragments(book.ref.key, profile.key))
+    ctl{op = "status", prefix = "/api/novel/hameln/100/chapter/1", status = 500, times = 5}
+    local alice_job = assert(app.download:enqueue(book, {kind = "range", title = "他人", chapter_ids = {"1"}, family_key = "acct"}))
+    wait_until(function() local st = app:account():getJob(alice_job.job_id).state; return st == "failed" or st == "partial" end, 30, "alice job fails")
+    alice_job = app:account():getJob(alice_job.job_id)
+    ctl{op = "reset"}
+    app.session:logout()
+    local before_retry = chapter_requests("1")
+    local none, ne = app.download:retry(book, alice_job)
+    assert(none == nil and ne and ne.code == "NOT_FOUND", "a job of another partition is not retried")
+    sleep(0.5)
+    assert(app:account():getJob(alice_job.job_id) == nil and chapter_requests("1") == before_retry, "nothing written or requested")
+
+    -- P1-1/P2-1: between sending a sign-in and its answer (authenticating) no operation starts, so no
+    -- request decided before it can leave under the credentials the answer installs.
+    ctl{op = "delay", prefix = "/api/v1/auth/login", seconds = 1.5, times = 1}
+    local auth_done
+    app.session:login("alice", "pw-a", function(ok) auth_done = ok end)
+    assert(app.session:isTransitioning() and not app.session:isVerifying(), "authenticating")
+    local _, during_auth = call(function(cb) app.reading:openWenku(wenku, "第一卷.epub", {}, cb) end, "during authentication")
+    assert(during_auth and during_auth.code == "ACCOUNT_CHANGED", "nothing starts while authenticating")
+    wait_until(function() return auth_done ~= nil end, 20, "sign-in after the delay")
+    app.session:logout()
+    ctl{op = "reset"}
+
+    -- P0-2: the account changes after KOReader took over an open (showReader ran, doShowReader is on a
+    -- later tick): the previous account's file is never opened.
+    assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "sign-in for the deferred open"))
+    local alice_file = assert(call(function(cb) app.reading:openChapter(book, "2", {}, cb) end, "alice chapter 2"))
+    local real_coroutine = ReaderUI.showReaderCoroutine
+    ReaderUI.showReaderCoroutine = function(reader, file, ...)
+        local r = real_coroutine(reader, file, ...)
+        if file == alice_file.path then app.session:logout() end
+        return r
+    end
+    ReaderPort.open(alice_file, {chapter_id = "2", user = true, context = book})
+    sleep(1)
+    ReaderUI.showReaderCoroutine = real_coroutine
+    assert(current_file() ~= alice_file.path, "the previous account's file is not opened")
+    local guest_pub = assert(call(function(cb) app.reading:openChapter(book, "3", {}, cb) end, "guest chapter 3"))
+    reader_open(function()
+        if ReaderUI.instance then ReaderUI.instance:switchDocument(guest_pub.path, true) else ReaderUI:showReader(guest_pub.path) end
+    end, "guest reader again")
+
+    -- P1-2: a chapter entered just before a sign-in that then fails: its checkpoint, refused while the
+    -- sign-in ran, is written once the guest stays.
+    local prev = app:account():getProgress(book.ref.key)
+    local target = (prev and prev.chapter_id == "4") and "5" or "4"
+    ctl{op = "delay", prefix = "/api/v1/auth/login", seconds = 3, times = 1}
+    -- The chapter may be in the open file (a jump, no new ReaderReady): wait for the position itself.
+    app.reading:openChapter(book, target, {}, function(pub) ReaderPort.open(pub, {chapter_id = target, user = true, context = book}) end)
+    wait_until(function() local pos = p.ready and p:position(); return pos and pos.chapter_id == target end, 30,
+        "chapter before a failing sign-in")
+    local failed_login
+    app.session:login("alice", "wrong", function(ok) failed_login = ok == nil end)
+    wait_until(function() return failed_login ~= nil end, 15, "failing sign-in")
+    sleep(0.3)
+    local after = app:account():getProgress(book.ref.key)
+    assert(after and after.chapter_id == target, "the chapter refused during the sign-in is recorded: " .. tostring(after and after.chapter_id))
+    ctl{op = "reset"}
+
+    -- P1-3: a wenku job waiting for its retry (the time is stored with the job) does not hold back a
+    -- web download queued after it.
+    local saved_wait = Download.WENKU_RETRY
+    Download.WENKU_RETRY = {4, 4}
+    ctl{op = "status", prefix = "/files-temp/wenku/", status = 500, times = 1}
+    local wenku_at_wait = requests("/files%-temp/wenku/")
+    -- A volume with no local file (the first one is already downloaded and would not be fetched).
+    local waiting = assert(app.download:enqueue(wenku, {kind = "wenku", volume_id = "第二卷.txt", title = "等待重试"}))
+    wait_until(function()
+        local j = app:account():getJob(waiting.job_id)
+        return j.state == "queued" and (j.progress.retry_at or 0) > os.time()
+    end, 15, "wenku job waits for its retry: " .. tostring(app:account():getJob(waiting.job_id).state))
+    assert(app:account():deleteFragments(book.ref.key, profile.key))
+    local t_next = now()
+    local next_job = assert(app.download:enqueue(book, {kind = "range", title = "其后", chapter_ids = {"5"}, family_key = "after"}))
+    wait_until(function() return app:account():getJob(next_job.job_id).state == "done" end, 15, "the later job")
+    assert(now() - t_next < 3 and requests("/files%-temp/wenku/") - wenku_at_wait == 1, "the later job ran during the wait")
+    wait_until(function() return app:account():getJob(waiting.job_id).state == "done" end, 20, "wenku job after its wait")
+    Download.WENKU_RETRY = saved_wait
+    ctl{op = "reset"}
+
+    -- P1-5: a volume download of the family name of an earlier range download leaves that book alone.
+    local r1 = assert(app.download:enqueue(book, {kind = "range", title = "同名", chapter_ids = {"1"}, family_key = "fam"}))
+    wait_until(function() return app:account():getJob(r1.job_id).state == "done" end, 30, "range fam")
+    local vol_fam = assert(app.download:enqueue(book, {kind = "volume", title = "同名卷", chapter_ids = {"1", "2"}, family_key = "fam"}))
+    wait_until(function() return app:account():getJob(vol_fam.job_id).state == "done" end, 30, "volume fam")
+    local kinds = {}
+    for _, pub in ipairs(app:account():listPublications(book.ref.key, profile.key)) do
+        if pub.family_key == "fam#1" then kinds[pub.kind] = true end
+    end
+    assert(kinds.range and kinds.volume, "both books of the family name kept")
+
+    -- P1-7: ja -> zh while reading a chapter Sakura has no text for; "改用 GPT" keeps zh.
+    local seen = {}
+    local show = UIManager.show
+    UIManager.show = function(um, w, ...) seen[#seen + 1] = w; return show(um, w, ...) end
+    assert(app:setLanguageSettings({mode = "ja", translators = {"sakura"}}))
+    reader_open(function()
+        app.reading:openChapter(book, "partial", {}, function(pub) ReaderPort.open(pub, {chapter_id = "partial", user = true, context = book}) end)
+    end, "partial in Japanese")
+    controller():switchLanguage({mode = "zh", translators = {"sakura"}})
+    local dialog
+    wait_until(function()
+        for i = #seen, 1, -1 do if seen[i].buttons then dialog = seen[i]; return true end end
+    end, 20, "missing translation after ja -> zh")
+    reader_open(function() press(dialog, "改用 GPT") end, "partial under GPT")
+    UIManager.show = show
+    local now_settings = app:languageSettings()
+    assert(now_settings.mode == "zh" and now_settings.translators[1] == "gpt", "zh kept, GPT first")
+    assert(p:position().chapter_id == "partial" and p.publication.profile_key ~= Language.original("web").key, "zh text of partial")
+    assert(app:setLanguageSettings({mode = "zh", translators = translators}))
+
+    -- P1-10: a downloaded book opened from history (no context) while offline and with no detail cached
+    -- (a sync invalidated it): the next chapter's book is found from the saved chapter order.
+    local first_book
+    for _, pub in ipairs(app:account():listPublications(book.ref.key, profile.key)) do
+        if pub.family_key == "budget#1" then first_book = pub end
+    end
+    assert(first_book, "budget#1 downloaded")
+    reader_open(function() ReaderUI.instance:switchDocument(first_book.path, true) end, "history open of budget#1")
+    -- After a restart nothing of the work is in memory (this process kept the context of the same book).
+    p.context, p.context_book = nil, nil
+    assert(app:account():clearCache())
+    bus:onNetworkDisconnected()
+    ReaderUI.instance.rolling:onGotoPercent(100)
+    sleep(0.2)
+    reader_open(function() controller():step(1) end, "next book offline")
+    assert(p:position().chapter_id == "3", "chapter 3 from the next downloaded book: " .. tostring(p:position().chapter_id))
+    bus:onNetworkConnected()
+    app:onNetworkConnected()
+    results.review_r3 = {retry_other_partition = "refused", deferred_open = "refused", checkpoint_after_failed_sign_in = target}
+    print("PASS reader: review r3 regressions (partition retry, deferred open, deferred checkpoint, wenku wait, family kinds, ja->zh dialog, offline order)")
+
     -- Coexistence: a foreign EPUB is not looked up, not hooked, and its end is left to KOReader.
     local foreign = evidence .. "/foreign.epub"
     os.remove(foreign)
