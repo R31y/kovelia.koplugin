@@ -147,8 +147,9 @@ function Application:_resumeWork()
     for _, fn in ipairs(self.revert_listeners) do fn() end
 end
 
--- fn() after a sign-in failed and the previous account stays (work it postponed may resume).
-function Application:onLoginReverted(fn)
+-- fn() after a sign-in ended with the same account current (it failed, or signed in to the account
+-- already current): work it postponed may resume.
+function Application:onLoginSettled(fn)
     self.revert_listeners[#self.revert_listeners + 1] = fn
 end
 
@@ -174,6 +175,8 @@ function Application:_switchAccount(initial)
     -- The open document belongs to another account only when the store changed (not on a re-sign-in).
     if self.current ~= previous then
         for _, fn in ipairs(self.account_listeners) do fn() end
+    elseif previous then
+        for _, fn in ipairs(self.revert_listeners) do fn() end
     end
     if initial and self.scheduler.schedule then
         local store = self.current

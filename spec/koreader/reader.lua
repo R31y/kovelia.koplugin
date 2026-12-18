@@ -55,6 +55,16 @@ local function ctl(op)
         headers = {["Content-Type"] = "application/json", ["Content-Length"] = tostring(#body)}, sink = ltn12.sink.null()}
     assert(ok and code == 200, "control " .. tostring(op.op))
 end
+-- What the loopback site keeps as a user's reading progress of a work (nil when none).
+local function server_history(user, key)
+    local out = {}
+    local ok, code = http.request{url = base .. "/__ctl/state", sink = ltn12.sink.table(out)}
+    assert(ok and code == 200)
+    local u = rapidjson.decode(table.concat(out)).users[user]
+    local h = u and u.history and u.history[key]
+    if h == nil or h == rapidjson.null then return nil end
+    return type(h) == "table" and rapidjson.encode(h) or h
+end
 local function server_log()
     local out = {}
     local ok, code = http.request{url = base .. "/__ctl/state", sink = ltn12.sink.table(out)}
@@ -713,6 +723,69 @@ local scenario = function()
     for _, f in ipairs(app:account():allFragments()) do if f.path == frag.path then referenced = true end end
     assert(app.library.pins[frag.path] == nil and app.library.orphans[frag.path] == nil, "released after the pack")
     assert(referenced or lfs.attributes(frag.path, "mode") == nil, "an unreferenced old file is removed with the last pin")
+
+    -- (g) Renewal waiters settled by a new sign-in start nothing while it runs, and one failing waiter
+    -- does not keep the others waiting. Only the renewal sent before the sign-in reaches the server.
+    assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "alice for the renewal checks"))
+    ctl{op = "delay", prefix = "/api/v1/auth/refresh", seconds = 1.5, times = 1}
+    local r0 = requests("/api/v1/auth/refresh")
+    local settled, reentered = {}, nil
+    app.session:refresh(function(_, e) settled[1] = e and e.code; error("a failing waiter") end)
+    app.session:refresh(function(_, e)
+        settled[2] = e and e.code
+        app.session:refresh(function(_, e2) reentered = e2 and e2.code end)
+    end)
+    local again_done
+    app.session:login("alice", "pw-a", function(ok, e) again_done = ok or (e and e.code) end)
+    assert(settled[1] == "ACCOUNT_CHANGED" and settled[2] == "ACCOUNT_CHANGED", "both waiters settled")
+    assert(reentered == "ACCOUNT_CHANGED", "a waiter re-entering during the sign-in starts no renewal")
+    wait_until(function() return again_done ~= nil end, 20, "re-sign-in")
+    sleep(1.8)
+    assert(requests("/api/v1/auth/refresh") - r0 == 1, "only the earlier renewal was sent")
+
+    -- (h) A sign-in replaced while still authenticating: the cookie its late answer carries never
+    -- reaches the worker; the current account still renews as itself.
+    ctl{op = "delay", prefix = "/api/v1/auth/login", seconds = 1, times = 1}
+    local first_done, second_done
+    app.session:login("bob", "pw-b", function(ok, e) first_done = ok or (e and e.code) end)
+    app.session:login("alice", "wrong", function(ok, e) second_done = ok or (e and e.code) end)
+    wait_until(function() return first_done ~= nil and second_done ~= nil end, 20, "both sign-ins answered")
+    sleep(0.5)
+    assert(first_done == "ACCOUNT_CHANGED" and second_done ~= true, "the first was replaced, the second failed")
+    local renewed
+    app.session:refresh(function(ok, e) renewed = ok or (e and e.code) end)
+    wait_until(function() return renewed ~= nil end, 20, "renewal after the replaced sign-in")
+    assert(renewed == true and not app.session:isExpired(), "alice renews as alice: " .. tostring(renewed))
+
+    -- (i) Checkpoints refused while a sign-in to the same account runs: a chapter entered and dwelt in,
+    -- then the reader closed. Both are written when the sign-in ends (position and website progress).
+    local dwell_store = app:account()
+    local had = dwell_store:getProgress(book.ref.key)
+    local dwell_target = (had and had.chapter_id == "4") and "5" or "4"
+    local dwell_pub = assert(call(function(cb) app.reading:openChapter(book, dwell_target, {}, cb) end, "alice dwell chapter"))
+    ctl{op = "delay", prefix = "/api/v1/auth/login", seconds = 3.5, times = 1}
+    reader_open(function()
+        if ReaderUI.instance then ReaderUI.instance:switchDocument(dwell_pub.path, true) else ReaderUI:showReader(dwell_pub.path) end
+    end, "alice reader for the dwell")
+    ReaderPort.open(dwell_pub, {chapter_id = dwell_target, user = true, context = book})
+    wait_until(function() local pos = p.ready and p:position(); return pos and pos.chapter_id == dwell_target end, 20, "at the dwell chapter")
+    local same_done
+    app.session:login("alice", "pw-a", function(ok, e) same_done = ok or (e and e.code) end)
+    sleep(2.6)
+    ReaderUI.instance:onClose()
+    assert(dwell_store:getProgress(book.ref.key) == nil or dwell_store:getProgress(book.ref.key).chapter_id ~= dwell_target
+        or (had and had.chapter_id == dwell_target), "nothing written during the sign-in")
+    wait_until(function() return same_done ~= nil end, 20, "same-account sign-in")
+    assert(same_done == true and app:account() == dwell_store, "the same account stays")
+    sleep(0.5)
+    local got = dwell_store:getProgress(book.ref.key)
+    assert(got and got.chapter_id == dwell_target, "the refused checkpoints are written: " .. tostring(got and got.chapter_id))
+    wait_until(function() return server_history("alice", "hameln/100") ~= nil end, 15, "progress reached the site")
+    assert(tostring(server_history("alice", "hameln/100")):find(dwell_target, 1, true), "the website progress is the dwelt chapter: "
+        .. tostring(server_history("alice", "hameln/100")))
+    app.session:logout()
+    local guest_back = assert(call(function(cb) app.reading:openChapter(book, "3", {}, cb) end, "guest chapter 3 back"))
+    reader_open(function() ReaderUI:showReader(guest_back.path) end, "guest reader after the dwell checks")
 
     -- P1-2: a chapter entered just before a sign-in that then fails: its checkpoint, refused while the
     -- sign-in ran, is written once the guest stays.

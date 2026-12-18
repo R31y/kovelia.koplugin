@@ -697,26 +697,29 @@ function Bus:_takeUnreceived(bye, epoch)
             local job = item.job
             if self._handoff[item.id] == job then
                 local admission = {requires_network = job.requires_network}
+                -- Ownership first, after every step that may run callbacks: a job cancelled meanwhile is
+                -- settled by nobody (like any cancelled job), whatever else changed.
+                local function owned() return self._handoff[item.id] == job end
                 local function check()
+                    if not owned() then return false end
                     local e = self:_stale(job.gen, job.shutdown_seq)
-                    if e or self._handoff[item.id] ~= job then return e or false end
+                    if e then return e end
                     local ok, ae = self:_checkAdmission(admission)
                     if not ok then return ae end
                 end
                 local err = check()
                 if err == nil then
                     local started, se = self:_ensureStarted()
-                    if not started then err = se else err = check() end
+                    if not owned() then err = false elseif not started then err = se else err = check() end
                 end
-                if err == false then
-                    job = nil -- cancelled meanwhile: settled by nobody, like any cancelled job
-                elseif err == nil then
+                if err ~= false then
                     self._handoff[item.id] = nil
-                    local ok, e = self:_sendReq(item.id, job)
-                    if not ok then err = e end
+                    if err == nil then
+                        local ok, e = self:_sendReq(item.id, job)
+                        if not ok then err = e end
+                    end
+                    if err and job.on_done then pcall(job.on_done, nil, err, {}) end
                 end
-                if job then self._handoff[item.id] = nil end
-                if err and job and job.on_done then pcall(job.on_done, nil, err, {}) end
             end
         end
     end}
@@ -758,9 +761,9 @@ function Bus:cancel(job_id)
 end
 
 function Bus:cancelLane(lane)
-    local removed_ids = {}
+    local removed_ids, handed = {}, 0
     for id, job in pairs(self._handoff) do
-        if job.lane == lane then self._handoff[id] = nil end
+        if job.lane == lane then self._handoff[id] = nil; handed = handed + 1 end
     end
     for id, job in pairs(self._jobs) do
         if job.lane == lane then
@@ -777,12 +780,12 @@ function Bus:cancelLane(lane)
             if not tore_down and self._epoch == epoch then
                 self:_teardown("WORKER_RESTARTED", "取消通道控制送出失败，已重置后台进程", true, true)
             end
-            return #removed_ids
+            return #removed_ids + handed
         end
         self:_schedulePoll(false)
     end
     if not self:_needsPoll() then self:_stopTimer() end
-    return #removed_ids
+    return #removed_ids + handed
 end
 
 -- Canonical fingerprint of every field that affects Jar:header() matching.

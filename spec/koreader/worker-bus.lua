@@ -428,6 +428,8 @@ scenario = function()
     bus:onNetworkConnected()
     lifecycle(function() bus:onSuspend() end, "SUSPENDED", "wrapped")
     bus:onResume()
+    lifecycle(function() bus:onNetworkDisconnected() end, "NETWORK_OFFLINE", "finishes")
+    bus:onNetworkConnected()
     print("PASS lifecycle: cancel, account change, network loss, suspend (0 polls while suspended)")
 
     -- 10. Crash: in-flight work fails retryably, the crashed epoch's staging goes, a new worker starts.

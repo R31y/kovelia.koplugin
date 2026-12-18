@@ -67,7 +67,7 @@ function Kovelia.app()
         -- The open document belongs to the previous account after a switch: the reader stops writing for it.
         -- Opens requested for that account are void even before any port exists.
         require("kovelia.core.koreader.reader_port").setAccount(function() return (shared_app:account()) end)
-        shared_app:onLoginReverted(function() if shared_port then shared_port:loginReverted() end end)
+        shared_app:onLoginSettled(function() if shared_port then shared_port:loginSettled() end end)
         shared_app:onAccountChange(function()
             require("kovelia.core.koreader.reader_port").onAccountChanged()
             if shared_port then shared_port:accountChanged() end

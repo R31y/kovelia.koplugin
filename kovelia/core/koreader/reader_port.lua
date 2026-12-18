@@ -376,22 +376,30 @@ function ReaderPort:_write(kind, entered)
         self.checkpoint:written(self.clock(), kind)
         self._deferred = nil
     elseif e and e.code == "VERIFYING" then
-        -- A sign-in is in progress: kept for when it fails (loginReverted); a switch drops it.
+        -- A sign-in is in progress. Kept as it was refused (position, publication, account) for when the
+        -- sign-in ends on this account: the latest position, and apart from it a chapter entry (its
+        -- website intent). A switch to another account drops both.
         local d = self._deferred
-        self._deferred = {kind = kind, entered = (entered == true) or (d ~= nil and d.entered),
-            pub = self.publication, store = self.attached_store}
+        if not d or d.pub ~= self.publication or d.store ~= self.attached_store then
+            d = {pub = self.publication, store = self.attached_store}
+            self._deferred = d
+        end
+        local snapshot = {kind = kind, position = position}
+        if kind == "chapter" and entered == true then d.chapter = snapshot end
+        d.latest = snapshot
     end
     return ok, e
 end
 
--- The sign-in failed and this account stays: a checkpoint refused meanwhile is written now, if the
--- same publication is still open.
-function ReaderPort:loginReverted()
+-- The sign-in ended and this account is still current (it failed, or signed in to the same account):
+-- the checkpoints refused meanwhile are written as they were, also when the book was closed since.
+function ReaderPort:loginSettled()
     local d = self._deferred
     self._deferred = nil
-    if d and self.publication == d.pub and self.attached_store == d.store and self.store() == d.store and self.ready then
-        self:_write(d.kind, d.entered)
-    end
+    if not d or self.store() ~= d.store or not self.on_checkpoint then return end
+    if d.chapter then self.on_checkpoint(d.pub, d.chapter.position, "chapter", true) end
+    if d.latest and d.latest ~= d.chapter then self.on_checkpoint(d.pub, d.latest.position, d.latest.kind, false) end
+    if self.publication == d.pub and self.ready then self.checkpoint:written(self.clock(), d.latest.kind) end
 end
 
 function ReaderPort:_armStall()

@@ -86,14 +86,13 @@ local function lifecycle_error(code)
         lifecycle = true}
 end
 
--- A recycling worker's bye must reach the parent (it carries requests_received): written completely,
--- or the parent is gone (EPIPE, hang-up). A parent that holds requests polls within seconds; 30 s only
--- bounds a parent that stopped reading altogether.
+-- A recycling worker's bye must reach the parent (it carries requests_received): the worker waits until
+-- it is written completely or the parent is gone (EPIPE, hang-up, shutdown) — never exits with it
+-- unwritten, so the parent never mistakes the exit for a crash with requests unaccounted for.
 local flush_writer
 local function flush_bye()
-    local deadline = clock_now() + 30
     flush_writer()
-    while writer:hasPending() and not shutdown_requested and clock_now() < deadline do
+    while writer:hasPending() and not shutdown_requested do
         local entry = {fd = FD_OUT, events = PosixIpc.POLLOUT}
         PosixIpc.poll({entry}, 200)
         if bit.band(entry.revents or 0, PosixIpc.POLLHUP + PosixIpc.POLLERR) ~= 0 then return end
@@ -316,14 +315,21 @@ local function step_task(task, resume_ok, resume_err)
     end
     if coroutine.status(task.co) == "dead" then
         finish_task(task)
-        if yielded ~= nil then
+        -- A task cancelled for a lifecycle reason ends with that reason, however its code wrapped the
+        -- cancellation (EPUB writer, archive check) and also when it returned a result anyway (a chapter
+        -- whose last illustration was cut off by the cancellation is not a complete chapter). Its own
+        -- error, if any, is kept as the cause.
+        local reason = task.cancelled and task.cancel_reason
+        if reason then
+            local e = lifecycle_error(reason)
+            if yielded == nil and type(err_res) == "table" and err_res.code ~= reason and err_res.code ~= "CANCELLED" then
+                e.cause = err_res.code
+            end
+            deliver_terminal(task.job_id, task.gen, false, e)
+        elseif yielded ~= nil then
             deliver_terminal(task.job_id, task.gen, true, yielded)
         else
-            -- A task cancelled for a lifecycle reason ends with that reason, however its code wrapped
-            -- the cancellation (EPUB writer, archive verification).
-            local reason = task.cancelled and task.cancel_reason
-            deliver_terminal(task.job_id, task.gen, false, reason and lifecycle_error(reason)
-                or err_res or {code = "WORKER_FAILED", message = "操作失败", retryable = false})
+            deliver_terminal(task.job_id, task.gen, false, err_res or {code = "WORKER_FAILED", message = "操作失败", retryable = false})
         end
         yielded, err_res = nil, nil -- luacheck: ignore 311 (drop the result before collecting)
         settle_memory()

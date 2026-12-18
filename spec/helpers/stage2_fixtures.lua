@@ -11,6 +11,7 @@ Fixtures.specs = {
     big = {lane = "interactive"},
     hog = {lane = "interactive"},
     wrapped = {lane = "background"},
+    finishes = {lane = "background"},
     stage_file = {lane = "interactive"},
     slow = {lane = "background", slot = "background"},
     slow_fg = {lane = "interactive", slot = "foreground"},
@@ -62,6 +63,15 @@ local RUN = {
             end
         end
         return {done = true}
+    end,
+    -- Like a chapter whose last illustration is cut off: a refused yield is treated as a missing part and
+    -- the task returns a result anyway.
+    finishes = function(ctx, payload)
+        local deadline = Telemetry.monotonicNow() + (tonumber(payload.seconds) or 30)
+        while Telemetry.monotonicNow() < deadline do
+            if not ctx.yield(Telemetry.monotonicNow() + 0.05) then return {complete = false} end
+        end
+        return {complete = true}
     end,
     stage_file = function(ctx, payload)
         local path, e = ctx.stage("payload.bin", string.rep("k", tonumber(payload.bytes) or 1024))

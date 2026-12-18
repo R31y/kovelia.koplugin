@@ -75,14 +75,20 @@ function Session:_persist(state)
     return true
 end
 
+-- Callbacks run one by one: one that fails does not keep the others (or the state change) from running.
+local function each(list, ...)
+    for _, fn in ipairs(list or {}) do
+        local ok, e = pcall(fn, ...)
+        if not ok then io.stderr:write("kovelia: session callback failed: ", tostring(e), "\n") end
+    end
+end
+
 function Session:_changed()
-    local key, gen = self:accountKey(), self.generation
-    for _, fn in ipairs(self.listeners) do fn(key, gen) end
+    each(self.listeners, self:accountKey(), self.generation)
 end
 
 function Session:_reverted()
-    local key, gen = self:accountKey(), self.generation
-    for _, fn in ipairs(self.listeners) do fn(key, gen, "reverted") end
+    each(self.listeners, self:accountKey(), self.generation, "reverted")
 end
 
 -- A new generation: renewals waiting under the previous one are settled now (their requests' answers
@@ -95,53 +101,55 @@ end
 function Session:_failWaiters(err)
     local waiters = self.waiters
     self.waiters = nil
-    for _, w in ipairs(waiters or {}) do w(nil, err) end
+    each(waiters, nil, err)
 end
 
 -- done(true) or done(nil, err). The account becomes usable only after an authenticated read with
 -- the new token succeeds.
+-- The phase flag is set before every generation change: callbacks settled by it (renewal waiters) see
+-- the sign-in in progress and start nothing.
 function Session:login(username, password, done)
-    self:_bump()
-    -- A sign-in still being verified is abandoned: the worker goes back to the current account first.
-    if self.verifying then
-        self.verifying = false
-        self:_syncBus()
-    end
+    local replacing = self.authenticating or self.verifying
     self.authenticating = true
+    self.verifying = false
+    self:_bump()
+    -- A sign-in still in progress is abandoned: the worker goes back to the current account under a new
+    -- generation, so cookies an authentication of the abandoned one installed are replaced and its late
+    -- answer cannot install any.
+    if replacing then self:_syncBus() end
     local gen = self.generation
     self.source.session:login({username = username, password = password}, function(auth, err)
         if gen ~= self.generation then return done(nil, Errors.new("ACCOUNT_CHANGED", "登录已被新的操作取代")) end
-        self.authenticating = false
         if not auth then
+            -- Back to the current account's credentials (a cookie the attempt left is dropped).
+            self:_bump()
+            self:_syncBus()
+            self.authenticating = false
             self:_reverted()
             return done(nil, err)
         end
         local candidate = {uid = auth.uid, username = username, token = auth.token, expires_at = auth.expires_at,
             cookies = auth.cookies or {}, verified = true}
         local previous = self.state
+        self.verifying, self.authenticating = true, false
         self:_bump()
         local verify_gen = self.generation
-        self.verifying = true
         self.bus:ensureSession(Identity.account(candidate.uid), verify_gen,
             {token = candidate.token, cookies = candidate.cookies})
         self.source.favorites:folders({}, function(folders, ve)
             if verify_gen ~= self.generation then return done(nil, Errors.new("ACCOUNT_CHANGED", "登录已被新的操作取代")) end
-            self.verifying = false
-            if not folders then
-                self.state = previous
-                self:_bump()
-                self:_syncBus()
-                self:_reverted()
-                return done(nil, ve)
-            end
-            local ok, pe = self:_persist(candidate)
+            local ok, fe = folders ~= nil, ve
+            if ok then ok, fe = self:_persist(candidate) end
             if not ok then
+                -- Still verifying while the worker goes back: nothing starts under either account.
                 self.state = previous
                 self:_bump()
                 self:_syncBus()
+                self.verifying = false
                 self:_reverted()
-                return done(nil, pe)
+                return done(nil, fe)
             end
+            self.verifying = false
             self.state = candidate
             self:_changed()
             done(true)
@@ -165,6 +173,7 @@ end
 -- renewed token must belong to the same user.
 function Session:refresh(done)
     if not self.state then return done(nil, Errors.new("AUTH_REQUIRED", "请先登录")) end
+    if self:isTransitioning() then return done(nil, Errors.new("ACCOUNT_CHANGED", "正在登录，请稍候")) end
     if self.waiters then self.waiters[#self.waiters + 1] = done; return end
     self.waiters = {done}
     local gen, uid = self.generation, self.state.uid
@@ -194,9 +203,7 @@ function Session:refresh(done)
         end
         local waiters = self.waiters
         self.waiters = nil
-        for _, w in ipairs(waiters) do
-            if result then w(true) else w(nil, err) end
-        end
+        if result then each(waiters, true) else each(waiters, nil, err) end
     end)
 end
 
@@ -216,6 +223,7 @@ function Session:call(fn, done)
         fn(function(v, e)
             if v == nil and e and e.code == "AUTH_REQUIRED" and self.state and not renewed and gen == self.generation then
                 return self:refresh(function(ok, re)
+                    if gen ~= self.generation or self:isTransitioning() then return guarded(nil, Errors.new("ACCOUNT_CHANGED", "账号已切换")) end
                     if not ok then return guarded(nil, Errors.new("AUTH_REQUIRED", re and re.message or "登录已过期，请重新登录")) end
                     attempt(true)
                 end)
@@ -225,6 +233,7 @@ function Session:call(fn, done)
     end
     if self.state and (self.state.expires_at or 0) <= self.clock() + Session.RENEW_MARGIN then
         return self:refresh(function(ok, re)
+            if gen ~= self.generation or self:isTransitioning() then return guarded(nil, Errors.new("ACCOUNT_CHANGED", "账号已切换")) end
             if not ok then return guarded(nil, Errors.new("AUTH_REQUIRED", re and re.message or "登录已过期，请重新登录")) end
             attempt(true)
         end)
