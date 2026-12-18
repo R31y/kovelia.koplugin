@@ -221,15 +221,53 @@ return function(t)
         Verify.MAX_ELEMENTS = saved
         -- Yields while walking many elements; a cancel stops the walk.
         local yields = 0
-        Verify.walk(string.rep("<i/>", 10000), function() end, function() yields = yields + 1; return true end)
+        Verify.walk("<r>" .. string.rep("<i/>", 10000) .. "</r>", function() end, function() yields = yields + 1; return true end)
         t.ok(yields >= 2, "walk yields: " .. yields)
-        local _, ce = Verify.walk(string.rep("<i/>", 10000), function() end, function() return false end)
+        local _, ce = Verify.walk("<r>" .. string.rep("<i/>", 10000) .. "</r>", function() end, function() return false end)
         t.eq(ce and ce.code, "CANCELLED")
+        -- Well-formedness the reader relies on: one root, a whole container, attributes consumed in order.
+        local CNS = "urn:oasis:names:tc:opendocument:xmlns:container"
+        t.eq(Verify.rootfile('<container xmlns="' .. CNS .. '"><rootfiles><rootfile full-path="c.opf"/>'), nil, "truncated container")
+        t.eq(Verify.rootfile('<container xmlns="urn:other"><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>'), nil,
+            "container in another namespace")
+        local good = '<package xmlns="' .. NS .. '"><manifest><item id="a" href="c1.xhtml"/></manifest><spine><itemref idref="a"/></spine></package>'
+        t.ok(ok(good), "the reference package")
+        t.ok(not ok(good .. "<package/>"), "a second root element")
+        t.ok(not ok(good:gsub('id="a" href', 'id="a" id="b" href')), "a repeated attribute")
+        t.ok(not ok(good:gsub('id="a" href', 'id="a" junk href')), "a malformed attribute")
+        t.ok(not ok(good:gsub('id="a" href', 'id="a"href')), "attributes without blank space between")
+        t.ok(ok('<!DOCTYPE package [ <!-- a ]> in a comment --> <!ENTITY x "]>"> ]>' .. good), "']>' inside the subset's comment and literal")
+        t.ok(not ok('<!DOCTYPE package [ <!ENTITY x "y"> ' .. good), "an unterminated subset")
+        t.ok(ok('<書:package xmlns:書="' .. NS .. '"><書:manifest><書:item id="a" href="c1.xhtml"/></書:manifest>'
+            .. '<書:spine><書:itemref idref="a"/></書:spine></書:package>'), "a non-ASCII prefix")
+        t.ok(not ok('<x:package xmlns="' .. NS .. '"><manifest/><spine/></x:package>'), "an unbound prefix")
+        local long_attr = '<package xmlns="' .. NS .. '" a="' .. string.rep("x", 500000) .. '"><manifest><item id="a" href="c1.xhtml"/>'
+            .. '</manifest><spine><itemref idref="a"/></spine></package>'
+        local t0 = os.clock()
+        local scan_yields = 0
+        t.ok(Verify.package(long_attr, "c.opf", members, function() scan_yields = scan_yields + 1; return true end), "a long attribute value")
+        t.ok(os.clock() - t0 < 0.5 and scan_yields >= 1, "linear in its length and yields by bytes")
+        -- An OPF near the 2 MiB metadata limit (28000 manifest items): walked within the bounds,
+        -- in well under a second, yielding as it goes.
+        local items = {}
+        for n = 1, 28000 do items[n] = '<item id="i' .. n .. '" href="c1.xhtml" media-type="application/xhtml+xml"/>' end
+        local big = '<package xmlns="' .. NS .. '"><manifest>' .. table.concat(items) .. '</manifest><spine><itemref idref="i1"/></spine></package>'
+        t.ok(#big > 1.5 * 1024 * 1024 and #big < Verify.MAX_METADATA_BYTES, "near the limit: " .. #big)
+        local t1, big_yields = os.clock(), 0
+        t.ok(Verify.package(big, "c.opf", members, function() big_yields = big_yields + 1; return true end), "a large OPF")
+        t.ok(os.clock() - t1 < 1 and big_yields >= 6, string.format("%.2f s, %d yields", os.clock() - t1, big_yields))
         -- TXT: megabytes of leading blank space are dropped as read, then the first content is judged.
         write(tmp .. "/ws.txt", string.rep(" \n", 2 * 1024 * 1024) .. "第一章 正文开始了，这是一段很长的正文。")
         t.ok(Verify.file(tmp .. "/ws.txt", "卷.txt"), "text after long blank space")
         write(tmp .. "/wsh.txt", string.rep("\n", 3 * 1024 * 1024) .. "<html><head></head><body>x</body></html>")
         t.ok(not Verify.file(tmp .. "/wsh.txt", "卷.txt"), "page after long blank space")
+        -- An indented JSON error body, its second character beyond the first read chunk.
+        write(tmp .. "/json.txt", "{" .. string.rep(" ", 300 * 1024) .. '"error": "x"}')
+        t.ok(not Verify.file(tmp .. "/json.txt", "卷.txt"), "indented JSON object")
+        write(tmp .. "/jarr.txt", "[\n  {\"e\": 1}\n]")
+        t.ok(not Verify.file(tmp .. "/jarr.txt", "卷.txt"), "JSON array")
+        write(tmp .. "/brk.txt", "[1] 第一章 这是正文的开头部分，后面还有很多内容。")
+        t.ok(Verify.file(tmp .. "/brk.txt", "卷.txt"), "a text that starts with a bracket")
     end)
 
     t.test("Verify: TXT keeps its type; pages, errors, binary and mismatched types are refused", function()

@@ -101,6 +101,7 @@ def tampered(data):
     return data[:i] + b"X" + data[i + 1:] if i > 0 else data
 
 
+IMAGE_FILES = {}
 VOLUME_FILES = {}
 # Real cover samples for benchmarks are kept outside the repository (KOVELIA_COVER_DIR).
 COVER_DIR = os.environ.get("KOVELIA_COVER_DIR")
@@ -266,6 +267,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     favs[c["key"]] = c["folder"]
             elif op == "volume_file":
                 VOLUME_FILES[c["volume"]] = c["path"]
+            elif op == "image_file":
+                IMAGE_FILES[c["name"]] = c["path"]
             elif op == "set_paused":
                 state["users"][c["user"]]["paused"] = bool(c["value"])
             elif op == "ttl":
@@ -393,6 +396,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not os.path.isfile(path):
                 return 404, "no cover", None
             with open(path, "rb") as fp:
+                return 200, fp.read(), {"Content-Type": "image/jpeg"}
+        if parts[0] == "img" and len(parts) == 2 and parts[1] in IMAGE_FILES:
+            with open(IMAGE_FILES[parts[1]], "rb") as fp:
                 return 200, fp.read(), {"Content-Type": "image/jpeg"}
         if parts[0] == "img" and len(parts) == 2:
             data = IMAGES.get(parts[1].rsplit(".", 1)[0])

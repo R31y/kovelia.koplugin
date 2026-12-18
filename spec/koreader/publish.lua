@@ -242,7 +242,35 @@ local scenario = function()
     assert(cover.w <= 300 and cover.h <= 450 and cover.h > cover.w)
     local _, ce = job("cover", {url = "http://10.0.0.1/x.png"})
     assert(ce and ce.code ~= nil, "a non-public cover address is refused")
-    print("PASS cover: decoded, scaled and compressed; private address refused")
+    -- Progressive JPEGs (real files, KOReader's TurboJPEG): one just under the coefficient budget is
+    -- decoded by the worker (its peak counts in P6 below); one over it is refused from its header.
+    local tj = require("ffi").loadlib("turbojpeg", "0.5.0", "turbojpeg", "0.4.0", "turbojpeg", "0.3.0", "turbojpeg")
+    require("ffi/turbojpeg_h")
+    local ffi = require("ffi")
+    local function progressive(name, w, h, subsamp)
+        local src = ffi.new("unsigned char[?]", w * h * 3)
+        for i = 0, w * h * 3 - 1, 7 do src[i] = (i * 31) % 251 end
+        local handle = tj.tj3Init(tj.TJINIT_COMPRESS)
+        tj.tj3Set(handle, tj.TJPARAM_SUBSAMP, subsamp)
+        tj.tj3Set(handle, tj.TJPARAM_QUALITY, 80)
+        tj.tj3Set(handle, tj.TJPARAM_PROGRESSIVE, 1)
+        local out, size = ffi.new("unsigned char*[1]"), ffi.new("size_t[1]")
+        assert(tj.tj3Compress8(handle, src, w, w * 3, h, tj.TJPF_RGB, out, size) == 0, "progressive JPEG encoded")
+        local path = staging .. "-" .. name
+        local f = assert(io.open(path, "wb")); f:write(ffi.string(out[0], size[0])); f:close()
+        tj.tj3Free(out[0]); tj.tj3Destroy(handle)
+        ctl{op = "image_file", name = name, path = path}
+        return path
+    end
+    local near = progressive("near.jpg", 2880, 2880, tj.TJSAMP_420)
+    local _, _, near_info = require("kovelia.core.infra.image_probe").dimensions(slurp(near), "image/jpeg")
+    assert(near_info.progressive and near_info.coef_bytes <= 24 * 1024 * 1024, "the near-limit file is within the budget")
+    assert(job("cover", {url = base .. "/img/near.jpg", max_w = 300, max_h = 450}), "a progressive JPEG near the budget")
+    results.worker_after_progressive = live_mem()
+    progressive("over.jpg", 3000, 3000, tj.TJSAMP_444)
+    local _, oe = job("cover", {url = base .. "/img/over.jpg", max_w = 300, max_h = 450})
+    assert(oe and oe.code == "COVER_TOO_LARGE", "a progressive JPEG over the budget is refused: " .. tostring(oe and oe.code))
+    print("PASS cover: decoded, scaled and compressed; private address refused; progressive JPEG budget")
 
     -- 5. wenku_volume: verified EPUB and TXT, bad files never returned.
     local wzh = assert(Language.effective({mode = "zh", translators = {"sakura", "baidu"}}, "wenku"))
@@ -292,15 +320,26 @@ local scenario = function()
         os.execute("rm -rf '" .. acct_root .. "'")
         assert(v, "P4 download: " .. tostring(e and e.code))
         assert(v.sha256 == want, "streamed SHA-256 matches")
+        -- Two more downloads: the gates use the medians of three (one sample sits within noise of 20x).
+        local sha_runs, verify_runs = {v.sha256_s}, {v.verify_s}
+        for _ = 1, 2 do
+            local r = assert(job("wenku_volume", {novel_id = wid, volume_id = "p4.epub", profile = wzh}))
+            assert(r.sha256 == want)
+            sha_runs[#sha_runs + 1], verify_runs[#verify_runs + 1] = r.sha256_s, r.verify_s
+        end
+        table.sort(sha_runs); table.sort(verify_runs)
+        v.sha256_s, v.verify_s = sha_runs[2], verify_runs[2]
         results.p4 = {bytes = v.bytes, download_and_stream_sha256_ms = v.download_s * 1000, verify_ms = v.verify_s * 1000,
             verify_read_bytes = v.verify_read_bytes, parent_commit_ms = commit_s * 1000, total_ms = total * 1000,
-            stream_sha256_ms = v.sha256_s * 1000, v01_sha256_ms = 558,
+            stream_sha256_ms = v.sha256_s * 1000, v01_sha256_ms = 558, runs = 3,
+            stream_sha256_runs_ms = {sha_runs[1] * 1000, sha_runs[2] * 1000, sha_runs[3] * 1000},
             members = v.members, expanded_bytes = v.expanded_bytes}
         -- BENCHMARK P4: the check after the download (v0.1: libarchive 22 ms + Lua SHA-256 558 ms on this
         -- sample, 591 ms) at least 10x faster. SHA-256 runs inside the download stream (it has no time of
         -- its own); the read-back pass's bytes are measured in the worker (rchar).
         results.p4.v01_after_download_ms = 591
-        -- SHA-256 of the volume (v0.1: 558 ms of pure-Lua hashing on this sample) at least 20x faster.
+        -- SHA-256 of the volume (v0.1: 558 ms of pure-Lua hashing on this sample) at least 20x faster;
+        -- verification and SHA-256 are the medians of three downloads.
         assert(v.sha256_s * 1000 * 20 <= 558, string.format("P4 SHA-256 %.1f ms", v.sha256_s * 1000))
         assert(v.verify_read_bytes and v.verify_read_bytes > 0, "read-back bytes measured")
         assert(v.verify_s * 1000 * 10 <= 591, string.format("P4 after-download check %.1f ms", v.verify_s * 1000))

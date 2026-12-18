@@ -127,29 +127,89 @@ local function entities(value)
     end))
 end
 
+Verify.MAX_ATTRIBUTES = 256
+Verify.MAX_PREFIXES = 64
+local YIELD_SCAN_BYTES = 64 * 1024
+-- XML names: ASCII letters, digits and punctuation, plus any byte of a UTF-8 sequence.
+local NAME = "[%a_\128-\255][%w_%.%-\128-\255]*"
+local QNAME = "^(" .. NAME .. ")(:?)(" .. "[%w_%.%-\128-\255]*" .. ")"
+
+-- The attribute area of a start tag, consumed in order: name, '=', a quoted value, whitespace between.
+-- A repeated name, a malformed pair or anything left over makes the tag malformed (nil).
 local function attributes(text)
-    local out = {}
-    for name, _, value in text:gmatch("([%a_][%w_%.%-:]*)%s*=%s*([\"'])(.-)%2") do out[name] = entities(value) end
-    return out
+    local out, n, pos = {}, 0, 1
+    while true do
+        pos = text:find("%S", pos)
+        if not pos then return out end
+        local name, sep = text:match("^(" .. NAME .. "[:%w_%.%-\128-\255]*)(%s*=%s*)", pos)
+        if not name then return nil end
+        pos = pos + #name + #sep
+        local q = text:sub(pos, pos)
+        if q ~= '"' and q ~= "'" then return nil end
+        local close = text:find(q, pos + 1, true)
+        if not close or out[name] ~= nil then return nil end
+        n = n + 1
+        if n > Verify.MAX_ATTRIBUTES then return nil end
+        out[name] = entities(text:sub(pos + 1, close - 1))
+        pos = close + 1
+        -- Pairs are separated by whitespace.
+        if pos <= #text and not text:sub(pos, pos):match("%s") then return nil end
+    end
+end
+
+-- The end of a DOCTYPE declaration starting at s ("<!DOCTYPE"): quoted literals, comments and
+-- processing instructions inside the internal subset are skipped, so a '>' or ']' in them does not end
+-- it. Returns the position of its closing '>' or nil.
+local function doctype_end(xml, s)
+    local i, subset = s + 9, false
+    while true do
+        local j = xml:find(subset and "[\"'<%]]" or "[\"'%[>]", i)
+        if not j then return nil end
+        local ch = xml:sub(j, j)
+        if ch == '"' or ch == "'" then
+            local k = xml:find(ch, j + 1, true)
+            if not k then return nil end
+            i = k + 1
+        elseif ch == "[" then
+            subset, i = true, j + 1
+        elseif ch == "]" then
+            subset, i = false, j + 1
+        elseif ch == ">" then
+            return j
+        elseif xml:sub(j, j + 3) == "<!--" then
+            local k = xml:find("-->", j + 4, true)
+            if not k then return nil end
+            i = k + 3
+        elseif xml:sub(j, j + 1) == "<?" then
+            local k = xml:find("?>", j + 2, true)
+            if not k then return nil end
+            i = k + 2
+        else
+            i = j + 1
+        end
+    end
 end
 
 -- Walks the elements of `xml` in document order, with their namespace (resolved through the xmlns
 -- declarations in scope) and parent: fn(element) for every start tag, where element = {name (local),
--- ns, attrs, parent}. Comments, CDATA, processing instructions and the DOCTYPE are skipped; a '>' inside
--- a quoted attribute value does not end a tag; every end tag must close the open element. Bounded in
--- elements and depth; yields every YIELD_ELEMENTS elements. Returns true, or false for malformed or
--- oversized markup (nil, err when cancelled). fn returning true stops the walk (success).
+-- uri, attrs, parent}. Comments, CDATA, processing instructions and the DOCTYPE are skipped; a '>' inside
+-- a quoted attribute value does not end a tag; every end tag must close the open element; exactly one
+-- root element. Bounded in elements, depth, attributes and prefixes in scope; yields every
+-- YIELD_ELEMENTS elements and every YIELD_SCAN_BYTES scanned. Returns true, or false for malformed or
+-- oversized markup (nil, err when cancelled).
 local function walk(xml, fn, yield)
-    local pos, count = 1, 0
-    local top = {ns = {xml = "http://www.w3.org/XML/1998/namespace"}, depth = 0}
+    local pos, count, roots, since = 1, 0, 0, 0
+    local top = {ns = {xml = "http://www.w3.org/XML/1998/namespace"}, prefixes = 1, depth = 0}
     while true do
         local s = xml:find("<", pos, true)
-        if not s then return top.depth == 0 end
+        if not s then return top.depth == 0 and roots == 1 end
+        since = since + (s - pos)
         if xml:sub(s, s + 3) == "<!--" then
             local e = xml:find("-->", s + 4, true)
             if not e then return false end
             pos = e + 3
         elseif xml:sub(s, s + 8) == "<![CDATA[" then
+            if top.depth == 0 then return false end
             local e = xml:find("]]>", s + 9, true)
             if not e then return false end
             pos = e + 3
@@ -157,11 +217,13 @@ local function walk(xml, fn, yield)
             local e = xml:find("?>", s + 2, true)
             if not e then return false end
             pos = e + 2
-        elseif xml:sub(s + 1, s + 1) == "!" then
-            local gt, lb = xml:find(">", s + 2, true), xml:find("[", s + 2, true)
-            local e = lb and gt and lb < gt and xml:find("]%s*>", lb) or gt
+        elseif xml:sub(s, s + 8) == "<!DOCTYPE" then
+            if roots > 0 then return false end
+            local e = doctype_end(xml, s)
             if not e then return false end
-            pos = xml:find(">", e, true) + 1
+            pos = e + 1
+        elseif xml:sub(s + 1, s + 1) == "!" then
+            return false
         else
             local i, quote = s + 1, nil
             while true do
@@ -174,19 +236,27 @@ local function walk(xml, fn, yield)
                 i = i + 1
             end
             local body = xml:sub(s + 1, i - 1)
+            since = since + (i - s)
             pos = i + 1
-            local close, qname, rest = body:match("^(/?)([%a_][%w_%.%-]*:?[%w_%.%-]*)(.*)$")
-            if not qname then return false end
-            if close == "/" then
+            local close = body:sub(1, 1) == "/"
+            if close then body = body:sub(2) end
+            local prefix_or_name, colon, local_name = body:match(QNAME)
+            if not prefix_or_name or (colon == ":" and local_name == "") then return false end
+            local qname = prefix_or_name .. colon .. local_name
+            local rest = body:sub(#qname + 1)
+            if close then
                 if top.depth == 0 or top.qname ~= qname or not rest:match("^%s*$") then return false end
                 top = top.parent_frame
             else
                 local empty = rest:match("/%s*$") ~= nil
                 if empty then rest = rest:gsub("/%s*$", "") end
+                if rest ~= "" and not rest:match("^%s") then return false end
                 count = count + 1
-                if count > Verify.MAX_ELEMENTS or top.depth + 1 > Verify.MAX_DEPTH then return false end
+                if top.depth == 0 then roots = roots + 1 end
+                if roots > 1 or count > Verify.MAX_ELEMENTS or top.depth + 1 > Verify.MAX_DEPTH then return false end
                 local attrs = attributes(rest)
-                local ns = top.ns
+                if not attrs then return false end
+                local ns, prefixes = top.ns, top.prefixes
                 for k, v in pairs(attrs) do
                     local prefix = k == "xmlns" and "" or k:match("^xmlns:(.+)$")
                     if prefix then
@@ -194,16 +264,24 @@ local function walk(xml, fn, yield)
                             ns = {}
                             for a, b in pairs(top.ns) do ns[a] = b end
                         end
+                        if ns[prefix] == nil then prefixes = prefixes + 1 end
+                        if prefixes > Verify.MAX_PREFIXES then return false end
                         ns[prefix] = v
                     end
                 end
-                local prefix, name = qname:match("^([^:]+):(.+)$")
-                local frame = {qname = qname, name = name or qname, ns = ns, uri = ns[prefix or ""], attrs = attrs,
+                local prefix = colon == ":" and prefix_or_name or ""
+                local name = colon == ":" and local_name or prefix_or_name
+                if prefix ~= "" and ns[prefix] == nil then return false end
+                local frame = {qname = qname, name = name, ns = ns, prefixes = prefixes, uri = ns[prefix], attrs = attrs,
                     parent = top.depth > 0 and top or nil, parent_frame = top, depth = top.depth + 1}
-                if fn(frame) == true then return true end
+                fn(frame)
                 if not empty then top = frame end
                 if count % YIELD_ELEMENTS == 0 and yield and not yield() then return nil, Errors.new("CANCELLED", "已取消") end
             end
+        end
+        if since >= YIELD_SCAN_BYTES then
+            since = 0
+            if yield and not yield() then return nil, Errors.new("CANCELLED", "已取消") end
         end
     end
 end
@@ -211,14 +289,17 @@ Verify.walk = walk
 
 local function is(e, name, uri) return e and e.name == name and (uri == nil or e.uri == uri) end
 
--- The OPF path of the first rootfile element (container > rootfiles > rootfile) of container.xml.
+local CONTAINER_NS = "urn:oasis:names:tc:opendocument:xmlns:container"
+
+-- The OPF path of the first rootfile element (container > rootfiles > rootfile, in the container
+-- namespace) of container.xml; the whole document must be well formed.
 function Verify.rootfile(xml, yield)
     if type(xml) ~= "string" then return nil end
     local found
     local ok = walk(xml, function(e)
-        if is(e, "rootfile") and is(e.parent, "rootfiles") and is(e.parent.parent, "container") and not e.parent.parent.parent then
+        if not found and is(e, "rootfile", CONTAINER_NS) and is(e.parent, "rootfiles", CONTAINER_NS)
+            and is(e.parent.parent, "container", CONTAINER_NS) and not e.parent.parent.parent then
             found = e.attrs["full-path"]
-            return true
         end
     end, yield)
     if not ok or not found then return nil end
@@ -286,6 +367,24 @@ function Verify.txt(path, yield)
     local f = io.open(path, "rb")
     if not f then return bad("找不到下载文件") end
     local lead, started, bytes = "", false, 0
+    -- A JSON body (an error object or array), however it is indented: '{' then '"' or '}', or '[' then
+    -- '{', '"' or ']', as the first two characters other than blank space.
+    local json, first = nil, nil
+    local function json_scan(chunk)
+        local pos = 1
+        while json == nil do
+            local i = chunk:find("%S", pos)
+            if not i then return end
+            local c = chunk:sub(i, i)
+            if not first then
+                first = c
+                if c ~= "{" and c ~= "[" then json = false end
+            else
+                json = (first == "{" and (c == '"' or c == "}")) or (first == "[" and (c == "{" or c == '"' or c == "]"))
+            end
+            pos = i + 1
+        end
+    end
     while true do
         local chunk, re = f:read(Verify.YIELD_BYTES)
         if not chunk then
@@ -299,6 +398,8 @@ function Verify.txt(path, yield)
             f:close()
             return bad("TXT 内容包含网页、错误响应或不支持的编码")
         end
+        json_scan(chunk)
+        if json then f:close(); return bad("TXT 内容包含网页、错误响应或不支持的编码") end
         if not started then
             if lead == "" then chunk = chunk:match("^%s*(.*)$") end
             lead = lead .. chunk:sub(1, 32 - #lead)

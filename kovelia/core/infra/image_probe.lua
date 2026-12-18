@@ -15,6 +15,9 @@ ImageProbe.PIXEL_LIMIT = 16 * 1024 * 1024
 ImageProbe.FORMAT_PIXEL_LIMIT = {["image/png"] = 8 * 1024 * 1024, ["image/gif"] = 8 * 1024 * 1024,
     ["image/webp"] = 8 * 1024 * 1024, ["image/jpeg"] = 16 * 1024 * 1024}
 ImageProbe.WEBP_PIXEL_LIMIT = ImageProbe.FORMAT_PIXEL_LIMIT["image/webp"]
+-- A progressive JPEG is decoded from a buffer of every DCT coefficient of the whole image (2 bytes each,
+-- per component at its own sampling), whatever size the output is scaled to: that buffer is bounded.
+ImageProbe.PROGRESSIVE_COEF_LIMIT = 24 * 1024 * 1024
 ImageProbe.SIDE_LIMIT = 8192
 
 local function u16(s,p) local a,b=s:byte(p,p+1); return b and a*256+b or 0 end
@@ -62,7 +65,27 @@ local function dimensions(bytes, mime)
                 if size<2 or cursor+size-1>#bytes then return nil end
                 if marker>=192 and marker<=207 and marker~=196 and marker~=200 and marker~=204 then
                     if size<8 then return nil end
-                    return u16(bytes,cursor+5),u16(bytes,cursor+3)
+                    local w,h=u16(bytes,cursor+5),u16(bytes,cursor+3)
+                    -- SOF2/6/10/14 are progressive: the coefficient buffer, by component sampling.
+                    local info={progressive=marker==194 or marker==198 or marker==202 or marker==206}
+                    local n=bytes:byte(cursor+7) or 0
+                    if n<1 or size<8+3*n then return nil end
+                    local comps,hmax,vmax={},1,1
+                    for c=0,n-1 do
+                        local f=bytes:byte(cursor+9+3*c)
+                        local hs,vs=math.floor(f/16),f%16
+                        if hs<1 or vs<1 then return nil end
+                        comps[#comps+1]={hs,vs}
+                        hmax,vmax=math.max(hmax,hs),math.max(vmax,vs)
+                    end
+                    local coef=0
+                    for _,c in ipairs(comps) do
+                        local bw=math.ceil(math.ceil(w*c[1]/hmax)/(8*c[1]))*8*c[1]
+                        local bh=math.ceil(math.ceil(h*c[2]/vmax)/(8*c[2]))*8*c[2]
+                        coef=coef+bw*bh*2
+                    end
+                    info.coef_bytes=coef
+                    return w,h,info
                 end
                 cursor=cursor+size
             end
@@ -76,8 +99,11 @@ ImageProbe.dimensions = dimensions
 function ImageProbe.check(bytes, mime)
     if type(bytes) ~= "string" or #bytes == 0 then return nil, nil, "COVER_FORMAT" end
     if #bytes > ImageProbe.SOURCE_LIMIT then return nil, nil, "COVER_TOO_LARGE" end
-    local w, h = dimensions(bytes, mime)
+    local w, h, info = dimensions(bytes, mime)
     if not w or not h then return nil, nil, "COVER_FORMAT" end
+    if info and info.progressive and info.coef_bytes > ImageProbe.PROGRESSIVE_COEF_LIMIT then
+        return nil, nil, "COVER_TOO_LARGE"
+    end
     if w < 1 or h < 1 or w > ImageProbe.SIDE_LIMIT or h > ImageProbe.SIDE_LIMIT or w * h > ImageProbe.PIXEL_LIMIT then
         return nil, nil, "COVER_TOO_LARGE"
     end

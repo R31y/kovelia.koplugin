@@ -52,10 +52,12 @@ if not phase then
     run("measure", "mirror")
     set_mirror({mode = "zh", translators = {"sakura"}})
     run("measure", "stale")
+    set_mirror({mode = "zh", translators = {"sakura"}})
+    run("measure", "early")
     set_mirror(nil)
     run("measure", "none")
     local results = {}
-    for _, name in ipairs({"mirror", "stale", "none"}) do results[name] = assert(read_json(root .. "/measure-" .. name .. ".json")) end
+    for _, name in ipairs({"mirror", "stale", "early", "none"}) do results[name] = assert(read_json(root .. "/measure-" .. name .. ".json")) end
     os.execute("rm -rf '" .. root .. "'")
     if result_file then write_json(result_file, results) end
     print("PASS coldopen: all checks")
@@ -76,14 +78,17 @@ local data_root = root .. "/data"
 os.execute("mkdir -p '" .. data_root .. "/cache' '" .. data_root .. "/history' '" .. data_root .. "/settings' '" .. data_root .. "/docsettings'")
 DataStorage.getDataDir = function() return data_root end
 
--- Counting, installed before anything opens a database.
-local calls, statements = {}, {init = 0, other = 0}
+-- Counting, installed before anything opens a database: store calls by name, and every SQLite statement
+-- stepped on a connection to a file under the data directory, with its SQL. Statements run while a
+-- database opens (connection set-up in Db.open, schema and owner check in Schema.open) are its one-time
+-- opening cost; every other statement is a query of the operation.
+local calls, statements = {}, {init = 0, other = 0, init_sql = {}, other_sql = {}}
 local in_open = 0
 local function pack(...) return {n = select("#", ...), ...} end
 do
     local SQ3 = require("lua-ljsqlite3/init")
     local real_open = SQ3.open
-    local function stmt_proxy(stmt)
+    local function stmt_proxy(stmt, sql)
         local fresh = true
         return setmetatable({}, {__index = function(_, k)
             local v = stmt[k]
@@ -91,7 +96,14 @@ do
             return function(_, ...)
                 if k == "step" and fresh then
                     fresh = false
-                    if in_open > 0 then statements.init = statements.init + 1 else statements.other = statements.other + 1 end
+                    local text = tostring(sql):gsub("%s+", " "):sub(1, 60)
+                    if in_open > 0 then
+                        statements.init = statements.init + 1
+                        statements.init_sql[#statements.init_sql + 1] = text
+                    else
+                        statements.other = statements.other + 1
+                        statements.other_sql[#statements.other_sql + 1] = text
+                    end
                 elseif k == "reset" then
                     fresh = true
                 end
@@ -99,28 +111,32 @@ do
             end
         end})
     end
-    SQ3.open = function(...)
-        local conn = real_open(...)
+    SQ3.open = function(path, ...)
+        local conn = real_open(path, ...)
+        if type(path) ~= "string" or path:sub(1, #data_root + 1) ~= data_root .. "/" then return conn end
         if type(conn) ~= "table" and type(conn) ~= "cdata" and type(conn) ~= "userdata" then return conn end
         return setmetatable({}, {__index = function(_, k)
             local v = conn[k]
             if type(v) ~= "function" then return v end
             return function(_, ...)
                 local r = pack(v(conn, ...))
-                if k == "prepare" then return stmt_proxy(r[1]) end
+                if k == "prepare" then return stmt_proxy(r[1], (...)) end
                 return unpack(r, 1, r.n)
             end
         end})
     end
-    local Db = require("kovelia.core.infra.db")
-    local real_db_open = Db.open
-    Db.open = function(...)
-        in_open = in_open + 1
-        local r = pack(pcall(real_db_open, ...))
-        in_open = in_open - 1
-        if not r[1] then error(r[2], 0) end
-        return unpack(r, 2, r.n)
+    local function opening(mod, name)
+        local real = mod[name]
+        mod[name] = function(...)
+            in_open = in_open + 1
+            local r = pack(pcall(real, ...))
+            in_open = in_open - 1
+            if not r[1] then error(r[2], 0) end
+            return unpack(r, 2, r.n)
+        end
     end
+    opening(require("kovelia.core.infra.db"), "open")
+    opening(require("kovelia.services.storage.schema"), "open")
     local SqlStore = require("kovelia.core.infra.sql_store")
     local real_call = SqlStore._call
     SqlStore._call = function(store, name, ...)
@@ -223,9 +239,23 @@ else
         wait_until(function() return paint_at and K.port and K.port().ready end, 60, "cold open")
         sleep(0.5)
         local open_calls, open_statements = calls, {init = statements.init, other = statements.other}
+        local init_sql, query_sql = {unpack(statements.init_sql)}, {unpack(statements.other_sql)}
         results.open_calls, results.open_statements = open_calls, open_statements
+        results.open_init_sql, results.open_query_sql = init_sql, query_sql
+        -- The opening cost of a database is connection set-up and the schema and owner check, nothing
+        -- else (no query of the operation hides in it).
+        local OPENING = {"^PRAGMA ", "^BEGIN", "^COMMIT", "^SELECT COUNT%(%*%) FROM sqlite_master", "^SELECT owner_key FROM owner"}
+        for _, sql in ipairs(init_sql) do
+            local known = false
+            for _, pattern in ipairs(OPENING) do known = known or sql:find(pattern) ~= nil end
+            assert(known, "only opening statements while a database opens: " .. sql)
+        end
+        -- Queries of the open itself: the lookup of the file. Without a mirror (the first start after the
+        -- KOReader settings lost it) the language settings are read too.
         local budget = expect == "none" and 2 or 1
-        assert(#open_calls <= budget, "a cold open costs at most " .. budget .. " store call(s): " .. table.concat(open_calls, ","))
+        assert(#query_sql == budget, "queries of a cold open: " .. table.concat(query_sql, " | "))
+        assert(query_sql[#query_sql]:find("^SELECT pub_id"), "the lookup of the file")
+        assert(#open_calls == budget, "store calls of a cold open: " .. table.concat(open_calls, ","))
         assert(K.port().publication and K.port().publication.path == path, "the publication is attached")
         calls = {}
         local s0 = statements.init + statements.other
@@ -242,6 +272,19 @@ else
         assert(#calls == 0 and results.menu_statements == 0, "menu and its checks touch no database: " .. table.concat(calls, ","))
         local mode = K.app():languageSettings().mode
         results.mode_at_open = mode
+        if expect == "early" then
+            -- Before the delayed comparison, the user changes only the mode of what is shown (the outdated
+            -- mirror's): the stored translator order is kept.
+            assert(K.app():setLanguageSettings({mode = "ja", translators = {"sakura"}}))
+            local now_set = K.app():languageSettings()
+            assert(now_set.mode == "ja" and table.concat(now_set.translators, ",") == "gpt,sakura",
+                "only the changed mode was saved: " .. now_set.mode .. " " .. table.concat(now_set.translators, ","))
+            assert(K.app():setLanguageSettings(SAVED))
+            ReaderUI.instance:onClose()
+            K.bus():shutdown()
+            print("PASS coldopen early: a change before the comparison keeps the stored translators")
+            return
+        end
         if expect == "stale" then
             assert(mode == "zh", "an outdated mirror is used at the open")
         else
@@ -254,9 +297,8 @@ else
         assert(settled.mode == SAVED.mode and settled.translators[1] == "gpt", "GlobalDB's choice after the start-up delay")
         local mirror = mirror_now()
         assert(mirror and mirror.mode == SAVED.mode, "the mirror holds GlobalDB's choice")
-        print(string.format("PASS coldopen %s: open %d store call(s) [%s], %d statements at database open + %d others, menu 0, "
-            .. "after the delay [%s]", expect, #open_calls, table.concat(open_calls, ","), open_statements.init, open_statements.other,
-            table.concat(calls, ",")))
+        print(string.format("PASS coldopen %s: open %d query [%s]; database opening %d statements (set-up, schema and owner check); "
+            .. "menu 0; after the delay [%s]", expect, #query_sql, table.concat(query_sql, " | "), #init_sql, table.concat(calls, ",")))
         ReaderUI.instance:onClose()
         K.bus():shutdown()
     end

@@ -190,15 +190,19 @@ end
 
 -- GlobalDB holds the saved choice; a mirror left behind (the settings file not yet flushed when
 -- KOReader stopped) is corrected from it once.
+-- A missing or invalid record stands for the defaults (as on a start without a mirror); a failed read
+-- is no answer and is tried again later.
+local function same_language(a, b)
+    return a.mode == b.mode and table.concat(a.translators, ",") == table.concat(b.translators, ",")
+end
+
 function Application:_checkLanguage()
     if self._language_checked then return end
     local stored, ge = self.global:getPref("language")
     if ge then return end
     self._language_checked = true
-    if not Language.validate(stored) then return end
-    local value = Language.settings(stored)
-    local cur = self._language
-    if value.mode ~= cur.mode or table.concat(value.translators, ",") ~= table.concat(cur.translators, ",") then
+    local value = Language.settings(Language.validate(stored) and stored or nil)
+    if not same_language(value, self._language) then
         self._language = value
         if self.mirror then self.mirror.set(value) end
     end
@@ -223,10 +227,21 @@ function Application:languageSettings()
     return self._language
 end
 
+-- A save before the stored choice was compared with the mirror changes only what the user changed
+-- (relative to what was shown); the rest comes from GlobalDB.
 function Application:setLanguageSettings(settings)
     local ok, e = Language.validate(settings)
     if not ok then return nil, e end
     local value = {mode = settings.mode, translators = settings.translators}
+    if not self._language_checked then
+        local shown = self._language
+        self:_checkLanguage()
+        if self._language_checked then
+            local stored = self._language
+            if value.mode == shown.mode then value.mode = stored.mode end
+            if table.concat(value.translators, ",") == table.concat(shown.translators, ",") then value.translators = stored.translators end
+        end
+    end
     local saved, se = self.global:setPref("language", value)
     if not saved then return nil, se end
     self._language = Language.settings(value)
