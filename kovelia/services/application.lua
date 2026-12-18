@@ -79,17 +79,11 @@ function Application.new(opts)
         unschedule = scheduler.cancel, memory_budget = opts.cover_memory, max_in_flight = opts.cover_slots,
         key_of = opts.cover_key}
     -- Read once: the reader menu and every chapter open consult it without a query (P10). The mirror
-    -- in KOReader's settings answers a cold start; GlobalDB is the authority, read here only without a
-    -- mirror and compared once after the start delay (_checkLanguage).
+    -- in KOReader's settings answers a cold start (or defaults if there is no mirror); GlobalDB is the
+    -- authority and is read after the start-up delay (_checkLanguage) or when the user changes a
+    -- setting, never during cold open.
     local mirrored = self.mirror and self.mirror.get()
-    if Language.validate(mirrored) then
-        self._language = Language.settings(mirrored)
-    else
-        local stored, ge = self.global:getPref("language")
-        self._language = Language.settings(stored)
-        -- A failed read is not an answer: the default is used now but not recorded.
-        if self.mirror and not ge then self.mirror.set(self._language) end
-    end
+    self._language = Language.settings(Language.validate(mirrored) and mirrored or nil)
     self.scheduler = opts.scheduler or {}
     self.start_delay = opts.start_delay or Application.START_DELAY
     self.session:onChange(function(_, _, reason)
@@ -207,16 +201,18 @@ local function same_language(a, b)
     return a.mode == b.mode and table.concat(a.translators, ",") == table.concat(b.translators, ",")
 end
 
+-- Returns true once GlobalDB has been read and reconciled, or nil + error when the read failed.
 function Application:_checkLanguage()
-    if self._language_checked then return end
+    if self._language_checked then return true end
     local stored, ge = self.global:getPref("language")
-    if ge then return end
+    if ge then return nil, ge end
     self._language_checked = true
     local value = Language.settings(Language.validate(stored) and stored or nil)
     if not same_language(value, self._language) then
         self._language = value
         if self.mirror then self.mirror.set(value) end
     end
+    return true
 end
 
 function Application:_afterSwitch()
@@ -238,19 +234,51 @@ function Application:languageSettings()
     return self._language
 end
 
--- A save before the stored choice was compared with the mirror changes only what the user changed
--- (relative to what was shown); the rest comes from GlobalDB.
-function Application:setLanguageSettings(settings)
-    local ok, e = Language.validate(settings)
+-- Merges a partial user change (patch: {mode?}, {translators?}, or {first_translator?}) with
+-- GlobalDB's authoritative choice before computing a profile or saving. Fails if GlobalDB cannot be
+-- read, so unverified mirror fields are never written over stored preferences.
+function Application:resolveLanguageChange(patch)
+    local ok, e = self:_checkLanguage()
     if not ok then return nil, e end
-    local value = {mode = settings.mode, translators = settings.translators}
-    if not self._language_checked then
-        local shown = self._language
-        self:_checkLanguage()
-        if self._language_checked then
+    local base = self._language
+    local mode = patch.mode or base.mode
+    local translators = patch.translators
+    if not translators and patch.first_translator then
+        translators = {patch.first_translator}
+        for _, t in ipairs(base.translators) do
+            if t ~= patch.first_translator then translators[#translators + 1] = t end
+        end
+    end
+    local candidate = {mode = mode, translators = translators or {unpack(base.translators)}}
+    local valid, ve = Language.validate(candidate)
+    if not valid then return nil, ve end
+    return Language.settings(candidate)
+end
+
+-- Saves the full settings, or when `patch` is given merges only the changed fields against GlobalDB.
+-- A partial save before _checkLanguage requires reading GlobalDB first; a read failure refuses the
+-- save instead of overwriting unverified fields.
+function Application:setLanguageSettings(settings, patch)
+    local value
+    if patch then
+        local resolved, re = self:resolveLanguageChange(patch)
+        if not resolved then return nil, re end
+        value = resolved
+    else
+        local ok, e = Language.validate(settings)
+        if not ok then return nil, e end
+        if not self._language_checked then
+            local shown = self._language
+            local checked, ce = self:_checkLanguage()
+            if not checked then return nil, ce end
             local stored = self._language
-            if value.mode == shown.mode then value.mode = stored.mode end
-            if table.concat(value.translators, ",") == table.concat(shown.translators, ",") then value.translators = stored.translators end
+            value = {
+                mode = settings.mode == shown.mode and stored.mode or settings.mode,
+                translators = table.concat(settings.translators, ",") == table.concat(shown.translators, ",")
+                    and {unpack(stored.translators)} or {unpack(settings.translators)},
+            }
+        else
+            value = Language.settings(settings)
         end
     end
     local saved, se = self.global:setPref("language", value)

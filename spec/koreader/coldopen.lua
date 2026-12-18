@@ -8,9 +8,10 @@
 --            executed, split into those run while a database opens (schema and owner checks, pragmas)
 --            and the rest. Opening (until the first repaint and a moment to look at the page) costs at
 --            most one store call; building the reader menu and evaluating its checks costs none.
--- measure runs three times: with the mirror as left (expect "mirror"), with an outdated mirror (the
--- open still costs one call; after the start-up delay GlobalDB's choice replaces it, in memory and in
--- the mirror), and without a mirror (the settings come from GlobalDB: one more call).
+-- measure runs four times: with the mirror as left (expect "mirror"), with an outdated mirror (the
+-- open still costs one query; after the start-up delay GlobalDB's choice replaces it, in memory and in
+-- the mirror), early (a change before the delay reconciles with GlobalDB first and refuses on a read
+-- failure), and without a mirror (the open still costs one query; GlobalDB is read after the delay).
 -- luacheck: globals G_defaults G_reader_settings
 require("setupkoenv")
 local source = assert(os.getenv("KOVELIA_SOURCE_DIR"))
@@ -238,7 +239,8 @@ else
         ReaderUI:showReader(path)
         wait_until(function() return paint_at and K.port and K.port().ready end, 60, "cold open")
         sleep(0.5)
-        local open_calls, open_statements = calls, {init = statements.init, other = statements.other}
+        local open_calls = {unpack(calls)}
+        local open_statements = {init = statements.init, other = statements.other}
         local init_sql, query_sql = {unpack(statements.init_sql)}, {unpack(statements.other_sql)}
         results.open_calls, results.open_statements = open_calls, open_statements
         results.open_init_sql, results.open_query_sql = init_sql, query_sql
@@ -250,12 +252,11 @@ else
             for _, pattern in ipairs(OPENING) do known = known or sql:find(pattern) ~= nil end
             assert(known, "only opening statements while a database opens: " .. sql)
         end
-        -- Queries of the open itself: the lookup of the file. Without a mirror (the first start after the
-        -- KOReader settings lost it) the language settings are read too.
-        local budget = expect == "none" and 2 or 1
-        assert(#query_sql == budget, "queries of a cold open: " .. table.concat(query_sql, " | "))
-        assert(query_sql[#query_sql]:find("^SELECT pub_id"), "the lookup of the file")
-        assert(#open_calls == budget, "store calls of a cold open: " .. table.concat(open_calls, ","))
+        -- Every cold open (with mirror, stale mirror, or without mirror) executes at most one
+        -- business query: looking up the file. Reading GlobalDB is deferred until after the open.
+        assert(#query_sql == 1, "queries of a cold open (" .. expect .. "): " .. table.concat(query_sql, " | "))
+        assert(query_sql[1]:find("^SELECT pub_id"), "the lookup of the file")
+        assert(#open_calls == 1, "store calls of a cold open (" .. expect .. "): " .. table.concat(open_calls, ","))
         assert(K.port().publication and K.port().publication.path == path, "the publication is attached")
         calls = {}
         local s0 = statements.init + statements.other
@@ -268,31 +269,49 @@ else
             end
         end
         walk(c:menuItems())
-        results.menu_calls, results.menu_statements = calls, statements.init + statements.other - s0
-        assert(#calls == 0 and results.menu_statements == 0, "menu and its checks touch no database: " .. table.concat(calls, ","))
+        results.menu_calls, results.menu_statements = {unpack(calls)}, statements.init + statements.other - s0
+        assert(#results.menu_calls == 0 and results.menu_statements == 0,
+            "menu and its checks touch no database: " .. table.concat(results.menu_calls, ","))
         local mode = K.app():languageSettings().mode
         results.mode_at_open = mode
         if expect == "early" then
-            -- Before the delayed comparison, the user changes only the mode of what is shown (the outdated
-            -- mirror's): the stored translator order is kept.
-            assert(K.app():setLanguageSettings({mode = "ja", translators = {"sakura"}}))
+            -- First: if GlobalDB cannot be read before reconciliation, neither resolveLanguageChange
+            -- nor setLanguageSettings may overwrite stored fields with the stale mirror.
+            local SQ3 = require("lua-ljsqlite3/init")
+            local gdb = data_root .. "/" .. Config.data_dir .. "/global.sqlite3"
+            local function run_sql(sql)
+                local conn = SQ3.open(gdb)
+                local st = conn:prepare(sql)
+                st:step(); st:close(); conn:close()
+            end
+            run_sql("ALTER TABLE preferences RENAME TO preferences_hidden")
+            local r_fail, re = K.app():resolveLanguageChange({mode = "ja"})
+            assert(r_fail == nil and re ~= nil, "resolve fails when GlobalDB cannot be read")
+            local s_fail, se = K.app():setLanguageSettings({mode = "ja", translators = {"sakura"}})
+            assert(s_fail == nil and se ~= nil, "setLanguageSettings refuses write when GlobalDB read fails")
+            run_sql("ALTER TABLE preferences_hidden RENAME TO preferences")
+            -- Now GlobalDB is readable: changing only the mode merges with GlobalDB's translators.
+            local resolved = assert(K.app():resolveLanguageChange({mode = "ja"}))
+            assert(resolved.mode == "ja" and table.concat(resolved.translators, ",") == "gpt,sakura",
+                "resolved merges stored translators: " .. resolved.mode .. " " .. table.concat(resolved.translators, ","))
+            assert(K.app():setLanguageSettings(resolved))
             local now_set = K.app():languageSettings()
             assert(now_set.mode == "ja" and table.concat(now_set.translators, ",") == "gpt,sakura",
                 "only the changed mode was saved: " .. now_set.mode .. " " .. table.concat(now_set.translators, ","))
             assert(K.app():setLanguageSettings(SAVED))
             ReaderUI.instance:onClose()
             K.bus():shutdown()
-            print("PASS coldopen early: a change before the comparison keeps the stored translators")
+            print("PASS coldopen early: read failure refuses overwrite; change before delay keeps stored translators")
             return
         end
-        if expect == "stale" then
-            assert(mode == "zh", "an outdated mirror is used at the open")
+        if expect == "stale" or expect == "none" then
+            assert(mode == "zh", "mirror/default is used at open before delay (" .. expect .. "): " .. tostring(mode))
         else
             assert(mode == SAVED.mode, "the saved language")
         end
         calls = {}
         sleep(2.5)
-        results.after_start_delay = calls
+        results.after_start_delay = {unpack(calls)}
         local settled = K.app():languageSettings()
         assert(settled.mode == SAVED.mode and settled.translators[1] == "gpt", "GlobalDB's choice after the start-up delay")
         local mirror = mirror_now()

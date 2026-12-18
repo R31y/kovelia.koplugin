@@ -276,11 +276,31 @@ end
 
 -- Language or translator order changed while reading. A web chapter reopens under the new profile at
 -- its start; a wenku volume opens in the new translation at its beginning (positions do not carry across
--- translations of a volume). The settings are saved only once the target file exists.
-function Controller:switchLanguage(settings)
-    local valid, ve = Language.validate(settings)
-    if not valid then return notice(ve and ve.message or "设置无效") end
-    local candidate = Language.settings(settings)
+-- translations of a volume). Reconciles against GlobalDB BEFORE computing the target profile so the
+-- opened publication, saved preference and prefetch demotion all use the exact same immutable candidate.
+-- settings: full settings, or a patch ({mode = ...} / {first_translator = ...}) when `patch` is true.
+function Controller:switchLanguage(settings, patch)
+    local candidate, ve
+    if patch then
+        candidate, ve = self.app:resolveLanguageChange(settings)
+    else
+        local valid
+        valid, ve = Language.validate(settings)
+        if valid then
+            local shown = self.app:languageSettings()
+            local changed_mode = settings.mode ~= shown.mode
+            local changed_tr = table.concat(settings.translators, ",") ~= table.concat(shown.translators, ",")
+            if not self.app._language_checked and (not changed_mode or not changed_tr) then
+                local p = {}
+                if changed_mode then p.mode = settings.mode end
+                if changed_tr then p.translators = {unpack(settings.translators)} end
+                candidate, ve = self.app:resolveLanguageChange(p)
+            else
+                candidate = Language.settings(settings)
+            end
+        end
+    end
+    if not candidate then return notice(ve and ve.message or "设置无效") end
     if not self:attached() then return self.app:setLanguageSettings(candidate) end
     if self.busy then return end
     local pub = self.port.publication
@@ -323,17 +343,14 @@ function Controller:menuItems()
     for _, m in ipairs(MODES) do
         modes[#modes + 1] = {text = m[2], radio = true,
             checked_func = function() return self.app:languageSettings().mode == m[1] end,
-            callback = function()
-                local s = self.app:languageSettings()
-                self:switchLanguage({mode = m[1], translators = s.translators})
-            end}
+            callback = function() self:switchLanguage({mode = m[1]}, true) end}
     end
     items[#items + 1] = {text = "阅读语言", sub_item_table = modes}
     local first = {}
     for _, name in ipairs(Language.TRANSLATORS) do
         first[#first + 1] = {text = NAMES[name] or name, radio = true,
             checked_func = function() return self.app:languageSettings().translators[1] == name end,
-            callback = function() self:switchLanguage(with_first(self.app:languageSettings(), name)) end}
+            callback = function() self:switchLanguage({first_translator = name}, true) end}
     end
     items[#items + 1] = {text = "优先译源", sub_item_table = first, separator = true}
     return items

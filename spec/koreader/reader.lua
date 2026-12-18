@@ -1259,6 +1259,50 @@ local scenario = function()
     end
 
     do
+        -- Review r5 P1-6: stale mirror before _checkLanguage; user changes only the reading mode via
+        -- the reader menu while chapter download spans the delayed reconciliation. Both the opened
+        -- publication and the saved preference must use GlobalDB's authoritative translator order.
+        local auth_saved = {mode = "zh", translators = {"gpt", "sakura"}}
+        assert(app:setLanguageSettings(auth_saved))
+        local want_profile = assert(app.reading:profile(book, nil, {mode = "ja_zh", translators = {"gpt", "sakura"}}))
+        local wrong_profile = assert(app.reading:profile(book, nil, {mode = "ja_zh", translators = {"sakura"}}))
+        assert(want_profile.key ~= wrong_profile.key, "distinct profiles for authoritative vs stale translators")
+        local store_m = app:account()
+        for _, pk in ipairs({want_profile.key, wrong_profile.key}) do
+            for _, pub in ipairs(store_m:listPublications(book.ref.key, pk) or {}) do
+                os.remove(pub.path); store_m:removePublication(pub.pub_id)
+            end
+            assert(store_m:deleteFragments(book.ref.key, pk))
+        end
+        -- Simulate cold start with stale mirror before delayed reconciliation.
+        app._language = {mode = "zh", translators = {"sakura"}}
+        app._language_checked = false
+        ctl{op = "delay", prefix = "/api/novel/hameln/100/chapter/1", seconds = 0.8, times = 1}
+        local mode_cb
+        for _, item in ipairs(controller():menuItems()) do
+            if item.text == "阅读语言" then
+                for _, sub in ipairs(item.sub_item_table or {}) do
+                    if sub.text:find("日文 + 中文", 1, true) then mode_cb = sub.callback end
+                end
+            end
+        end
+        assert(mode_cb, "found 日中 mode menu item")
+        reader_open(function()
+            mode_cb()
+            -- Simulate delayed reconciliation firing while download is in flight.
+            app:_checkLanguage()
+        end, "menu mode switch with stale mirror")
+        ctl{op = "reset"}
+        local saved_after = app:languageSettings()
+        assert(saved_after.mode == "ja_zh" and table.concat(saved_after.translators, ",") == "gpt,sakura",
+            "authoritative translators kept after async switch: " .. saved_after.mode .. " " .. table.concat(saved_after.translators, ","))
+        assert(p.publication and p.publication.profile_key == want_profile.key,
+            "opened publication matches authoritative profile")
+        assert(app:setLanguageSettings({mode = "zh", translators = translators}))
+        print("PASS reader: review r5 P1-6 stale mirror async menu switch uses authoritative translators")
+    end
+
+    do
         -- Review r4, Stage 4 exit checks (guest).
         local Packaging = require("kovelia.core.domain.packaging")
         local Hash = require("kovelia.core.infra.hash")
