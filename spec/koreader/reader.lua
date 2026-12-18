@@ -618,19 +618,24 @@ local scenario = function()
     app.session:logout()
     ctl{op = "reset"}
 
-    -- P0-2: the account changes after KOReader took over an open (showReader ran, doShowReader is on a
-    -- later tick): the previous account's file is never opened.
+    -- P0-2: the account changes after the open was handed over (the reader torn down and ShowingReader
+    -- broadcast; the document opens on a later tick): the previous account's file is never opened.
     assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "sign-in for the deferred open"))
     local alice_file = assert(call(function(cb) app.reading:openChapter(book, "2", {}, cb) end, "alice chapter 2"))
-    local real_coroutine = ReaderUI.showReaderCoroutine
-    ReaderUI.showReaderCoroutine = function(reader, file, ...)
-        local r = real_coroutine(reader, file, ...)
-        if file == alice_file.path then app.session:logout() end
+    local real_broadcast = UIManager.broadcastEvent
+    local handed_then_out = false
+    UIManager.broadcastEvent = function(um, ev, ...)
+        local r = real_broadcast(um, ev, ...)
+        if ev and ev.handler == "onShowingReader" and ReaderPort.isRequested(alice_file.path) then
+            handed_then_out = true
+            app.session:logout()
+        end
         return r
     end
     ReaderPort.open(alice_file, {chapter_id = "2", user = true, context = book})
     sleep(1)
-    ReaderUI.showReaderCoroutine = real_coroutine
+    UIManager.broadcastEvent = real_broadcast
+    assert(handed_then_out, "signed out after the hand-over")
     assert(current_file() ~= alice_file.path, "the previous account's file is not opened")
     local guest_pub = assert(call(function(cb) app.reading:openChapter(book, "3", {}, cb) end, "guest chapter 3"))
     reader_open(function()
@@ -973,6 +978,105 @@ local scenario = function()
         wait_until(function() return app:account():getJob(sj.job_id).state == "done" end, 20, "wenku job after resume")
         Download.WENKU_RETRY = saved_wait2
         app.session:logout()
+    end
+
+    do
+        -- Review r5 P0-1/P0-2: Kovelia's opening holds its own request; KOReader's own openings never pass
+        -- through it (a deferred showReader scheduled before it, a direct doShowReader as on an SDL drop
+        -- or an Android intent). Kovelia files never read or write KOReader's metadata archive, a foreign
+        -- book keeps KOReader's behaviour; documents opened in one tick each get their own MD5.
+        local util = require("util")
+        local DocSettings = require("docsettings")
+        local opened = {}
+        local real_do = ReaderUI.doShowReader
+        ReaderUI.doShowReader = function(rui, file, ...) opened[#opened + 1] = file; return real_do(rui, file, ...) end
+        local function count(path) local n = 0; for _, f in ipairs(opened) do if f == path then n = n + 1 end end; return n end
+        local function new_foreign(name)
+            local path = evidence .. "/" .. name .. "-" .. os.time() .. ".epub"
+            assert(Epub.build{path = path, title = name, language = "zh-CN", source_url = "https://example.com/", book_id = name,
+                revision = "1", chapters = {{chapter_key = "1", title = name, xhtml = string.rep("<p>" .. name .. "正文。</p>", 40)}}})
+            return path
+        end
+        local function forget_sidecar(path) os.execute("rm -rf '" .. DocSettings:getSidecarDir(path) .. "'") end
+        local function saved_md5(path) return DocSettings:open(path):readSetting("partial_md5_checksum") end
+
+        -- (a) KOReader's own deferred opening of a file scheduled before Kovelia's request for it, then the
+        -- account changes: KOReader's opening happens once, Kovelia's request never opens.
+        assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "alice for the mixed openings"))
+        local mixed = assert(call(function(cb) app.reading:openChapter(book, "3", {}, cb) end, "alice chapter 3"))
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+        opened = {}
+        ReaderUI:showReader(mixed.path)
+        ReaderPort.open(mixed, {chapter_id = "3", user = true, context = book})
+        app.session:logout()
+        sleep(1)
+        assert(count(mixed.path) == 1, "KOReader's own opening only: " .. count(mixed.path))
+        assert(not (p.publication and p.publication.path == mixed.path), "not attached as a publication of the current account")
+
+        -- (b) A direct doShowReader of another file while Kovelia's request waits for its tick: both open,
+        -- once each, Kovelia's last at its chapter.
+        local g5 = assert(call(function(cb) app.reading:openChapter(book, "5", {}, cb) end, "guest chapter 5"))
+        local dropped = new_foreign("dropped")
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+        opened = {}
+        local seq0 = ready_seq
+        ReaderPort.open(g5, {chapter_id = "5", user = true, context = book})
+        ReaderUI:doShowReader(dropped)
+        wait_until(function() return ready_seq >= seq0 + 2 and p.ready end, 20, "both opened")
+        assert(count(dropped) == 1 and count(g5.path) == 1 and current_file() == g5.path, "the dropped file and then Kovelia's")
+        assert(p:position().chapter_id == "5", "at chapter 5")
+
+        -- (c) The metadata archive with closing archives enabled: a Kovelia file opened and closed leaves
+        -- its archive exactly as it was; a foreign book is archived on close as KOReader does.
+        local arc_dir = data_root .. "/arc5"
+        os.execute("mkdir -p '" .. arc_dir .. "'")
+        G_reader_settings:saveSetting("document_metadata_arc_folder", arc_dir)
+        G_reader_settings:saveSetting("document_metadata_arc_on_closing", true)
+        local g3 = assert(call(function(cb) app.reading:openChapter(book, "3", {}, cb) end, "guest chapter 3"))
+        local arc3 = arc_dir .. "/" .. util.partialMD5(g3.path) .. ".lua"
+        local kept_arc = "return {doc_props = {title = 'archived'}, metadata_arc = {}, annotations = {{text = 'kept'}}}\n"
+        local af = assert(io.open(arc3, "w")); af:write(kept_arc); af:close()
+        reader_open(function() ReaderPort.open(g3, {chapter_id = "3", user = true, context = book}) end, "Kovelia file with an archive")
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+        local af2 = assert(io.open(arc3, "rb")); local now_arc = af2:read("*a"); af2:close()
+        assert(now_arc == kept_arc, "the archive of a Kovelia file is untouched after open and close")
+        local outside = new_foreign("archived")
+        reader_open(function() ReaderUI:showReader(outside) end, "foreign book", true)
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+        assert(lfs.attributes(arc_dir .. "/" .. util.partialMD5(outside) .. ".lua", "mode") == "file", "a foreign book is archived on close")
+        G_reader_settings:delSetting("document_metadata_arc_on_closing")
+        G_reader_settings:delSetting("document_metadata_arc_folder")
+
+        -- (d) Kovelia's opening of X and KOReader's opening of a new book W in the same tick (W's MD5 sits
+        -- on the ReaderUI prototype in between): each document records its own MD5.
+        forget_sidecar(g3.path)
+        local w = new_foreign("w")
+        opened = {}
+        local seq1 = ready_seq
+        ReaderPort.open(g3, {chapter_id = "3", user = true, context = book})
+        ReaderUI:showReader(w)
+        wait_until(function() return ready_seq >= seq1 + 2 and current_file() == w end, 20, "X then W")
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+        assert(saved_md5(g3.path) == util.partialMD5(g3.path), "X records its own MD5")
+        assert(saved_md5(w) == util.partialMD5(w), "W records its own MD5")
+        -- (e) Two Kovelia requests for new files in one tick: only the later one opens, with its MD5.
+        forget_sidecar(g5.path); forget_sidecar(g3.path)
+        opened = {}
+        ReaderPort.open(g3, {chapter_id = "3", user = true, context = book})
+        reader_open(function() ReaderPort.open(g5, {chapter_id = "5", user = true, context = book}) end, "the later request")
+        sleep(0.3)
+        assert(count(g3.path) == 0 and count(g5.path) == 1, "only the later request opened")
+        assert(not ReaderPort.isPending(g3.path) and not ReaderPort.isRequested(g3.path), "nothing left of the earlier request")
+        ReaderUI.doShowReader = real_do
+        local back = assert(call(function(cb) app.reading:openChapter(book, "1", {}, cb) end, "guest chapter 1"))
+        reader_open(function() ReaderPort.open(back, {chapter_id = "1", user = true, context = book}) end, "reader for the exit checks")
+        assert(saved_md5(g5.path) == nil or saved_md5(g5.path) == util.partialMD5(g5.path), "the later request's MD5")
+        print("PASS reader: review r5 openings (KOReader's own and direct openings, archive kept, foreign archived, own MD5s)")
     end
 
     do

@@ -239,4 +239,7 @@ end
 function Kovelia:onNetworkDisconnecting() if shared_bus then shared_bus:onNetworkDisconnecting() end end
 function Kovelia:onNetworkDisconnected() if shared_bus then shared_bus:onNetworkDisconnected() end end
 
+-- Before any document opens: Kovelia files never use KOReader's metadata archive.
+require("kovelia.core.koreader.reader_port").install(Kovelia.ownsFile)
+
 return Kovelia

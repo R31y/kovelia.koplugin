@@ -17,22 +17,20 @@ ReaderPort.CHAPTER_DWELL = 2
 ReaderPort.CAPTURE_DELAY = 0.15
 ReaderPort.CACHE_SIZE = 64
 
+local function ui_manager() return require("ui/uimanager") end
+
 local pending_open = {}
 local pending_seq = 0
--- Requests belong to the account they were made in and only the latest one may switch the document.
--- A request handed to KOReader (switchDocument/showReader) reaches the actual opening on a later tick
--- (showReaderCoroutine schedules doShowReader): each handed request carries its own token through
--- that path, queued per file in the order KOReader schedules them, and the opening refuses a token of
--- an account that is no longer current. KOReader's metadata-archive restore prompt is not used for
--- Kovelia files: it would run (and delete the archive) before the request could be checked.
+-- Requests belong to the account they were made in and only the latest one may open: Kovelia opens
+-- its files itself (KOReader's showReader steps, without the metadata-archive restore) and the
+-- deferred opening is its own closure holding the request, checked when the document is about to
+-- open. KOReader's own openings (history, file browser, SDL drop, Android intent) never pass through
+-- it.
 local account_epoch = 0
 local latest_open = 0
-local handing = nil
-local in_show = nil
-local skip_archive = 0
-local queued = {}
+local handed = {}
 
-local function token_valid(t) return t.epoch == account_epoch end
+local function wanted(t) return t.id == latest_open and t.epoch == account_epoch end
 
 -- The file browser at KOReader's home folder (never an account's private directory).
 local function safe_browser()
@@ -43,47 +41,97 @@ local function safe_browser()
     if FileManager.instance then FileManager.instance.file_chooser:changeToPath(home) else FileManager:showFiles(home) end
 end
 
-local function refuse(file, t)
-    if pending_open[file] and pending_open[file].id == t.id then pending_open[file] = nil end
+local function drop(t)
+    local p = pending_open[t.path]
+    if p and p.id == t.id then pending_open[t.path] = nil end
+    if handed[t.path] == t then handed[t.path] = nil end
+end
+
+local function refuse(t)
+    drop(t)
     if not require("apps/reader/readerui").instance then safe_browser() end
 end
 
--- Installed once; files without a Kovelia token pass untouched.
-local function guard_opening()
-    local ReaderUI = require("apps/reader/readerui")
-    if rawget(ReaderUI, "__kovelia_open_guard") then return end
-    rawset(ReaderUI, "__kovelia_open_guard", true)
+-- Installed once at plugin load. owns(path): a Kovelia file. Kovelia files never read or write
+-- KOReader's metadata archive (keyed by the file's partial MD5): positions are Kovelia's checkpoints,
+-- and an archive restored or overwritten for a generated file would lose or mix a user's metadata.
+function ReaderPort.install(owns)
     local DocSettings = require("docsettings")
-    local arc = DocSettings.getSettingsArcFile
-    DocSettings.getSettingsArcFile = function(...)
-        if skip_archive > 0 then return nil end
-        return arc(...)
+    if rawget(DocSettings, "__kovelia_arc") then return end
+    rawset(DocSettings, "__kovelia_arc", true)
+    local save = DocSettings.saveSettingsArcFile
+    DocSettings.saveSettingsArcFile = function(doc_settings, ...)
+        local path = type(doc_settings) == "table" and doc_settings.data and doc_settings.data.doc_path
+        if path and owns(path) then return end
+        return save(doc_settings, ...)
     end
-    local show, co, open = ReaderUI.showReader, ReaderUI.showReaderCoroutine, ReaderUI.doShowReader
+    -- KOReader's own opening of a Kovelia file (history, file browser): no archive lookup or prompt.
+    local get = DocSettings.getSettingsArcFile
+    local owned_show = 0
+    DocSettings.getSettingsArcFile = function(...)
+        if owned_show > 0 then return nil end
+        return get(...)
+    end
+    local ReaderUI = require("apps/reader/readerui")
+    local show = ReaderUI.showReader
     ReaderUI.showReader = function(ui, file, ...)
-        local t = handing and handing.path == file and handing or nil
-        handing = nil
-        if not t then return show(ui, file, ...) end
-        if not token_valid(t) then return refuse(file, t) end
-        local outer = in_show
-        in_show, skip_archive = t, skip_archive + 1
+        if not (type(file) == "string" and owns(file)) then return show(ui, file, ...) end
+        owned_show = owned_show + 1
         local ok, e = pcall(show, ui, file, ...)
-        in_show, skip_archive = outer, skip_archive - 1
+        owned_show = owned_show - 1
         if not ok then error(e, 0) end
     end
-    ReaderUI.showReaderCoroutine = function(ui, file, ...)
-        local q = queued[file] or {}
-        queued[file] = q
-        q[#q + 1] = in_show and in_show.path == file and in_show or false
-        return co(ui, file, ...)
+end
+
+-- The document opens now, for request t (still the latest, of the current account). The new
+-- ReaderUI must not take over state another opening left on the prototype (KOReader's showReader
+-- stores the next instance's MD5, restored archive data and callback there); that state stays for
+-- its own opening.
+local PROTOTYPE_STATE = {"md5_checksum", "arc_settings_data", "after_open_callback"}
+local function open_now(t)
+    handed[t.path] = handed[t.path] == t and nil or handed[t.path]
+    if not wanted(t) then return refuse(t) end
+    local ReaderUI = require("apps/reader/readerui")
+    local saved = {}
+    for i, k in ipairs(PROTOTYPE_STATE) do saved[i] = rawget(ReaderUI, k); rawset(ReaderUI, k, nil) end
+    local co = coroutine.create(function() ReaderUI.doShowReader(ReaderUI, t.path, t.provider, t.seamless) end)
+    local ok, err = coroutine.resume(co)
+    for i, k in ipairs(PROTOTYPE_STATE) do if rawget(ReaderUI, k) == nil then rawset(ReaderUI, k, saved[i]) end end
+    if not ok then
+        io.stderr:write("[!] kovelia: opening crashed: ", debug.traceback(co, tostring(err), 1), "\n")
+        require("device"):setIgnoreInput(false)
+        require("device/input"):inhibitInputUntil(0.2)
+        return refuse(t)
     end
-    ReaderUI.doShowReader = function(ui, file, ...)
-        local q = queued[file]
-        local t = q and table.remove(q, 1)
-        if q and #q == 0 then queued[file] = nil end
-        if t and not token_valid(t) then return refuse(file, t) end
-        return open(ui, file, ...)
+    -- KOReader returns normally when the document cannot be opened (it shows the file browser).
+    local inst = ReaderUI.instance
+    if coroutine.status(co) == "dead" and not (inst and inst.document and inst.document.file == t.path) then drop(t) end
+end
+
+-- KOReader's showReader steps for request t (switchDocument's tear-down first when a reader is
+-- open), then the deferred opening.
+local function hand_over(t, current)
+    local ReaderUI = require("apps/reader/readerui")
+    local lfs = require("libs/libkoreader-lfs")
+    if lfs.attributes(t.path, "mode") ~= "file" then return refuse(t) end
+    local DocumentRegistry = require("document/documentregistry")
+    local provider = DocumentRegistry:hasProvider(t.path) and DocumentRegistry:getProvider(t.path) or nil
+    if not provider then return refuse(t) end
+    t.provider, t.seamless = ReaderUI:extendProvider(t.path, provider), current ~= nil
+    local Event = require("ui/event")
+    if current then
+        current.tearing_down, current.dithered = true, nil
+        current:handleEvent(Event:new("CloseReaderMenu"))
+        current:handleEvent(Event:new("CloseConfigMenu"))
+        if current.highlight then current.highlight:onClose() end
+        current:onClose(false)
     end
+    handed[t.path] = t
+    local UIManager = ui_manager()
+    UIManager:broadcastEvent(Event:new("ShowingReader"))
+    UIManager:show(require("ui/widget/infomessage"):new{text = require("gettext")("Opening file…"), timeout = 0.0, invisible = t.seamless})
+    UIManager:forceRePaint()
+    UIManager:nextTick(function() open_now(t) end)
 end
 
 -- A user navigation (a jump inside the open file, a new operation), suspend: requests not yet handed
@@ -94,7 +142,6 @@ function ReaderPort.voidOpens() latest_open = -1 end
 local current_store
 function ReaderPort.setAccount(fn) current_store = fn end
 
-local function ui_manager() return require("ui/uimanager") end
 
 local function monotonic()
     local ok, Telemetry = pcall(require, "kovelia.core.infra.telemetry")
@@ -151,46 +198,34 @@ function ReaderPort.open(pub, target)
     if current_store and (not store or type(pub.path) ~= "string" or pub.path:sub(1, #store.root + 1) ~= store.root .. "/") then
         return nil
     end
-    guard_opening()
     pending_seq = pending_seq + 1
-    local id, epoch = pending_seq, account_epoch
+    local id = pending_seq
     latest_open = id
-    local token = {id = id, epoch = epoch, path = pub.path}
+    local t = {id = id, epoch = account_epoch, path = pub.path}
+    -- One target per file: a newer request replaces an older one's (the older never opens).
     pending_open[pub.path] = {id = id, chapter_id = target.chapter_id, at_end = target.at_end, at_start = target.at_start,
         user = target.user, context = target.context, pub = pub}
-    local function drop()
-        local p = pending_open[pub.path]
-        if p and p.id == id then pending_open[pub.path] = nil end
-    end
     local ReaderUI = require("apps/reader/readerui")
     local current = ReaderUI.instance
-    -- At the deferred switch: still the latest request, of the same account, for the same reader.
-    local function still_wanted()
-        return id == latest_open and epoch == account_epoch and ReaderUI.instance == current and pending_open[pub.path] ~= nil
-            and pending_open[pub.path].id == id
-    end
+    local function still_wanted() return wanted(t) and ReaderUI.instance == current end
     if current and current.document then
         if current.document.file == pub.path then
             -- Already open: the attach that consumes the pending target is the jump itself.
             ui_manager():nextTick(function()
-                if not still_wanted() or current.document == nil or current.document.file ~= pub.path then return drop() end
+                if not still_wanted() or current.document == nil or current.document.file ~= pub.path then return drop(t) end
                 current:handleEvent(require("ui/event"):new("KoveliaPendingTarget"))
             end)
             return id
         end
         -- Deferred so a page-turn event chain is never torn down underneath itself.
         ui_manager():nextTick(function()
-            if not still_wanted() then return drop() end
-            handing = token
-            local ok = pcall(current.switchDocument, current, pub.path, true)
-            handing = nil
-            if not ok then drop() end
+            if not still_wanted() then return drop(t) end
+            local ok, e = pcall(hand_over, t, current)
+            if not ok then io.stderr:write("kovelia: switching documents failed: ", tostring(e), "\n"); refuse(t) end
         end)
     else
-        handing = token
-        local ok = pcall(ReaderUI.showReader, ReaderUI, pub.path)
-        handing = nil
-        if not ok then drop() end
+        local ok, e = pcall(hand_over, t, nil)
+        if not ok then io.stderr:write("kovelia: opening failed: ", tostring(e), "\n"); refuse(t) end
     end
     return id
 end
@@ -203,14 +238,11 @@ function ReaderPort.clearPending() pending_open = {} end
 -- Another account became current: every request made so far is void, deferred switches included.
 function ReaderPort.onAccountChanged()
     account_epoch = account_epoch + 1
-    pending_open = {}
+    pending_open, handed = {}, {}
 end
 
 -- Handed to KOReader and not opened yet.
-function ReaderPort.isRequested(path)
-    for _, t in ipairs(queued[path] or {}) do if t then return true end end
-    return false
-end
+function ReaderPort.isRequested(path) return handed[path] ~= nil end
 
 function ReaderPort:_cancel()
     for _, name in ipairs({"capture_timer", "stall_timer", "chapter_timer"}) do
