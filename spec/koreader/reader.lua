@@ -868,12 +868,83 @@ local scenario = function()
     p.context, p.context_book = nil, nil
     assert(app:account():clearCache())
     bus:onNetworkDisconnected()
+    -- The translator order changed since the download (review r4 P1-12): the next book is still found
+    -- under the profile it was downloaded with.
+    local reordered = {}
+    for i = #translators, 1, -1 do reordered[#reordered + 1] = translators[i] end
+    assert(app:setLanguageSettings({mode = "zh", translators = reordered}))
+    assert(app.reading:profile(book).key ~= profile.key, "the settings now name another profile")
     ReaderUI.instance.rolling:onGotoPercent(100)
     sleep(0.2)
     reader_open(function() controller():step(1) end, "next book offline")
     assert(p:position().chapter_id == "3", "chapter 3 from the next downloaded book: " .. tostring(p:position().chapter_id))
+    assert(app:setLanguageSettings({mode = "zh", translators = translators}))
     bus:onNetworkConnected()
     app:onNetworkConnected()
+
+    -- Review r4, downloads. (a) alice and bob each have a failed job of the same id; alice's handle,
+    -- retried while bob is signed in, changes nothing of bob's.
+    local function chapter_asks(id)
+        local n = 0
+        for _, e in ipairs(server_log()) do if e.path:match("/chapter/([^/?]+)$") == id then n = n + 1 end end
+        return n
+    end
+    local function failed_job(who, pw)
+        assert(call(function(cb) app.session:login(who, pw, cb) end, "sign-in " .. who))
+        assert(app:account():deleteFragments(book.ref.key, profile.key))
+        ctl{op = "status", prefix = "/api/novel/hameln/100/chapter/2", status = 500, times = 1}
+        local j = assert(app.download:enqueue(book, {kind = "range", title = "同号", chapter_ids = {"2"}, family_key = "same-id"}))
+        wait_until(function() local st = app:account():getJob(j.job_id).state; return st == "failed" or st == "partial" end, 30, who .. " job fails")
+        return app:account():getJob(j.job_id)
+    end
+    local alice_handle = failed_job("alice", "pw-a")
+    local bob_job = failed_job("bob", "pw-b")
+    assert(alice_handle.job_id == bob_job.job_id, "the same job id in both accounts")
+    local asked2 = chapter_asks("2")
+    local none2, ne2 = app.download:retry(book, alice_handle)
+    sleep(0.5)
+    assert(none2 == nil and ne2 and ne2.code == "NOT_FOUND", "alice's handle is refused under bob")
+    assert(app:account():getJob(bob_job.job_id).state == bob_job.state and chapter_asks("2") == asked2, "bob's job untouched")
+
+    -- (b) A retry of an older job of a family leaves the books of a newer job of that family that hold
+    -- chapters the older one never had.
+    app.download.limits = {max_chapters = 2, max_xhtml_bytes = 64 * 1024 * 1024, max_asset_bytes = 64 * 1024 * 1024}
+    assert(app:account():deleteFragments(book.ref.key, profile.key))
+    ctl{op = "status", prefix = "/api/novel/hameln/100/chapter/2", status = 500, times = 1}
+    local old_job = assert(app.download:enqueue(book, {kind = "range", title = "旧", chapter_ids = {"1", "2"}, family_key = "fx"}))
+    wait_until(function() return app:account():getJob(old_job.job_id).state == "partial" end, 30, "older job partial")
+    local new_job = assert(app.download:enqueue(book, {kind = "range", title = "新", chapter_ids = {"1", "2", "3", "4"}, family_key = "fx"}))
+    wait_until(function() local st = app:account():getJob(new_job.job_id).state; return st ~= "queued" and st ~= "running" end, 30,
+        "newer job: " .. tostring(app:account():getJob(new_job.job_id).state) .. " running " .. tostring(app.download.running and app.download.running.job.job_id)
+        .. " paused " .. tostring(app.download.paused) .. " halted " .. tostring(app.download.halted))
+    assert(app:account():getJob(new_job.job_id).state == "done", "newer job done: " .. app:account():getJob(new_job.job_id).state)
+    assert(app.download:retry(book, app:account():getJob(old_job.job_id)))
+    wait_until(function() return app:account():getJob(old_job.job_id).state == "done" end, 30, "older job retried")
+    local second
+    for _, pub in ipairs(app:account():listPublications(book.ref.key, profile.key)) do
+        if pub.family_key == "fx#2" then second = pub end
+    end
+    assert(second and lfs.attributes(second.path, "mode") == "file", "the newer job's second book (3-4) stays")
+    app.download.limits = saved_limits
+
+    -- (c) Suspend while a wenku job waits for its retry: nothing runs or is written while suspended;
+    -- on resume the job runs.
+    local saved_wait2 = Download.WENKU_RETRY
+    Download.WENKU_RETRY = {0.5, 0.5}
+    ctl{op = "status", prefix = "/files-temp/wenku/", status = 500, times = 1}
+    local before_s = requests("/files%-temp/wenku/")
+    local sj = assert(app.download:enqueue(wenku, {kind = "wenku", volume_id = "第二卷.txt", title = "休眠等待"}))
+    wait_until(function() local j = app:account():getJob(sj.job_id); return j.state == "queued" and (j.progress.retry_at or 0) > 0 end, 15, "waiting")
+    local updated = app:account():getJob(sj.job_id).updated_at
+    bus:onSuspend(); app:onSuspend()
+    sleep(1.5)
+    local while_asleep = app:account():getJob(sj.job_id)
+    assert(requests("/files%-temp/wenku/") - before_s == 1 and while_asleep.state == "queued" and while_asleep.updated_at == updated,
+        "nothing ran or was written while suspended")
+    bus:onResume(); app:onResume()
+    wait_until(function() return app:account():getJob(sj.job_id).state == "done" end, 20, "wenku job after resume")
+    Download.WENKU_RETRY = saved_wait2
+    app.session:logout()
     results.review_r3 = {retry_other_partition = "refused", deferred_open = "refused", checkpoint_after_failed_sign_in = target}
     print("PASS reader: review r3 regressions (partition retry, deferred open, deferred checkpoint, wenku wait, family kinds, ja->zh dialog, offline order)")
 

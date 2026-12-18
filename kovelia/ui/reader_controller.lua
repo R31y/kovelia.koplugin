@@ -122,15 +122,20 @@ function Controller:book(done)
             for _, v in ipairs(state.volumes) do
                 for _, id in ipairs(v.chapter_ids or {}) do chapters[#chapters + 1] = {id = id} end
             end
-            -- The work's titles and translation counts as a download of it recorded them: the profile
-            -- then matches the one the downloaded books were made under.
-            local detail = {}
+            -- The work's data as the download that made this book recorded it, and that download's fixed
+            -- profile: neighbours are looked for under the profile of the open book, not one computed
+            -- from whatever another download recorded.
+            local made
             for _, job in ipairs(store:listJobs() or {}) do
-                if job.book_key == pub.book_key and type(job.spec.meta) == "table" and job.spec.meta.counts then
-                    detail = job.spec.meta
+                local spec = job.spec or {}
+                if job.book_key == pub.book_key and spec.profile and spec.profile.key == pub.profile_key
+                    and type(spec.meta) == "table" then
+                    made = made or job
+                    if pub.family_key:sub(1, #(spec.family_key or "") + 1) == (spec.family_key or "") .. "#" then made = job end
                 end
             end
-            return keep({ref = ref, detail = detail, toc = {chapters = chapters}})
+            return keep({ref = ref, detail = made and made.spec.meta or {}, toc = {chapters = chapters},
+                fixed_profile = made and made.spec.profile or nil})
         end
         if self.app.bus:isNetworkDown() then return keep(nil) end
         fetch({max_age = math.huge})

@@ -108,7 +108,8 @@ function Download:enqueue(book, spec)
         self:pump()
         return existing
     end
-    local job = {job_id = id, book_key = book.ref.key, spec = spec, state = "queued", created_at = self.clock(),
+    local job = {job_id = id, account = ctx.store:accountKey(), book_key = book.ref.key, spec = spec, state = "queued",
+        created_at = self.clock(),
         progress = {done = existing and existing.progress.done or {}, failed = {}, files = 0, attempts = 0,
             total = spec.kind == "wenku" and 1 or #spec.chapter_ids}}
     local ok, e = ctx.store:saveJob(job)
@@ -118,13 +119,14 @@ function Download:enqueue(book, spec)
 end
 
 -- Runs a finished job with failed chapters again: the same job, the same family. Only a job of the
--- current account's partition, as stored there: a job object kept from another account is refused.
+-- current account, as stored there: a handle of another account is refused, also when the current
+-- account has a job of the same id.
 function Download:retry(_, job)
     local ctx, ce = self.reading:context()
     if not ctx then return nil, ce end
     local again, ge = ctx.store:getJob(job.job_id)
     if ge then return nil, ge end
-    if not again or again.book_key ~= job.book_key then
+    if not again or job.account == nil or job.account ~= again.account or again.book_key ~= job.book_key then
         return nil, Errors.new("NOT_FOUND", "找不到该下载任务")
     end
     if again.state ~= "partial" and again.state ~= "failed" then
@@ -187,6 +189,7 @@ end
 
 function Download:pump()
     if self.running or self.paused or self.halted then return end
+    if self.bus and self.bus:isPaused() then return end
     local ctx = self.reading:context()
     if not ctx then return end
     local now, wait = self.clock(), nil
@@ -374,13 +377,25 @@ end
 -- After a run that fetched every chapter: books of this job's family (same kind, family, profile)
 -- numbered beyond the ones it produced are retired (an earlier run packed more of them around a failed
 -- chapter). Earlier revisions of the books it produced follow the library's revision rule.
+-- Only a book whose every chapter this run fetched: one holding a chapter outside the run (a newer job
+-- of the family with more chapters) stays.
 function Download:_retireBeyond(ctx, job, count)
     local prefix = job.spec.family_key .. "#"
+    local covered = {}
+    for _, id in ipairs(job.spec.chapter_ids or {}) do covered[id] = true end
     for _, pub in ipairs(ctx.store:listPublications(job.book_key, job.spec.profile.key) or {}) do
         local rest = pub.kind == job.spec.kind and pub.family_key:sub(1, #prefix) == prefix and pub.family_key:sub(#prefix + 1)
         local n = rest and rest:match("^%d+$") and tonumber(rest)
-        if n and n > count then self.library:_retire(ctx.store, pub) end
+        local inside = n and n > count
+        for _, c in ipairs(inside and pub.chapters or {}) do if not covered[c.chapter_id] then inside = false end end
+        if inside then self.library:_retire(ctx.store, pub) end
     end
+end
+
+-- Suspend: nothing runs and no timer stays armed; retry times stay with the jobs (resume decides anew).
+function Download:pause()
+    self.paused = true
+    self:_disarm()
 end
 
 -- Lifecycle: a paused or halted queue resumes on wake-up or reconnect.

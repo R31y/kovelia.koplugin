@@ -53,6 +53,8 @@ end
 -- book: {ref, detail, toc} as Catalog returns it. volume_id: the wenku volume (its own translation
 -- counts decide). settings: candidate settings instead of the saved ones.
 function Reading:profile(book, volume_id, settings)
+    -- A work known only offline from a download: that download's profile, unless settings are given.
+    if book.fixed_profile and not settings then return book.fixed_profile end
     local kind = book.ref.kind
     local available
     if kind == "web" then

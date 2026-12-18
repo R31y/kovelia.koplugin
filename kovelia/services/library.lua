@@ -163,10 +163,13 @@ function Library:commitPublication(store, meta, staged, sha256, bytes)
     return store:getPublication(pub_id)
 end
 
+-- The record goes first: a failed removal leaves file and record as they were (never a record without
+-- its file).
 function Library:_retire(store, pub)
     if self.is_protected(pub.path) then return store:archivePublication(pub.pub_id) end
-    os.remove(pub.path)
-    return store:removePublication(pub.pub_id)
+    local ok, e = store:removePublication(pub.pub_id)
+    if ok then os.remove(pub.path) end
+    return ok, e
 end
 
 -- The prefetch budget's view of the account, from one read of publications and fragments: the total of

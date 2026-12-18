@@ -264,9 +264,10 @@ function Application:onResume()
     self.covers:resume()
 end
 
--- Suspend: the bus drops cover and prefetch jobs; the cover queue waits for resume().
+-- Suspend: the bus drops cover and prefetch jobs; the cover and download queues wait for resume().
 function Application:onSuspend()
     self.covers:pause()
+    self.download:pause()
 end
 function Application:onOpened() self.sync:flush() end
 

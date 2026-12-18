@@ -704,17 +704,24 @@ function AccountDB:saveJob(job)
         job.error and encode(job.error) or nil, job.created_at or now, now)
 end
 
+-- Job records carry the account they belong to (`account`): a handle kept across a switch is told apart
+-- from the new account's job of the same id.
 function AccountDB:getJob(job_id)
     local row, e = self.db:queryOne("SELECT " .. JOB_COLS .. " FROM download_jobs WHERE job_id = ?;", {job_id})
     if e then return nil, e end
-    return job_row(row)
+    local job = job_row(row)
+    if job then job.account = self.account_key end
+    return job
 end
 
 function AccountDB:listJobs()
     local rows, e = self.db:queryAll("SELECT " .. JOB_COLS .. " FROM download_jobs ORDER BY created_at, rowid;", {})
     if e then return nil, e end
     local out = {}
-    for i, row in ipairs(rows) do out[i] = job_row(row) end
+    for i, row in ipairs(rows) do
+        out[i] = job_row(row)
+        out[i].account = self.account_key
+    end
     return out
 end
 
