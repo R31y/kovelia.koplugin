@@ -23,7 +23,7 @@ local function changed() return Errors.new("ACCOUNT_CHANGED", "账号已切换�
 -- settings), screen {w, h}
 function Reading.new(opts)
     return setmetatable({bus = opts.bus, library = opts.library, account = opts.account, session = opts.session,
-        settings = opts.settings, screen = opts.screen or {w = 1264, h = 1680}, inflight = {}, manifest_seq = 0}, Reading)
+        settings = opts.settings, screen = opts.screen or {w = 1264, h = 1680}, inflight = {}, manifest_seq = 0, pack_pins = {}}, Reading)
 end
 
 -- The account an operation belongs to, or nil and why none can start now.
@@ -42,8 +42,12 @@ function Reading:valid(ctx)
 end
 
 -- After an account change: in-flight merges belong to the old account; their results are dropped.
+-- After an account change: operations in progress are void, and the files their packs held are
+-- released (their callbacks may never come).
 function Reading:reset()
     self.inflight = {}
+    for pins in pairs(self.pack_pins) do self.library:unpinFiles(pins) end
+    self.pack_pins = {}
 end
 
 -- book: {ref, detail, toc} as Catalog returns it. volume_id: the wenku volume (its own translation
@@ -121,15 +125,24 @@ end
 -- content directory (16384 illustrations of a 256-chapter Scribe volume stay near 3 MiB).
 Reading.MANIFEST_MAX_BYTES = 16 * 1024 * 1024
 
+-- The caller's chapter and asset tables keep their absolute paths: the file is written from copies.
 function Reading:_manifest(ctx, manifest)
     local base = ctx.store.root .. "/content"
-    for _, list in ipairs({manifest.chapters, manifest.assets}) do
-        for _, item in ipairs(list) do
+    local out = {}
+    for k, v in pairs(manifest) do out[k] = v end
+    for _, key in ipairs({"chapters", "assets"}) do
+        local list = {}
+        for i, item in ipairs(manifest[key]) do
             if item.path:sub(1, #base + 1) ~= base .. "/" then return nil, Errors.new("INVALID_REQUEST", "合包文件不在账号目录") end
-            item.path = item.path:sub(#base + 2)
+            local copy = {}
+            for k, v in pairs(item) do copy[k] = v end
+            copy.path = item.path:sub(#base + 2)
+            list[i] = copy
         end
+        out[key] = list
     end
-    manifest.base = base
+    out.base = base
+    manifest = out
     local encoded, e = JsonFast.encode(manifest, {max_bytes = Reading.MANIFEST_MAX_BYTES})
     if not encoded then return nil, e end
     self.manifest_seq = self.manifest_seq + 1
@@ -159,15 +172,18 @@ function Reading:pack(ctx, book, profile, fragments, meta, done)
         revision = Publication.revision(profile.key, fragments), language = EPUB_LANG[profile.mode],
         source_url = source_url(book.ref), chapters = chapters, assets = assets})
     if not manifest then return done(nil, me) end
-    -- The listed files stay until the worker has read them (a fragment replaced meanwhile must not take
-    -- them away).
+    -- The listed files (absolute paths) stay until the worker has read them: a fragment replaced
+    -- meanwhile must not take them away.
     local pinned = {}
     for _, c in ipairs(chapters) do pinned[#pinned + 1] = c.path end
     for _, a in ipairs(assets) do pinned[#pinned + 1] = a.path end
     self.library:pinFiles(pinned)
+    self.pack_pins[pinned] = true
     local job = self:_submit(ctx, "pack", {manifest = manifest}, function(res, err)
-        self.library:unpinFiles(pinned)
-        pinned = nil
+        if self.pack_pins[pinned] then
+            self.pack_pins[pinned] = nil
+            self.library:unpinFiles(pinned)
+        end
         os.remove(manifest)
         if not self:valid(ctx) then return done(nil, changed()) end
         if not res then return done(nil, err) end

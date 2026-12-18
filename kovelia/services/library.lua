@@ -185,14 +185,17 @@ function Library:_prefetchSnapshot(store)
             if kept then held[k] = true else loose_refs[k] = (loose_refs[k] or 0) + 1 end
         end
     end
-    local by_key, shared, file_refs, file_bytes = {}, {}, {}, {}
+    -- A fragment no publication contains (its publication failed to commit, or was removed) is an
+    -- orphan: counted, and collected before anything is evicted.
+    local by_key, shared, file_refs, file_bytes, orphans = {}, {}, {}, {}, false
     for _, f in ipairs(fragments) do
         local k = fkey(f.book_key, f.chapter_id, f.profile_key)
         by_key[k] = f
         local files = {{f.path, f.bytes}}
         for _, a in ipairs(f.assets) do files[#files + 1] = {a.path, a.bytes} end
+        if not loose_refs[k] and not held[k] then orphans = true end
         for _, e in ipairs(files) do
-            if not loose_refs[k] or held[k] then
+            if held[k] then
                 shared[e[1]] = true
             else
                 file_refs[e[1]] = (file_refs[e[1]] or 0) + 1
@@ -201,7 +204,7 @@ function Library:_prefetchSnapshot(store)
         end
     end
     for path, bytes in pairs(file_bytes) do if not shared[path] then total = total + bytes end end
-    local snap = {total = total}
+    local snap = {total = total, orphans = orphans}
     function snap.remove(pub)
         snap.total = snap.total - (pub.bytes or 0)
         for _, c in ipairs(pub.chapters) do
@@ -233,10 +236,16 @@ end
 function Library:evictPrefetch(store, keep)
     local snap = self:_prefetchSnapshot(store)
     if not snap or snap.total <= self.prefetch_budget then return end
+    if snap.orphans then
+        self:collectFragments(store)
+        snap = self:_prefetchSnapshot(store)
+        if not snap or snap.total <= self.prefetch_budget then return end
+    end
     local removed = false
+    -- Archived publications are outside the budget (snapshot), so they are not candidates either.
     for _, p in ipairs(store:prefetchPublications() or {}) do
         if snap.total <= self.prefetch_budget then break end
-        if p.path ~= keep and not self.is_protected(p.path) and store:removePublication(p.pub_id) then
+        if not p.archived and p.path ~= keep and not self.is_protected(p.path) and store:removePublication(p.pub_id) then
             os.remove(p.path)
             snap.remove(p)
             removed = true

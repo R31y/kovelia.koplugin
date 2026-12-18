@@ -168,6 +168,21 @@ return function(t)
         t.ok(not exists(rb.path) and store:getPublication(rb.pub_id) == nil, "B, the oldest by commit, retired")
     end)
 
+    t.test("Library: a fragment no publication contains counts toward the prefetch budget and is collected first", function()
+        local store = account()
+        local lib = Library.new{prefetch_budget = 150}
+        local orphan = assert(lib:commitFragment(store, "web:hameln:1", {xhtml_path = staged("orph", string.rep("o", 120)),
+            xhtml_sha256 = string.rep("9", 64), chapter_id = "77", profile_key = "p1", content_revision = "r77", bytes = 120,
+            title = "77", complete = true, assets = {}}))
+        t.eq(lib:prefetchUsage(store), 120, "the orphan is counted")
+        now = 7001
+        local single = assert(lib:commitPublication(store, {book_key = "web:hameln:1", kind = "chapter", family_key = "8",
+            profile_key = "p1", title = "8", chapters = {{chapter_id = "8", title = "8"}}, pinned = false},
+            staged("one", string.rep("y", 100)), "sha-one", 100))
+        t.ok(not exists(orphan.path) and lib:fragment(store, "web:hameln:1", "77", "p1") == nil, "the orphan went first")
+        t.ok(exists(single.path), "the publication just added stays")
+    end)
+
     t.test("Library: a replaced fragment's files stay while pinned and go with the last pin", function()
         local store = account()
         local lib = Library.new{}

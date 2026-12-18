@@ -689,6 +689,31 @@ local scenario = function()
     reader_open(function() ReaderUI.instance:switchDocument(newer.path, true) end, "back from history")
     assert(current_file() == newer.path, "the history open is not refused")
 
+    -- (f) Production pack path: the files a pack lists are pinned by their absolute paths while the
+    -- worker reads them; a fragment replaced meanwhile keeps its old file until the pack is done.
+    local Hash = require("kovelia.core.infra.hash")
+    local ctx = assert(app.reading:context())
+    local frag = assert(call(function(cb) app.reading:fragment(ctx, book, "2", profile, {}, cb) end, "fragment 2"))
+    local packed, pack_err
+    app.reading:pack(ctx, book, profile, {frag}, {kind = "chapter", family_key = "pinpack", pinned = false, title = "pin"},
+        function(pub, e) packed, pack_err = pub or false, e end)
+    assert(app.library.pins[frag.path], "the pack pins the fragment's absolute path")
+    local text = "<p>替换后的正文</p>"
+    local staged_x = data_root .. "/replace.xhtml"
+    local sf = assert(io.open(staged_x, "wb")); sf:write(text); sf:close()
+    assert(app.library:commitFragment(ctx.store, book.ref.key, {xhtml_path = staged_x, xhtml_sha256 = Hash.sha256(text),
+        chapter_id = "2", profile_key = profile.key, content_revision = "replaced", bytes = #text, title = frag.title,
+        complete = true, assets = {}}))
+    assert(lfs.attributes(frag.path, "mode") == "file", "the replaced file stays while the pack holds it")
+    wait_until(function() return packed ~= nil end, 30, "pack with a replaced fragment")
+    assert(packed, "the pack read its files: " .. tostring(pack_err and pack_err.code))
+    -- Released; the file remains only while a stored fragment refers to it (a prefetch of chapter 2 may
+    -- store the site's text again, at the same content address).
+    local referenced = false
+    for _, f in ipairs(app:account():allFragments()) do if f.path == frag.path then referenced = true end end
+    assert(app.library.pins[frag.path] == nil and app.library.orphans[frag.path] == nil, "released after the pack")
+    assert(referenced or lfs.attributes(frag.path, "mode") == nil, "an unreferenced old file is removed with the last pin")
+
     -- P1-2: a chapter entered just before a sign-in that then fails: its checkpoint, refused while the
     -- sign-in ran, is written once the guest stays.
     local prev = app:account():getProgress(book.ref.key)

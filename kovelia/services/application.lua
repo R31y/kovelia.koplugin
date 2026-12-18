@@ -157,16 +157,20 @@ end
 function Application:_switchAccount(initial)
     local key = self.session:accountKey()
     local previous = self.current
+    -- Work of the previous account (or of the account before a sign-in) stops here: its pending
+    -- results are void, the reader stops writing positions for it. Released while its store still
+    -- answers, so files held by that work and replaced meanwhile are removed now.
+    self.reading:reset()
+    self.download:reset()
     if not (self.current and self.current_key == key) then
-        if self.current then self.current:retire() end
+        if self.current then
+            self.recovered[self.current] = nil
+            self.current:retire()
+        end
         self.current, self.current_key, self.account_error = nil, key, nil
         local store, e = self:_openAccount(key)
         if store then self.current = store else self.account_error = e end
     end
-    -- Work of the previous account (or of the account before a sign-in) stops here: its pending
-    -- results are void, the reader stops writing positions for it.
-    self.reading:reset()
-    self.download:reset()
     -- The open document belongs to another account only when the store changed (not on a re-sign-in).
     if self.current ~= previous then
         for _, fn in ipairs(self.account_listeners) do fn() end
