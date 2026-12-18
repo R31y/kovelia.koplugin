@@ -1135,6 +1135,65 @@ local scenario = function()
             .. "retried book order, first-screen close, TXT A-B-A, waiter failure)")
     end
 
+    do
+        -- Review r4 P2-8: a natural chapter crossing inside a book, suspended in the same tick (well within
+        -- 100 ms, before the position capture ran): after the wake-up the new chapter is entered once, one
+        -- chapter checkpoint and one website progress write.
+        assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "alice for the crossing"))
+        local alice_profile = assert(app.reading:profile(book))
+        local cj = assert(app.download:enqueue(book, {kind = "range", title = "跨章休眠", chapter_ids = {"3", "4"}, family_key = "crosssusp"}))
+        wait_until(function() return app:account():getJob(cj.job_id).state == "done" end, 30, "the 3-4 book")
+        local cross_pub
+        for _, pub in ipairs(app:account():listPublications(book.ref.key, alice_profile.key)) do
+            if pub.family_key:sub(1, 9) == "crosssusp" then cross_pub = pub end
+        end
+        assert(cross_pub and #cross_pub.chapters == 2, "a two-chapter book")
+        reader_open(function()
+            if ReaderUI.instance then ReaderUI.instance:switchDocument(cross_pub.path, true) else ReaderUI:showReader(cross_pub.path) end
+        end, "the 3-4 book")
+        ReaderPort.open(cross_pub, {chapter_id = "3", user = true, context = book})
+        wait_until(function() local pos = p.ready and p:position(); return pos and pos.chapter_id == "3" end, 20, "at 3")
+        sleep(ReaderPort.CHAPTER_DWELL + 0.5)
+        local intents = {}
+        local real_record = app.sync.recordReading
+        app.sync.recordReading = function(sync, ref, chapter, position, title, opts)
+            if opts and opts.intent then intents[#intents + 1] = chapter end
+            return real_record(sync, ref, chapter, position, title, opts)
+        end
+        local log_mark = #server_log()
+        local cui = ReaderUI.instance
+        local start_index = p:_chapterIndex(cui, cui.document:getXPointer())
+        local cross_turns = 0
+        repeat
+            cui.rolling:onGotoViewRel(1)
+            cross_turns = cross_turns + 1
+            assert(cross_turns < 200, "the chapter boundary is reached")
+        until p:_chapterIndex(cui, cui.document:getXPointer()) ~= start_index
+        local t_cross = now()
+        cui.kovelia:onSuspend()
+        assert(now() - t_cross < 0.1, "suspended within 100 ms of the crossing")
+        sleep(1)
+        cui.kovelia:onResume()
+        wait_until(function() return #intents >= 1 end, ReaderPort.CHAPTER_DWELL + 5, "the chapter entered after the wake-up")
+        sleep(ReaderPort.CHAPTER_DWELL + 1.5)
+        app.sync.recordReading = real_record
+        assert(#intents == 1 and intents[1] == "4", "one chapter checkpoint, of chapter 4: " .. table.concat(intents, ","))
+        assert(app:account():getProgress(book.ref.key).chapter_id == "4", "the local position is in chapter 4")
+        wait_until(function() return tostring(server_history("alice", "hameln/100")):find("4", 1, true) end, 15, "the site has chapter 4")
+        sleep(1)
+        local puts = 0
+        for i = log_mark + 1, #server_log() do
+            local e = server_log()[i]
+            if e.method == "PUT" and e.path:find("^/api/user/read%-history/hameln/100") then puts = puts + 1 end
+        end
+        assert(puts == 1, "one website progress write: " .. puts)
+        results.review_r4_cross_suspend = {turns = cross_turns, intents = #intents, site_writes = puts}
+        app.session:logout()
+        local guest_again = assert(call(function(cb) app.reading:openChapter(book, "3", {}, cb) end, "guest chapter 3 again"))
+        reader_open(function() ReaderUI.instance:switchDocument(guest_again.path, true) end, "guest reader after the crossing")
+        print("PASS reader: review r4 crossing then suspend within 100 ms: one chapter checkpoint, one site write")
+    end
+
     results.review_r3 = {retry_other_partition = "refused", deferred_open = "refused", checkpoint_after_failed_sign_in = target}
     print("PASS reader: review r3 regressions (partition retry, deferred open, deferred checkpoint, wenku wait, family kinds, ja->zh dialog, offline order)")
 
