@@ -13,13 +13,15 @@ local function protected(file)
     f:close()
     local data = assert(load(text, "@" .. file, "t", {}))()
     if type(data) ~= "table" or not next(data) then return true end
-    for _, field in ipairs({"annotations", "highlight", "bookmarks"}) do
+    for _, field in ipairs({"annotations", "highlight", "bookmarks", "handmade_toc", "handmade_flow_points"}) do
         for _, suffix in ipairs({"", "_paging", "_rolling"}) do
             local entries = data[field .. suffix]
             if entries ~= nil and next(entries) then return true end
         end
     end
-    return false
+    if type(data.book_style_tweak) == "string" and data.book_style_tweak ~= "" then return true end
+    local note = data.summary and data.summary.note
+    return type(note) == "string" and note ~= ""
 end
 
 local function has_user_data(path)

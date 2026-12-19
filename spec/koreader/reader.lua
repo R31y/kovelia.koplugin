@@ -421,15 +421,51 @@ local function sidecar_retirement(app)
     local BookList = require("ui/widget/booklist")
     local Hash = require("kovelia.core.infra.hash")
     local store = app:account()
-    local function commit(family, revision, unreadable)
+    local original_location = G_reader_settings:readSetting("document_metadata_folder")
+    local function commit(family, revision, unreadable, prefetch)
         local text = family .. " #" .. revision
         local path = data_root .. "/staged.txt"
         local f = assert(io.open(path, "wb")); f:write(text); f:close()
         local pub = assert(app.library:commitPublication(store, {book_key = "wenku:sidecar", kind = "wenku",
-            family_key = family, profile_key = "zh", title = family, format = "txt", pinned = true, chapters = {}},
+            family_key = family, profile_key = "zh", title = family, format = "txt", pinned = not prefetch, chapters = {}},
             path, Hash.sha256(text), #text))
         if not unreadable then check_sidecar(pub.path) end
         return pub
+    end
+    do
+        local budget = app.library.prefetch_budget
+        app.library.prefetch_budget = 0
+        for _, field in ipairs({"handmade_toc", "handmade_toc_paging", "handmade_toc_rolling", "handmade_flow_points",
+                "handmade_flow_points_paging", "handmade_flow_points_rolling", "book_style_tweak", "summary", "state"}) do
+            local x = commit(field, 1, false, true)
+            local settings = DocSettings:open(x.path)
+            if field == "state" then
+                settings:saveSetting("last_xpointer", "xp")
+                settings:saveSetting("summary", {status = "reading", modified = "2026-01-01", note = ""})
+                settings:saveSetting("book_style_tweak", "")
+                settings:saveSetting("annotations", {})
+            elseif field == "summary" then
+                settings:saveSetting(field, {note = "my review"})
+            elseif field == "book_style_tweak" then
+                settings:saveSetting(field, "p { color: black; }")
+            else
+                settings:saveSetting(field, {{page = 2, title = "mine"}})
+            end
+            assert(settings:flush())
+            local file = assert(DocSettings:findSidecarFile(x.path))
+            app.library:evictPrefetch(store)
+            if field == "state" then
+                assert(not store:getPublication(x.pub_id) and not lfs.attributes(file) and not lfs.attributes(x.path))
+            else
+                assert(store:getPublication(x.pub_id) and lfs.attributes(file), "prefetch keeps " .. field)
+                commit(field, 2)
+                commit(field, 3)
+                assert(store:getPublication(x.pub_id).archived and lfs.attributes(x.path) and lfs.attributes(file),
+                    "archive keeps " .. field)
+            end
+        end
+        app.library.prefetch_budget = budget
+        print("PASS reader: review r10 handmade data, CSS and book reviews survive eviction and retirement")
     end
     for _, location in ipairs({"doc", "dir", "hash"}) do
         G_reader_settings:saveSetting("document_metadata_folder", location)
@@ -480,7 +516,7 @@ local function sidecar_retirement(app)
         "sidecar write failure does not roll back a publication")
     assert(os.remove(dir))
     commit("blocked", 1)
-    G_reader_settings:delSetting("document_metadata_folder")
+    G_reader_settings:saveSetting("document_metadata_folder", original_location)
     print("PASS reader: review r9 sidecar retirement (doc, dir, hash, annotations, unreadable, recommit)")
 end
 
