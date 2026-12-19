@@ -1958,6 +1958,146 @@ local scenario = function()
     end
 
     do
+        -- Review r8 P1-1: a Kovelia open passes ReaderUI:new its own non-nil after_open_callback, so a
+        -- synchronous re-entry during ReaderUI's init cannot lend another book's callback through the
+        -- shared prototype; a failed open leaves no callback behind either.
+        local function p11_test()
+            local p11_doc = require("docsettings")
+            local p11_src = assert(call(function(cb) app.reading:openChapter(book, "2", {}, cb) end, "r8 callback source"))
+            local p11_base = app:account().root .. "/files/r8-cb-" .. os.time() .. "-"
+            local p11_foreign_base = evidence .. "/r8-cb-w-" .. os.time() .. "-"
+            local p11_seq = 0
+            local function p11_account_path(tag, ext)
+                p11_seq = p11_seq + 1
+                local path = p11_base .. tag .. "-" .. p11_seq .. (ext or ".epub")
+                os.execute("rm -rf '" .. p11_doc:getSidecarDir(path) .. "'")
+                return path
+            end
+            local function p11_copy(tag)
+                local path = p11_account_path(tag, ".epub")
+                assert(os.execute("cp '" .. p11_src.path .. "' '" .. path .. "'"))
+                return path
+            end
+            local function p11_foreign(tag)
+                p11_seq = p11_seq + 1
+                local path = p11_foreign_base .. tag .. "-" .. p11_seq .. ".epub"
+                os.execute("rm -rf '" .. p11_doc:getSidecarDir(path) .. "'")
+                assert(Epub.build{path = path, title = tag, language = "zh-CN", source_url = "https://example.com/", book_id = tag,
+                    revision = "1", chapters = {{chapter_key = "1", title = tag, xhtml = string.rep("<p>" .. tag .. "正文。</p>", 40)}}})
+                return path
+            end
+            if ReaderUI.instance then ReaderUI.instance:onClose(); sleep(0.2) end
+            -- X has no callback: its post-ReaderReady callback opens W with callbackW.
+            do
+                local x1, w1 = p11_copy("x1"), p11_foreign("w1")
+                local cb = {}
+                local orig_handle = ReaderUI.handleEvent
+                ReaderUI.handleEvent = function(self, ev, ...)
+                    local r = orig_handle(self, ev, ...)
+                    if ev.handler == "onReaderReady" and self.document and self.document.file == x1 then
+                        table.insert(self.postReaderReadyCallback, function()
+                            ReaderUI:showReader(w1, nil, nil, nil, function(p11_ui)
+                                cb[#cb + 1] = p11_ui and p11_ui.document and p11_ui.document.file
+                            end)
+                        end)
+                    end
+                    return r
+                end
+                local seq = ready_seq
+                ReaderUI:showReader(x1)
+                wait_until(function() return ready_seq >= seq + 2 and current_file() == w1 end, 20, "X without callback opens W")
+                sleep(0.3)
+                ReaderUI.handleEvent = orig_handle
+                assert(#cb == 1 and cb[1] == w1, "callbackW ran once with W's document: " .. #cb .. " " .. tostring(cb[1]))
+                ReaderUI.instance:onClose()
+                sleep(0.2)
+                assert(rawget(ReaderUI, "after_open_callback") == nil, "no callback on the prototype after the first re-entry")
+            end
+            -- X and W both have callbacks: each runs once for its own document.
+            do
+                local x2, w2 = p11_copy("x2"), p11_foreign("w2")
+                local cb = {}
+                local orig_handle = ReaderUI.handleEvent
+                ReaderUI.handleEvent = function(self, ev, ...)
+                    local r = orig_handle(self, ev, ...)
+                    if ev.handler == "onReaderReady" and self.document and self.document.file == x2 then
+                        table.insert(self.postReaderReadyCallback, function()
+                            ReaderUI:showReader(w2, nil, nil, nil, function(p11_ui)
+                                cb[#cb + 1] = {who = "W", file = p11_ui and p11_ui.document and p11_ui.document.file}
+                            end)
+                        end)
+                    end
+                    return r
+                end
+                local seq = ready_seq
+                ReaderUI:showReader(x2, nil, nil, nil, function(p11_ui)
+                    cb[#cb + 1] = {who = "X", file = p11_ui and p11_ui.document and p11_ui.document.file}
+                end)
+                wait_until(function() return ready_seq >= seq + 2 and current_file() == w2 end, 20, "X and W both with callbacks")
+                sleep(0.3)
+                ReaderUI.handleEvent = orig_handle
+                local p11_seen = {}
+                for _, item in ipairs(cb) do
+                    p11_seen[item.who] = (p11_seen[item.who] or 0) + 1
+                    local expected_file = item.who == "X" and x2 or w2
+                    assert(item.file == expected_file, item.who .. " callback got its own document: " .. tostring(item.file))
+                end
+                assert(#cb == 2 and p11_seen.X == 1 and p11_seen.W == 1, "both callbacks once: " .. #cb)
+                ReaderUI.instance:onClose()
+                sleep(0.2)
+                assert(rawget(ReaderUI, "after_open_callback") == nil, "no callback on the prototype after the second re-entry")
+            end
+            -- A registered callback on a corrupt .epub fails at openDocument and never runs for the next book.
+            do
+                local DocumentRegistry = require("document/documentregistry")
+                local bad = p11_account_path("bad", ".epub")
+                local bf = assert(io.open(bad, "wb")); bf:write("this is not an epub archive"); bf:close()
+                local w3 = p11_foreign("w3")
+                local cb = {}
+                local attempts, registered = 0, false
+                local orig_open = DocumentRegistry.openDocument
+                DocumentRegistry.openDocument = function(dr, file, ...)
+                    if file == bad then attempts = attempts + 1 end
+                    return orig_open(dr, file, ...)
+                end
+                local orig_coro = ReaderUI.showReaderCoroutine
+                ReaderUI.showReaderCoroutine = function(rui, file, ...)
+                    if file == bad and rui.after_open_callback ~= nil then registered = true end
+                    return orig_coro(rui, file, ...)
+                end
+                -- CREngine accepts any .epub into a document object; MuPDF refuses the corrupt content
+                -- inside openDocument, so the host's openDocument failure branch is reached.
+                local prev_provider = G_reader_settings:readSetting("provider")
+                G_reader_settings:saveSetting("provider", {epub = "mupdf"})
+                local seq = ready_seq
+                ReaderUI:showReader(bad, nil, nil, nil, function(p11_ui)
+                    cb[#cb + 1] = p11_ui and p11_ui.document and p11_ui.document.file or "nil"
+                end)
+                wait_until(function() return attempts >= 1 end, 10, "corrupt open attempted")
+                sleep(0.5)
+                assert(registered and attempts == 1, "host registered the callback before openDocument failed")
+                assert(#cb == 0, "failed document's callback never ran")
+                if prev_provider then G_reader_settings:saveSetting("provider", prev_provider)
+                else G_reader_settings:delSetting("provider") end
+                ReaderUI:showReader(w3)
+                wait_until(function() return ready_seq >= seq + 1 and current_file() == w3 end, 20, "next book after the failed open")
+                sleep(0.3)
+                DocumentRegistry.openDocument = orig_open
+                ReaderUI.showReaderCoroutine = orig_coro
+                assert(#cb == 0, "next book does not run the failed document's callback")
+                ReaderUI.instance:onClose()
+                sleep(0.2)
+                assert(rawget(ReaderUI, "after_open_callback") == nil, "no callback on the prototype at the end")
+            end
+            local p11_back = assert(call(function(cb) app.reading:openChapter(book, "1", {}, cb) end, "r8 callback reader"))
+            reader_open(function() ReaderPort.open(p11_back, {chapter_id = "1", user = true, context = book}) end, "r8 callback reader")
+            assert(rawget(ReaderUI, "after_open_callback") == nil, "no callback left after a Kovelia open")
+        end
+        p11_test()
+        print("PASS reader: review r8 open callbacks (re-entry isolation with and without callbacks, failed open, no prototype leftover)")
+    end
+
+    do
         -- Review r5 P1-6: stale mirror before _checkLanguage; user changes only the reading mode via
         -- the reader menu while chapter download spans the delayed reconciliation. Both the opened
         -- publication and the saved preference must use GlobalDB's authoritative translator order.

@@ -62,6 +62,18 @@ local function refuse(t)
     if not require("apps/reader/readerui").instance then safe_browser() end
 end
 
+-- A Kovelia open always hands ReaderUI:new an own, non-nil after_open_callback: a nil field would be
+-- inherited from the shared ReaderUI prototype when another book opened during ReaderUI's init leaves
+-- its callback there. A real callback runs at most once.
+local function own_callback(fn)
+    local ran = false
+    return function(...)
+        if ran then return end
+        ran = true
+        if fn then return fn(...) end
+    end
+end
+
 -- Installed once at plugin load. owns(path): a Kovelia file. After plugin load, Kovelia files never
 -- read or write KOReader's metadata archive (keyed by partial MD5): positions are Kovelia's
 -- checkpoints and sidecars. Foreign books keep KOReader's exact behaviour, including saving their
@@ -87,20 +99,21 @@ function ReaderPort.install(owns)
         if does_exist and restoring then return nil end
         return get(md5_checksum, does_exist, ...)
     end
-    ReaderUI.showReader = function(ui, file, ...)
+    ReaderUI.showReader = function(ui, file, provider, seamless, is_provider_forced, after_open_callback)
         local outer = restoring
         restoring = type(file) == "string" and owns(file)
         local util = require("util")
         local partial = util.partialMD5
         if restoring then
             ui = setmetatable({}, {__index = ui})
+            after_open_callback = own_callback(after_open_callback)
             util.partialMD5 = function(path, ...)
                 if path ~= file then return partial(path, ...) end
                 local ok, md5 = pcall(partial, path, ...)
                 if ok then return md5 end
             end
         end
-        local ok, e = pcall(show, ui, file, ...)
+        local ok, e = pcall(show, ui, file, provider, seamless, is_provider_forced, after_open_callback)
         util.partialMD5 = partial
         restoring = outer
         if not ok then error(e, 0) end
@@ -136,7 +149,10 @@ local function open_now(t)
     for i, k in ipairs(PROTOTYPE_STATE) do saved[i] = rawget(ReaderUI, k); rawset(ReaderUI, k, nil) end
     local prev_opening = opening_token
     opening_token = t
-    local co = coroutine.create(function() ReaderUI.doShowReader(ReaderUI, t.path, t.provider, t.seamless) end)
+    local co = coroutine.create(function()
+        local receiver = setmetatable({after_open_callback = own_callback(nil)}, {__index = ReaderUI})
+        ReaderUI.doShowReader(receiver, t.path, t.provider, t.seamless)
+    end)
     local ok, err = coroutine.resume(co)
     end_handover(t)
     opening_token = prev_opening
