@@ -325,7 +325,10 @@ function Library:_maintain(store)
                 if item.restore or self.is_protected(path) then
                     -- A failed write must not turn back into a deletion after the reader closes.
                     item.restore = true
-                    if store:restoreArchivedPublication(item.pub) then self.leftover[path] = nil end
+                    local mode, _, errno = self.lfs.attributes(path, "mode")
+                    if errno == 2 or (mode == "file" and store:restoreArchivedPublication(item.pub)) then
+                        self.leftover[path] = nil
+                    end
                 elseif not self.pins[path] then
                     self:_unlink(store, path, item.pub)
                 end

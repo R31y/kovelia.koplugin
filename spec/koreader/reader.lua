@@ -594,14 +594,14 @@ local function sidecar_retirement(app)
     end
     do
         local dir = store.root .. "/files"
-        for _, mode in ipairs({"annotation", "open", "broken", "plain", "recommit"}) do
+        for _, mode in ipairs({"annotation", "open", "broken", "plain", "recommit", "moved", "restore-moved", "unknown"}) do
             local x = epub("retry-" .. mode, "chapter")
             local file = assert(DocSettings:findSidecarFile(x.path))
             assert(os.execute("chmod 555 '" .. dir .. "'") == 0)
             assert(app.library:_retire(store, x))
             assert(os.execute("chmod 755 '" .. dir .. "'") == 0)
             assert(app.library.leftover[x.path] and not store:getPublication(x.pub_id) and lfs.attributes(x.path))
-            if mode == "annotation" then
+            if mode == "annotation" or mode == "moved" or mode == "restore-moved" or mode == "unknown" then
                 local settings = DocSettings:open(x.path)
                 settings:saveSetting("annotations", {{page = 2, text = "added after failure"}})
                 assert(settings:flush())
@@ -614,10 +614,30 @@ local function sidecar_retirement(app)
                 assert(epub("retry-" .. mode, "chapter").path == x.path and not app.library.leftover[x.path])
             end
             local bytes = assert(require("util").readFromFile(file))
+            if mode == "restore-moved" then
+                local conn = require("lua-ljsqlite3/init").open(store.root .. "/account.sqlite3")
+                local stmt = conn:prepare("CREATE TRIGGER block_restore BEFORE INSERT ON publications BEGIN SELECT RAISE(ABORT, 'keep'); END")
+                stmt:step(); stmt:close()
+                app.library:_maintain(store)
+                assert(app.library.leftover[x.path].restore and not store:getPublication(x.pub_id))
+                conn:exec("DROP TRIGGER block_restore")
+                conn:close()
+            end
+            if mode == "moved" or mode == "restore-moved" then
+                assert(os.rename(x.path, data_root .. "/" .. mode .. ".epub"))
+            elseif mode == "unknown" then
+                assert(os.execute("chmod 000 '" .. dir .. "'") == 0)
+                app.library:_maintain(store)
+                assert(os.execute("chmod 755 '" .. dir .. "'") == 0)
+                assert(app.library.leftover[x.path].restore and not store:getPublication(x.pub_id), "unknown status stays queued")
+            end
             for _ = 1, 2 do
                 app.library:_maintain(store)
                 local pub = store:getPublication(x.pub_id)
-                if mode == "plain" then
+                if mode == "moved" or mode == "restore-moved" then
+                    assert(not pub and not lfs.attributes(x.path), "no dangling archived publication: " .. mode)
+                    assert(require("util").readFromFile(file) == bytes, "moved publication keeps annotated sidecar")
+                elseif mode == "plain" then
                     assert(not pub and not lfs.attributes(x.path) and not lfs.attributes(file), "plain retry removes both")
                 else
                     assert(pub and pub.archived == (mode ~= "recommit") and pub.path == x.path and pub.book_key == x.book_key
@@ -628,7 +648,7 @@ local function sidecar_retirement(app)
             end
             if mode == "open" then ReaderUI.instance:onClose(); sleep(0.2) end
         end
-        print("PASS reader: review r10 failed publication removals recheck protection before retry")
+        print("PASS reader: review r11 failed publication removals recheck protection and file status")
     end
     do
         local util = require("util")
