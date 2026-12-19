@@ -132,13 +132,14 @@ end
 
 -- A file to remove. One that cannot be removed now stays listed under the account key and is tried
 -- again by maintenance.
-function Library:_unlink(store, path)
-    if os.remove(path) or self.lfs.attributes(path, "mode") == nil then
+function Library:_unlink(store, path, pub)
+    local removed, _, errno = os.remove(path)
+    if removed or errno == 2 then
         self.leftover[path] = nil
         if self.sidecar and path:find(store.root .. "/files/", 1, true) == 1 then self.sidecar.purge(path) end
         return true
     end
-    self.leftover[path] = acct_key(store)
+    self.leftover[path] = {account = acct_key(store), pub = pub}
     return false
 end
 
@@ -150,7 +151,7 @@ function Library:_removeUnreferenced(store, paths)
     local fragments = store:allFragments()
     if not fragments then
         for path in pairs(paths) do
-            if self.pins[path] then self.orphans[path] = akey else self.leftover[path] = akey end
+            if self.pins[path] then self.orphans[path] = akey else self.leftover[path] = {account = akey} end
         end
         return false
     end
@@ -299,7 +300,7 @@ function Library:_maintain(store)
         if key == beyondKey(akey, scope) and not self.suspended[key] then self:_enumerateBeyond(store, scope) end
     end
     local files = {}
-    for path, ak in pairs(self.leftover) do if ak == akey then files[path] = true end end
+    for path, item in pairs(self.leftover) do if item.account == akey then files[path] = true end end
     for path, ak in pairs(self.orphans) do
         if ak == akey and not self.pins[path] then
             files[path] = true
@@ -310,14 +311,27 @@ function Library:_maintain(store)
         -- Content files go only while no fragment refers to them; publication files are no record's.
         local pubs = store:allPublications()
         if not pubs then
-            for path in pairs(files) do self.leftover[path] = akey end
+            for path in pairs(files) do self.leftover[path] = self.leftover[path] or {account = akey} end
             return
         end
         for _, pub in ipairs(pubs) do
             files[pub.path] = nil
             self.leftover[pub.path] = nil
         end
-        self:_removeUnreferenced(store, files)
+        for path in pairs(files) do
+            local item = self.leftover[path]
+            if item and item.pub then
+                files[path] = nil
+                if item.restore or self.is_protected(path) then
+                    -- A failed write must not turn back into a deletion after the reader closes.
+                    item.restore = true
+                    if store:restoreArchivedPublication(item.pub) then self.leftover[path] = nil end
+                elseif not self.pins[path] then
+                    self:_unlink(store, path, item.pub)
+                end
+            end
+        end
+        if next(files) then self:_removeUnreferenced(store, files) end
     end
 end
 
@@ -374,7 +388,7 @@ function Library:_retire(store, pub, kind, scope)
         ok, e = store:archivePublication(pub.pub_id)
     else
         ok, e = store:removePublication(pub.pub_id)
-        if ok then self:_unlink(store, pub.path) end
+        if ok then self:_unlink(store, pub.path, pub) end
     end
     if not ok then
         self.retire_retry[#self.retire_retry + 1] = {account = acct_key(store), pub = pub,
@@ -463,7 +477,7 @@ function Library:evictPrefetch(store, keep)
     for _, p in ipairs(store:prefetchPublications() or {}) do
         if snap.total <= self.prefetch_budget then break end
         if not p.archived and p.path ~= keep and not self.is_protected(p.path) and store:removePublication(p.pub_id) then
-            self:_unlink(store, p.path)
+            self:_unlink(store, p.path, p)
             snap.remove(p)
             removed = true
         end
@@ -489,7 +503,7 @@ function Library:unpinFiles(paths, store)
                 if not self.pins[path] and self.orphans[path] == akey then self.orphans[path] = nil end
             else
                 -- Store unavailable or query failed: _maintain(store) will collect this unpinned orphan.
-                self.leftover[path] = akey
+                self.leftover[path] = {account = akey}
                 self.orphans[path] = nil
             end
         end

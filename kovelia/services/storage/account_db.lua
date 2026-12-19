@@ -31,14 +31,14 @@ AccountDB.STORE_METHODS = {
     putFragment = true, getFragment = true, fragmentStats = true, fragmentPathUsed = true, deleteFragments = true,
     deleteFragment = true, allFragments = true, allPublications = true,
     commitPublication = true, findPublicationByPath = true, getPublication = true, listPublications = true,
-    touchPublication = true, archivePublication = true, removePublication = true, prefetchPublications = true,
+    touchPublication = true, archivePublication = true, restoreArchivedPublication = true, removePublication = true, prefetchPublications = true,
     demotePrefetch = true, filePathUsed = true,
     saveJob = true, getJob = true, listJobs = true, deleteJob = true,
 }
 
 -- Publication-changing methods: SqlStore bumps publicationGen() after each successful call, which
 -- invalidates ReaderPort's path cache.
-AccountDB.GENERATION_METHODS = {commitPublication = true, archivePublication = true, removePublication = true}
+AccountDB.GENERATION_METHODS = {commitPublication = true, archivePublication = true, restoreArchivedPublication = true, removePublication = true}
 
 local SQL = Schema.OWNER_SQL .. [[
 CREATE TABLE page_cache (
@@ -659,6 +659,14 @@ end
 
 function AccountDB:archivePublication(pub_id)
     return self.db:run("UPDATE publications SET archived = 1 WHERE pub_id = ?;", pub_id)
+end
+
+function AccountDB:restoreArchivedPublication(p)
+    return self.db:run([[INSERT INTO publications(pub_id, book_key, kind, family_key, profile_key, revision, path, format,
+            bytes, title, chapters, pinned, archived, created_at, accessed_at, seq)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM publications));]],
+        p.pub_id, p.book_key, p.kind, p.family_key, p.profile_key, p.revision, p.path, p.format, p.bytes, p.title,
+        encode(p.chapters), p.pinned and 1 or 0, p.created_at, p.accessed_at)
 end
 
 function AccountDB:removePublication(pub_id)

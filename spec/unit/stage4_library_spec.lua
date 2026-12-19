@@ -571,7 +571,7 @@ return function(t)
                     sha256 = string.rep(img_sha, 64), media_type = "image/png", content_revision = "i", bytes = 4}} or {}}))
         end
         local old = commit("<p>旧</p>", "c", "d")
-        for _, path in ipairs(Library.filesOf(old)) do lib.leftover[path] = store.root end
+        for _, path in ipairs(Library.filesOf(old)) do lib.leftover[path] = {account = store.root} end
         lib:_maintain(store)
         t.ok(not next(lib.leftover), "references settle leftover files and assets")
         -- A pack manifest lists the old files.

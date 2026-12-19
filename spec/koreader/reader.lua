@@ -479,6 +479,44 @@ local function sidecar_retirement(app)
         print("PASS reader: review r10 shared hash positions across external copies and accounts")
     end
     do
+        local dir = store.root .. "/files"
+        for _, mode in ipairs({"annotation", "open", "broken", "plain", "recommit"}) do
+            local x = epub("retry-" .. mode, "chapter")
+            local file = assert(DocSettings:findSidecarFile(x.path))
+            assert(os.execute("chmod 555 '" .. dir .. "'") == 0)
+            assert(app.library:_retire(store, x))
+            assert(os.execute("chmod 755 '" .. dir .. "'") == 0)
+            assert(app.library.leftover[x.path] and not store:getPublication(x.pub_id) and lfs.attributes(x.path))
+            if mode == "annotation" then
+                local settings = DocSettings:open(x.path)
+                settings:saveSetting("annotations", {{page = 2, text = "added after failure"}})
+                assert(settings:flush())
+            elseif mode == "open" then
+                reader_open(function() ReaderUI:showReader(x.path) end, "open orphan", true)
+                assert(current_file() == x.path)
+            elseif mode == "broken" then
+                assert(require("util").writeToFile("bad data", file))
+            elseif mode == "recommit" then
+                assert(epub("retry-" .. mode, "chapter").path == x.path and not app.library.leftover[x.path])
+            end
+            local bytes = assert(require("util").readFromFile(file))
+            for _ = 1, 2 do
+                app.library:_maintain(store)
+                local pub = store:getPublication(x.pub_id)
+                if mode == "plain" then
+                    assert(not pub and not lfs.attributes(x.path) and not lfs.attributes(file), "plain retry removes both")
+                else
+                    assert(pub and pub.archived == (mode ~= "recommit") and pub.path == x.path and pub.book_key == x.book_key
+                        and pub.chapters[1].chapter_id == "1" and lfs.attributes(x.path), "retry keeps " .. mode)
+                    assert(require("util").readFromFile(file) == bytes)
+                end
+                assert(not app.library.leftover[x.path])
+            end
+            if mode == "open" then ReaderUI.instance:onClose(); sleep(0.2) end
+        end
+        print("PASS reader: review r10 failed publication removals recheck protection before retry")
+    end
+    do
         local budget = app.library.prefetch_budget
         app.library.prefetch_budget = 0
         for _, field in ipairs({"handmade_toc", "handmade_toc_paging", "handmade_toc_rolling", "handmade_flow_points",
