@@ -56,11 +56,15 @@ end
 
 local function prepare(path)
     local file = DocSettings:findSidecarFile(path)
-    if file then
-        local previous = DocSettings.openSettingsFile(file)
-        assert(next(previous.data), "unreadable existing sidecar")
-        if previous:readSetting("partial_md5_checksum") then return end
-    end
+    local primary, other
+    visit_candidates(path, function(candidate)
+        local data = read_candidate(candidate)
+        if not data then return end
+        if candidate == file then primary = data else other = true end
+    end)
+    if file and not primary then primary = assert(read_candidate(file), "unreadable existing sidecar") end
+    if primary and primary.partial_md5_checksum then return end
+    if not primary and other then error("non-primary sidecar candidate exists") end
     local settings = DocSettings:open(path)
     settings:saveSetting("partial_md5_checksum", assert(util.partialMD5(path)))
     assert(settings:flush(), "could not flush sidecar")

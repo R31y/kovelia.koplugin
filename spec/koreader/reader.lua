@@ -517,6 +517,44 @@ local function sidecar_retirement(app)
         print("PASS reader: review r10 failed publication removals recheck protection before retry")
     end
     do
+        local util = require("util")
+        G_reader_settings:saveSetting("document_metadata_folder", "doc")
+        for _, kind in ipairs({"old", "legacy", "history", "kpdfview"}) do
+            local name = "backup-" .. kind
+            local x = epub(name, "chapter")
+            local function open() ReaderUI:showReader(x.path) end
+            reader_open(open, "seed " .. kind)
+            ReaderUI.instance.bookmark:toggleBookmark(2)
+            ReaderUI.instance:onClose()
+            sleep(0.2)
+            local file = assert(DocSettings:findSidecarFile(x.path))
+            local settings = DocSettings:open(x.path)
+            settings:delSetting("partial_md5_checksum")
+            assert(settings:flush())
+            local candidates = {old = file .. ".old", history = DocSettings:getHistoryPath(x.path) .. ".old",
+                legacy = DocSettings:getSidecarDir(x.path) .. "/" .. x.path:match("[^/]+$") .. ".lua",
+                kpdfview = x.path .. ".kpdfview.lua"}
+            local backup = candidates[kind]
+            util.makePath(backup:match("(.+)/[^/]+$"))
+            os.remove(file .. ".old")
+            assert(os.rename(file, backup))
+            local bytes = assert(util.readFromFile(backup))
+            assert(os.execute("chmod 000 '" .. backup .. "'") == 0 and not io.open(backup, "r"))
+            assert(epub(name, "chapter").path == x.path)
+            assert(lfs.attributes(backup), "recommit must preserve unreadable " .. kind)
+            assert(os.execute("chmod 600 '" .. backup .. "'") == 0)
+            assert(epub(name, "chapter").path == x.path)
+            assert(not lfs.attributes(file) and util.readFromFile(backup) == bytes, "only backup unchanged: " .. kind)
+            reader_open(open, "recover " .. kind)
+            assert(#ReaderUI.instance.annotation.annotations == 1, "recovered bookmark: " .. kind)
+            ReaderUI.instance:onClose()
+            sleep(0.2)
+            check_sidecar(x.path)
+        end
+        G_reader_settings:saveSetting("document_metadata_folder", original_location)
+        print("PASS reader: review r10 recommit preserves unreadable and sole backup candidates")
+    end
+    do
         local budget = app.library.prefetch_budget
         app.library.prefetch_budget = 0
         for _, field in ipairs({"handmade_toc", "handmade_toc_paging", "handmade_toc_rolling", "handmade_flow_points",
