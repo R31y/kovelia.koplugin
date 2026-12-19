@@ -432,6 +432,52 @@ local function sidecar_retirement(app)
         if not unreadable then check_sidecar(pub.path) end
         return pub
     end
+    local function epub(name, kind, account)
+        local path = data_root .. "/staged.epub"
+        assert(Epub.build{path = path, title = name, language = "zh-CN", source_url = "https://example.com/", book_id = name,
+            revision = "1", chapters = {{chapter_key = "1", title = name, xhtml = string.rep("<p>" .. name .. "正文。</p>", 90)}}})
+        local bytes = assert(require("util").readFromFile(path))
+        return assert(app.library:commitPublication(account or store, {book_key = "web:hameln:901", kind = kind,
+            family_key = name, profile_key = "zh", title = name, chapters = {{chapter_id = "1", title = name}}},
+            path, Hash.sha256(bytes), #bytes))
+    end
+    do
+        local util = require("util")
+        G_reader_settings:saveSetting("document_metadata_folder", "hash")
+        local x = epub("shared-copy", "chapter")
+        local w = data_root .. "/external-copy.epub"
+        assert(util.writeToFile(util.readFromFile(x.path), w))
+        local function open_w() reader_open(function() ReaderUI:showReader(w) end, "external hash copy", true) end
+        open_w()
+        ReaderUI.instance.rolling:onGotoPage(3)
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+        local file = assert(DocSettings:findSidecarFile(x.path))
+        local before = assert(util.readFromFile(file))
+        local saved = DocSettings.openSettingsFile(file).data
+        assert(saved.doc_path == w and saved.last_xpointer and not K.isProtected(x.path))
+        assert(app.library:_retire(store, x) and not lfs.attributes(x.path))
+        assert(util.readFromFile(file) == before, "external hash copy retains its position")
+        open_w()
+        assert(ReaderUI.instance.document:getCurrentPage() == 3)
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+        local other = app:_openAccount("other")
+        local a = epub("two-accounts", "chapter")
+        local b = epub("two-accounts", "chapter", other)
+        local settings = DocSettings:open(b.path)
+        settings:saveSetting("last_xpointer", "other position")
+        settings:saveSetting("partial_md5_checksum", util.partialMD5(b.path))
+        assert(settings:flush())
+        local shared = assert(DocSettings:findSidecarFile(b.path))
+        assert(a.path ~= b.path and DocSettings:findSidecarFile(a.path) == shared)
+        assert(app.library:_retire(store, a) and not lfs.attributes(a.path))
+        assert(DocSettings.openSettingsFile(shared).data.last_xpointer == "other position" and lfs.attributes(b.path))
+        assert(app.library:_retire(other, b) and not lfs.attributes(shared), "owned hash sidecar removed")
+        other:retire()
+        G_reader_settings:saveSetting("document_metadata_folder", original_location)
+        print("PASS reader: review r10 shared hash positions across external copies and accounts")
+    end
     do
         local budget = app.library.prefetch_budget
         app.library.prefetch_budget = 0

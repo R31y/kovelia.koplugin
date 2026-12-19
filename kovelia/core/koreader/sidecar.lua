@@ -6,13 +6,20 @@ local Sidecar = {}
 
 -- DocSettings:open deletes unreadable candidates and may silently fall back to a backup.
 -- Inspect each candidate without changing it before allowing a destructive retirement.
-local function protected(file)
-    local f, _, errno = io.open(file, "rb")
-    if not f then return errno ~= 2 end
+local function read_candidate(file)
+    local f, err, errno = io.open(file, "rb")
+    if not f and errno == 2 then return end
+    assert(f, err)
     local text = f:read("*a")
     f:close()
     local data = assert(load(text, "@" .. file, "t", {}))()
-    if type(data) ~= "table" or not next(data) then return true end
+    assert(type(data) == "table" and next(data), "invalid sidecar: " .. file)
+    return data
+end
+
+local function protected(file)
+    local data = read_candidate(file)
+    if not data then return false end
     for _, field in ipairs({"annotations", "highlight", "bookmarks", "handmade_toc", "handmade_flow_points"}) do
         for _, suffix in ipairs({"", "_paging", "_rolling"}) do
             local entries = data[field .. suffix]
@@ -24,18 +31,22 @@ local function protected(file)
     return type(note) == "string" and note ~= ""
 end
 
-local function has_user_data(path)
-    if DocSettings:findCustomCoverFile(path) or DocSettings:findCustomMetadataFile(path) then return true end
+local function visit_candidates(path, visit)
     local name = DocSettings.getSidecarFilename(path)
     for _, location in ipairs({"doc", "dir", "hash"}) do
         if location ~= "hash" or DocSettings.isHashLocationEnabled() then
             local dir = DocSettings:getSidecarDir(path, location) .. "/"
-            if protected(dir .. name) or protected(dir .. name .. ".old") then return true end
-            if location == "doc" and protected(dir .. path:match("[^/]+$") .. ".lua") then return true end
+            if visit(dir .. name, location) or visit(dir .. name .. ".old", location) then return true end
+            if location == "doc" and visit(dir .. path:match("[^/]+$") .. ".lua") then return true end
         end
     end
     local history = DocSettings:getHistoryPath(path)
-    return protected(history) or protected(history .. ".old") or protected(path .. ".kpdfview.lua")
+    return visit(history) or visit(history .. ".old") or visit(path .. ".kpdfview.lua")
+end
+
+local function has_user_data(path)
+    if DocSettings:findCustomCoverFile(path) or DocSettings:findCustomMetadataFile(path) then return true end
+    return visit_candidates(path, protected)
 end
 
 function Sidecar.isProtected(path)
@@ -63,9 +74,17 @@ end
 
 function Sidecar.purge(path)
     local ok, err = pcall(function()
-        DocSettings:open(path):purge()
-        BookList.resetBookInfoCache(path)
+        visit_candidates(path, function(file, location)
+            -- Hash metadata follows content, not the path being retired.
+            local data = read_candidate(file)
+            if data and (location ~= "hash" or data.doc_path == path) then
+                assert(os.remove(file))
+                if location then DocSettings.removeSidecarDir(DocSettings:getSidecarDir(path, location)) end
+            end
+        end)
+        DocSettings.setIsHashLocationEnabled(nil)
     end)
+    BookList.resetBookInfoCache(path)
     if not ok then require("logger").warn("Kovelia: cannot purge sidecar", path, err) end
 end
 
