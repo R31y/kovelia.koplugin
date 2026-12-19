@@ -62,11 +62,21 @@ local function refuse(t)
     if not require("apps/reader/readerui").instance then safe_browser() end
 end
 
--- A committed publication already has a sidecar. Only archive writes need a host hook.
 function ReaderPort.install(owns)
     local DocSettings = require("docsettings")
     if rawget(DocSettings, "__kovelia_arc") then return end
     rawset(DocSettings, "__kovelia_arc", true)
+    -- ReaderUI:init consumes archive state from the shared prototype even for an existing sidecar.
+    local ReaderUI = require("apps/reader/readerui")
+    local base_new = ReaderUI.new
+    ReaderUI.new = function(class, o)
+        if type(o) == "table" and o.document and owns(o.document.file) then
+            if o.arc_settings_data == nil then o.arc_settings_data = false end
+            if o.after_open_callback == nil then o.after_open_callback = false end
+            if o.md5_checksum == nil then o.md5_checksum = false end
+        end
+        return base_new(class, o)
+    end
     local save = DocSettings.saveSettingsArcFile
     DocSettings.saveSettingsArcFile = function(doc_settings, ...)
         local path = type(doc_settings) == "table" and doc_settings.data and doc_settings.data.doc_path

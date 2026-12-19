@@ -335,6 +335,76 @@ local function native_sidecars(app)
         assert(saved_md5(w) == util.partialMD5(w), "W records its own MD5")
         assert(lfs.attributes(arc_of(w), "mode") == "file", "W archived under its own MD5")
     end
+    do
+        local FileManager = require("apps/filemanager/filemanager")
+        local function restore(path)
+            FileManager:openFile(path)
+            local dialog = UIManager:getTopmostVisibleWidget()
+            assert(dialog.ok_callback and not ReaderUI.instance, "real archive confirmation")
+            dialog.ok_callback()
+            UIManager:close(dialog)
+            assert(not lfs.attributes(arc_of(path)) and ReaderUI.arc_settings_data, "restore accepted")
+        end
+        local function close()
+            ReaderUI.instance:onClose()
+            sleep(0.2)
+        end
+        local function native() FileManager:openFile(x.path) end
+        reader_open(native, "seed X")
+        ReaderUI.instance.rolling:onGotoPage(2)
+        ReaderUI.instance.bookmark:toggleBookmark(2)
+        close()
+        local own = DocSettings:open(x.path).data
+        local custom = DocSettings.openSettingsFile()
+        custom.data = {doc_props = own.doc_props, custom_props = {title = "own title"}}
+        assert(custom:flushCustomMetadata(x.path))
+        local function check_x(start)
+            reader_open(start, "X after foreign restore")
+            local ui = assert(ReaderUI.instance)
+            assert(ui.doc_settings.data.partial_md5_checksum == util.partialMD5(x.path), "restore must not replace X checksum")
+            assert(ui.document:getCurrentPage() == 2 and ui.annotation.annotations[1].page == own.annotations[1].page,
+                "X position and bookmark")
+            close()
+            local saved = DocSettings:open(x.path).data
+            assert(saved.last_xpointer == own.last_xpointer and saved.annotations[1].page == own.annotations[1].page)
+            local metadata = assert(DocSettings:findCustomMetadataFile(x.path))
+            assert(DocSettings.openSettingsFile(metadata).data.custom_props.title == "own title", "X custom title")
+            intact()
+        end
+        local broken = data_root .. "/invalid.pdf"
+        local bad = assert(io.open(broken, "w")); bad:write("not a PDF"); bad:close()
+        assert(not require("document/documentregistry"):openDocument(broken), "MuPDF rejects W before ReaderUI:new")
+        local archive = require("luasettings"):open(arc_of(broken))
+        archive.data = {metadata_arc = {custom_props = {title = "foreign"}}, doc_props = {title = "invalid"},
+            partial_md5_checksum = util.partialMD5(broken)}
+        archive:flush()
+        restore(broken)
+        sleep(0.4)
+        assert(not ReaderUI.instance and ReaderUI.arc_settings_data.metadata_arc, "failed W left unconsumed metadata")
+        check_x(native)
+        check_x(function() ReaderPort.open(x) end)
+        check_x(native)
+        ReaderUI.arc_settings_data = nil
+        local w = new_foreign("restored-w")
+        reader_open(function() FileManager:openFile(w) end, "seed W", true)
+        ReaderUI.instance.bookmark:toggleBookmark(1)
+        close()
+        DocSettings:open(w):purge()
+        require("ui/widget/booklist").resetBookInfoCache(w)
+        reader_open(function() restore(w) end, "restore W", true)
+        assert(current_file() == w and #ReaderUI.instance.annotation.annotations == 1, "W recovered bookmark")
+        close()
+        assert(DocSettings.openSettingsFile(arc_of(w)).data.annotations[1] and saved_md5(w) == util.partialMD5(w))
+        assert(ReaderUI.arc_settings_data and not ReaderUI.arc_settings_data.metadata_arc, "W consumed its archive")
+        check_x(native)
+        ReaderUI.arc_settings_data = nil
+        assert(os.remove(DocSettings:findCustomMetadataFile(x.path)))
+        reader_open(native, "remove X bookmark")
+        ReaderUI.instance.bookmark:toggleBookmark(2)
+        close()
+        os.remove(DocSettings:findSidecarFile(x.path) .. ".old")
+        print("PASS reader: review r10 foreign archive failure and successful restoration")
+    end
     G_reader_settings:delSetting("document_metadata_arc_on_closing")
     G_reader_settings:delSetting("document_metadata_arc_folder")
     local file = assert(DocSettings:findSidecarFile(x.path))
