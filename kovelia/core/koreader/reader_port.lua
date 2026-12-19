@@ -62,23 +62,7 @@ local function refuse(t)
     if not require("apps/reader/readerui").instance then safe_browser() end
 end
 
--- A Kovelia open always hands ReaderUI:new an own, non-nil after_open_callback: a nil field would be
--- inherited from the shared ReaderUI prototype when another book opened during ReaderUI's init leaves
--- its callback there. A real callback runs at most once.
-local function own_callback(fn)
-    local ran = false
-    return function(...)
-        if ran then return end
-        ran = true
-        if fn then return fn(...) end
-    end
-end
-
--- Installed once at plugin load. owns(path): a Kovelia file. After plugin load, Kovelia files never
--- read or write KOReader's metadata archive (keyed by partial MD5): positions are Kovelia's
--- checkpoints and sidecars. Foreign books keep KOReader's exact behaviour, including saving their
--- own archive when closed during ShowingReader for a Kovelia file, and keeping their own prototype
--- md5_checksum across concurrent native openings.
+-- A committed publication already has a sidecar. Only archive writes need a host hook.
 function ReaderPort.install(owns)
     local DocSettings = require("docsettings")
     if rawget(DocSettings, "__kovelia_arc") then return end
@@ -89,74 +73,24 @@ function ReaderPort.install(owns)
         if path and owns(path) then return end
         return save(doc_settings, ...)
     end
-    -- The host captures self in its deferred coroutine. Keep each native opening's callback
-    -- on that receiver, not on the prototype shared with other books opening in the same tick.
-    local ReaderUI = require("apps/reader/readerui")
-    local show = ReaderUI.showReader
-    local restoring
-    local get = DocSettings.getSettingsArcFile
-    DocSettings.getSettingsArcFile = function(md5_checksum, does_exist, ...)
-        if does_exist and restoring then return nil end
-        return get(md5_checksum, does_exist, ...)
-    end
-    ReaderUI.showReader = function(ui, file, provider, seamless, is_provider_forced, after_open_callback)
-        local outer = restoring
-        restoring = type(file) == "string" and owns(file)
-        local util = require("util")
-        local partial = util.partialMD5
-        if restoring then
-            ui = setmetatable({}, {__index = ui})
-            after_open_callback = own_callback(after_open_callback)
-            util.partialMD5 = function(path, ...)
-                if path ~= file then return partial(path, ...) end
-                local ok, md5 = pcall(partial, path, ...)
-                if ok then return md5 end
-            end
-        end
-        local ok, e = pcall(show, ui, file, provider, seamless, is_provider_forced, after_open_callback)
-        util.partialMD5 = partial
-        restoring = outer
-        if not ok then error(e, 0) end
-    end
-    local do_show = ReaderUI.doShowReader
-    ReaderUI.doShowReader = function(ui, file, ...)
-        if not (type(file) == "string" and owns(file)) then return do_show(ui, file, ...) end
-        -- Isolate prototype fields left by a concurrent native opening of another document (e.g. a
-        -- foreign book W whose md5_checksum / arc_settings_data sits on ReaderUI until W opens).
-        local saved = {}
-        for i, k in ipairs({"md5_checksum", "arc_settings_data", "after_open_callback"}) do
-            saved[i] = rawget(ReaderUI, k)
-            rawset(ReaderUI, k, nil)
-        end
-        local ok, e = pcall(do_show, ui, file, ...)
-        for i, k in ipairs({"md5_checksum", "arc_settings_data", "after_open_callback"}) do
-            if rawget(ReaderUI, k) == nil then rawset(ReaderUI, k, saved[i]) end
-        end
-        if not ok then error(e, 0) end
-    end
 end
 
--- The document opens now, for request t (still the latest, of the current account, not suspended).
--- The new ReaderUI must not take over state another opening left on the prototype (KOReader's
--- showReader stores the next instance's MD5, restored archive data and callback there); that state
--- stays for its own opening.
-local PROTOTYPE_STATE = {"md5_checksum", "arc_settings_data", "after_open_callback"}
+-- Keep the native callback on the shared prototype for the book that registered it.
+local function no_callback() end
+
 local function open_now(t)
     if handed[t.path] == t then handed[t.path] = nil end
     if not wanted(t) then return refuse(t) end
     local ReaderUI = require("apps/reader/readerui")
-    local saved = {}
-    for i, k in ipairs(PROTOTYPE_STATE) do saved[i] = rawget(ReaderUI, k); rawset(ReaderUI, k, nil) end
     local prev_opening = opening_token
     opening_token = t
     local co = coroutine.create(function()
-        local receiver = setmetatable({after_open_callback = own_callback(nil)}, {__index = ReaderUI})
+        local receiver = setmetatable({after_open_callback = no_callback}, {__index = ReaderUI})
         ReaderUI.doShowReader(receiver, t.path, t.provider, t.seamless)
     end)
     local ok, err = coroutine.resume(co)
     end_handover(t)
     opening_token = prev_opening
-    for i, k in ipairs(PROTOTYPE_STATE) do if rawget(ReaderUI, k) == nil then rawset(ReaderUI, k, saved[i]) end end
     if not ok then
         io.stderr:write("[!] kovelia: opening crashed: ", debug.traceback(co, tostring(err), 1), "\n")
         require("device"):setIgnoreInput(false)

@@ -4,7 +4,7 @@
 -- never be written into another account's partition.
 -- The parent is the only writer: staged worker files are moved in (rename, copy across filesystems)
 -- inside the job callback, then registered in AccountDB. A family keeps its newest two revisions; an
--- older one that is open or has KOReader metadata is archived instead of deleted. Unpinned (prefetched
+-- older one that is open or has user annotations is archived instead of deleted. Unpinned (prefetched
 -- or read-online) publications share a 128 MiB budget, counted with the fragments and illustrations
 -- only they use; fragments and illustrations nothing refers to any more are removed with them. A
 -- fragment that a running operation still needs (a queued or running download, a chapter being
@@ -24,12 +24,14 @@ local function filesystem()
     return lfs
 end
 
--- opts: is_protected (function(path) -> bool: open in the reader or has KOReader metadata),
+-- opts: is_protected (function(path) -> bool: open in the reader or has user annotations),
 -- prefetch_budget, active (function(store) -> set of Library.fragmentKey of fragments in use by running
 -- operations, or nil when it cannot tell)
 function Library.new(opts)
     opts = opts or {}
-    return setmetatable({lfs = filesystem(), is_protected = opts.is_protected or Library.hasSidecar,
+    local sidecar = rawget(_G, "G_reader_settings") and require("kovelia.core.koreader.sidecar")
+    return setmetatable({lfs = filesystem(), sidecar = sidecar,
+        is_protected = opts.is_protected or (sidecar and sidecar.isProtected) or Library.hasSidecar,
         prefetch_budget = opts.prefetch_budget or Library.PREFETCH_BUDGET, active = opts.active, pins = {},
         orphans = {}, leftover = {}, retire_retry = {}, suspended = {},
         budget_pending = {}, beyond_retry = {}, stores = setmetatable({}, {__mode = "v"})}, Library)
@@ -133,6 +135,7 @@ end
 function Library:_unlink(store, path)
     if os.remove(path) or self.lfs.attributes(path, "mode") == nil then
         self.leftover[path] = nil
+        if self.sidecar and path:find(store.root .. "/files/", 1, true) == 1 then self.sidecar.purge(path) end
         return true
     end
     self.leftover[path] = acct_key(store)
@@ -351,6 +354,7 @@ function Library:commitPublication(store, meta, staged, sha256, bytes)
         self.budget_pending[acct_key(store)] = true
         return nil, e
     end
+    if self.sidecar then self.sidecar.prepare(path) end
     -- A re-committed publication is now current again: cancel any stale queued retirement for it.
     self:_cancelRetire(store, pub_id)
     self.leftover[path] = nil

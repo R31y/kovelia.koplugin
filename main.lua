@@ -115,38 +115,13 @@ function Kovelia.app()
     return shared_app
 end
 
--- A file that must not be deleted when its revision or prefetch slot is retired: open in the reader,
--- about to be opened, or with KOReader metadata (annotations, position) in any sidecar location.
--- Backups (metadata.*.lua.old) count: KOReader restores from them. A check that fails protects.
 function Kovelia.isProtected(path)
     local ReaderUI = require("apps/reader/readerui")
     local current = ReaderUI.instance and ReaderUI.instance.document and ReaderUI.instance.document.file
     if current == path then return true end
     local RP = require("kovelia.core.koreader.reader_port")
     if RP.isPending(path) or RP.isRequested(path) then return true end
-    -- The candidates KOReader's DocSettings:open restores from: the document's own .sdr directory (any
-    -- content: only KOReader creates it), metadata files and their backups in the docsettings and hash
-    -- folders, the legacy history file and its backup, the legacy .kpdfview.lua.
-    local ok, has = pcall(function()
-        local DocSettings = require("docsettings")
-        if DocSettings:hasSidecarFile(path) then return true end
-        local lfs = require("libs/libkoreader-lfs")
-        local function exists(p) return lfs.attributes(p, "mode") ~= nil end
-        if exists(DocSettings:getSidecarDir(path, "doc")) then return true end
-        if exists((path:gsub("%.[^./]+$", "")) .. ".sdr") then return true end
-        for _, location in ipairs({"dir", "hash"}) do
-            local d = DocSettings:getSidecarDir(path, location)
-            if d and lfs.attributes(d, "mode") == "directory" then
-                for name in lfs.dir(d) do
-                    if name:match("^metadata%..+%.lua") then return true end
-                end
-            end
-        end
-        local history = DocSettings:getHistoryPath(path)
-        if history ~= "" and (exists(history) or exists(history .. ".old")) then return true end
-        return exists(path .. ".kpdfview.lua")
-    end)
-    return not ok or has == true
+    return require("kovelia.core.koreader.sidecar").isProtected(path)
 end
 
 -- Kovelia publications live under <data>/kovelia/accounts/; any other document is never looked up, so

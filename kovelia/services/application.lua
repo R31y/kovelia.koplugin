@@ -24,7 +24,7 @@ local Application = {}
 Application.__index = Application
 
 -- opts: data_dir, source (DataSource), bus (WorkerBus), scheduler {schedule, cancel}, clock,
--- is_offline (function -> bool), screen {w, h}, is_protected (function(path) -> bool; default: a sidecar),
+-- is_offline (function -> bool), screen {w, h}, is_protected (function(path) -> bool; default: user metadata),
 -- mem_mib (device memory: packaging budget), cover_memory (bytes of the image memory LRU),
 -- cover_slots, cover_key (URL -> key; tests only), language_mirror ({get, set}: the language settings
 -- kept in memory by KOReader's own settings, so a cold start does not query GlobalDB for them),
@@ -58,7 +58,7 @@ function Application.new(opts)
     self.search = Search.new{catalog = self.catalog, account = current}
     -- Fragments running operations still need: chapters being opened or packed alone, and every
     -- chapter of a queued or running download under its fixed profile.
-    self.library = Library.new{is_protected = opts.is_protected or Library.hasSidecar, active = function(store)
+    self.library = Library.new{is_protected = opts.is_protected, active = function(store)
         local set = {}
         for k in pairs(self.reading.inflight) do set[k] = true end
         local jobs = store:listJobs()

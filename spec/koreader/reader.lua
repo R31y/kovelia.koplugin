@@ -268,6 +268,152 @@ local function epub_members(path)
     return out
 end
 
+local function check_sidecar(path)
+    local settings = require("docsettings")
+    assert(settings:hasSidecarFile(path), "committed sidecar exists")
+    assert(settings:open(path):readSetting("partial_md5_checksum") == require("util").partialMD5(path), "committed checksum")
+    assert(require("ui/widget/booklist").hasBookBeenOpened(path), "committed publication is not a new book")
+end
+
+local function native_sidecars(app)
+    local util = require("util")
+    local DocSettings = require("docsettings")
+    local function new_foreign(name)
+        local path = evidence .. "/" .. name .. "-" .. os.time() .. ".epub"
+        assert(Epub.build{path = path, title = name, language = "zh-CN", source_url = "https://example.com/", book_id = name,
+            revision = "1", chapters = {{chapter_key = "1", title = name, xhtml = string.rep("<p>" .. name .. "正文。</p>", 40)}}})
+        return path
+    end
+    local function saved_md5(path) return DocSettings:open(path):readSetting("partial_md5_checksum") end
+    local function slurp(path) local f = io.open(path, "rb"); if not f then return nil end; local s = f:read("*a"); f:close(); return s end
+    local function arc_of(path) return data_root .. "/arc6/" .. util.partialMD5(path) .. ".lua" end
+    os.execute("mkdir -p '" .. data_root .. "/arc6'")
+    G_reader_settings:saveSetting("document_metadata_arc_folder", data_root .. "/arc6")
+    G_reader_settings:saveSetting("document_metadata_arc_on_closing", true)
+    local function publish(name)
+        local staged = new_foreign(name)
+        local bytes = slurp(staged)
+        return assert(app.library:commitPublication(app:account(), {book_key = "web:hameln:900", kind = "chapter",
+            family_key = "1", profile_key = "zh", title = name, chapters = {{chapter_id = "1", title = name}}, pinned = true},
+            staged, require("kovelia.core.infra.hash").sha256(bytes), #bytes))
+    end
+    local x = publish("published-x")
+    local arc = arc_of(x.path)
+    local x_body = "return {doc_props = {title = 'kept'}, metadata_arc = {}, annotations = {{text = 'x'}}}\n"
+    local xf = assert(io.open(arc, "w")); xf:write(x_body); xf:close()
+    local old = assert(io.open(arc .. ".old", "w")); old:write("backup"); old:close()
+    local function intact()
+        assert(slurp(arc) == x_body and slurp(arc .. ".old") == "backup", "archive and backup untouched")
+        assert(saved_md5(x.path) == util.partialMD5(x.path), "X keeps its own MD5")
+    end
+    local get, restores = DocSettings.getSettingsArcFile, 0
+    DocSettings.getSettingsArcFile = function(md5, check, ...)
+        if check then restores = restores + 1 end
+        return get(md5, check, ...)
+    end
+    reader_open(function()
+        ReaderUI:showReader(x.path)
+        assert(restores == 0, "no native archive lookup for a committed publication")
+        check_sidecar(x.path)
+    end, "native X without restore prompt")
+    DocSettings.getSettingsArcFile = get
+    assert(restores == 0 and current_file() == x.path)
+    intact()
+    ReaderUI.instance:onClose()
+    sleep(0.2)
+    intact()
+    for _, first in ipairs({true, false}) do
+        local w = new_foreign(first and "w6" or "w6b")
+        assert(not DocSettings:hasSidecarFile(w))
+        local seq = ready_seq
+        ReaderUI:showReader(first and w or x.path)
+        ReaderUI:showReader(first and x.path or w)
+        wait_until(function() return ready_seq >= seq + 2 and current_file() == (first and x.path or w) end, 20, "native W/X")
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+        intact()
+        assert(saved_md5(w) == util.partialMD5(w), "W records its own MD5")
+        assert(lfs.attributes(arc_of(w), "mode") == "file", "W archived under its own MD5")
+    end
+    G_reader_settings:delSetting("document_metadata_arc_on_closing")
+    G_reader_settings:delSetting("document_metadata_arc_folder")
+    local file = assert(DocSettings:findSidecarFile(x.path))
+    assert(DocSettings:open(x.path):readSetting("doc_props"), "KOReader saved reading state")
+    publish("revision-2")
+    publish("revision-3")
+    assert(not app.library:exists(x.path), "opened revision retired")
+    assert(not lfs.attributes(file), "opened sidecar removed")
+    print("PASS reader: review r9 native X/W (both orders, no restore, own checksums, archives)")
+end
+
+local function sidecar_retirement(app)
+    local DocSettings = require("docsettings")
+    local BookList = require("ui/widget/booklist")
+    local Hash = require("kovelia.core.infra.hash")
+    local store = app:account()
+    local function commit(family, revision, unreadable)
+        local text = family .. " #" .. revision
+        local path = data_root .. "/staged.txt"
+        local f = assert(io.open(path, "wb")); f:write(text); f:close()
+        local pub = assert(app.library:commitPublication(store, {book_key = "wenku:sidecar", kind = "wenku",
+            family_key = family, profile_key = "zh", title = family, format = "txt", pinned = true, chapters = {}},
+            path, Hash.sha256(text), #text))
+        if not unreadable then check_sidecar(pub.path) end
+        return pub
+    end
+    for _, location in ipairs({"doc", "dir", "hash"}) do
+        G_reader_settings:saveSetting("document_metadata_folder", location)
+        for _, field in ipairs({"empty", "state", "annotations", "highlight", "bookmarks", "annotations_rolling", "backup", "broken"}) do
+            local family = location .. field
+            local x = commit(family, 1)
+            local file, where = DocSettings:findSidecarFile(x.path)
+            assert(where == location, "configured sidecar location")
+            local settings = DocSettings:open(x.path)
+            if field == "broken" or field == "backup" then
+                local f = assert(io.open(field == "backup" and file .. ".old" or file, "wb"))
+                f:write(field == "backup" and "return {bookmarks={{page=2}}}" or "not valid Lua"); f:close()
+                if field == "broken" then
+                    assert(commit(family, 1, true).path == x.path, "unreadable sidecar does not block recommit")
+                    assert(require("util").readFromFile(file) == "not valid Lua", "damaged sidecar not overwritten")
+                end
+            elseif field == "state" then
+                settings:saveSetting("last_xpointer", "xp")
+                settings:saveSetting("annotations", {})
+                settings:saveSetting("summary", {status = "reading"})
+                assert(settings:flush())
+            elseif field ~= "empty" then
+                settings:saveSetting(field, {{text = "keep"}})
+                assert(settings:flush())
+                BookList.setBookInfoCacheProperty(x.path, "been_opened", false)
+                assert(commit(family, 1).path == x.path)
+                assert(DocSettings:open(x.path):readSetting(field)[1].text == "keep", "recommit preserves user data")
+            end
+            commit(family, 2)
+            commit(family, 3)
+            local old = store:getPublication(x.pub_id)
+            if field == "empty" or field == "state" then
+                assert(not old and not app.library:exists(x.path), "unannotated revision retired: " .. family)
+                assert(not lfs.attributes(file) and not lfs.attributes(file .. ".old"), "sidecar removed: " .. family)
+                assert(not BookList.hasBookBeenOpened(x.path))
+            else
+                assert(old and old.archived and app.library:exists(x.path) and lfs.attributes(file), "kept: " .. family)
+            end
+        end
+    end
+    G_reader_settings:saveSetting("document_metadata_folder", "dir")
+    local blocked = commit("blocked", 1)
+    local dir = DocSettings:getSidecarDir(blocked.path)
+    DocSettings:open(blocked.path):purge()
+    require("util").makePath(dir:match("^(.+)/"))
+    assert(io.open(dir, "wb")):close()
+    assert(commit("blocked", 1, true).path == blocked.path and not DocSettings:hasSidecarFile(blocked.path),
+        "sidecar write failure does not roll back a publication")
+    assert(os.remove(dir))
+    commit("blocked", 1)
+    G_reader_settings:delSetting("document_metadata_folder")
+    print("PASS reader: review r9 sidecar retirement (doc, dir, hash, annotations, unreadable, recommit)")
+end
+
 local scenario = function()
     local app = K.app()
     local bus = K.bus()
@@ -289,6 +435,17 @@ local scenario = function()
         wait_until(function() return store:getJob(job.job_id).state == "failed" end, 20, "failed volume placement")
         assert(not next(isolated.library.pins) and #store:allFragments() == 0, "failed volume collected after pins and active release")
         isolated:close()
+    end
+
+    native_sidecars(app)
+    sidecar_retirement(app)
+    do
+        local commit = app.library.commitPublication
+        app.library.commitPublication = function(lib, ...)
+            local pub, err = commit(lib, ...)
+            if pub then check_sidecar(pub.path) end
+            return pub, err
+        end
     end
 
     -- E1 miss: nothing local; fetch, pack, open.
@@ -1559,7 +1716,6 @@ local scenario = function()
                 revision = "1", chapters = {{chapter_key = "1", title = name, xhtml = string.rep("<p>" .. name .. "正文。</p>", 40)}}})
             return path
         end
-        local function forget_sidecar(path) os.execute("rm -rf '" .. DocSettings:getSidecarDir(path) .. "'") end
         local function saved_md5(path) return DocSettings:open(path):readSetting("partial_md5_checksum") end
 
         -- (a) KOReader's own deferred opening of a file scheduled before Kovelia's request for it, then the
@@ -1615,19 +1771,19 @@ local scenario = function()
 
         -- (d) Kovelia's opening of X and KOReader's opening of a new book W in the same tick (W's MD5 sits
         -- on the ReaderUI prototype in between): each document records its own MD5.
-        forget_sidecar(g3.path)
         local w = new_foreign("w")
         opened = {}
         local seq1 = ready_seq
         ReaderPort.open(g3, {chapter_id = "3", user = true, context = book})
-        ReaderUI:showReader(w)
+        local callbacks = {}
+        ReaderUI:showReader(w, nil, nil, nil, function(target_ui) callbacks[#callbacks + 1] = target_ui.document.file end)
         wait_until(function() return ready_seq >= seq1 + 2 and current_file() == w end, 20, "X then W")
         ReaderUI.instance:onClose()
         sleep(0.2)
+        assert(#callbacks == 1 and callbacks[1] == w, "only W receives its native callback")
         assert(saved_md5(g3.path) == util.partialMD5(g3.path), "X records its own MD5")
         assert(saved_md5(w) == util.partialMD5(w), "W records its own MD5")
         -- (e) Two Kovelia requests for new files in one tick: only the later one opens, with its MD5.
-        forget_sidecar(g5.path); forget_sidecar(g3.path)
         opened = {}
         ReaderPort.open(g3, {chapter_id = "3", user = true, context = book})
         reader_open(function() ReaderPort.open(g5, {chapter_id = "5", user = true, context = book}) end, "the later request")
@@ -1652,112 +1808,21 @@ local scenario = function()
         ReaderUI.doShowReader = real_do
         local back = assert(call(function(cb) app.reading:openChapter(book, "1", {}, cb) end, "guest chapter 1"))
         reader_open(function() ReaderPort.open(back, {chapter_id = "1", user = true, context = book}) end, "reader for the exit checks")
-        assert(saved_md5(g5.path) == nil or saved_md5(g5.path) == util.partialMD5(g5.path), "the later request's MD5")
+        assert(saved_md5(g5.path) == util.partialMD5(g5.path), "the later request's MD5")
         print("PASS reader: review r5 openings (KOReader's own and direct openings, archive kept, foreign archived, own MD5s)")
     end
 
     do
-        -- Review r6 P0-2: native openings of a Kovelia file X beside a foreign book W keep each MD5 and
-        -- archive: W then X in one tick; W open, then X. P1-1: a successful open leaves nothing requested.
+        -- Review r6 P1-1: a successful open leaves nothing requested.
         -- P1-2: KOReader's own opening of X ahead of Kovelia's request leaves the target to Kovelia.
         -- P1-3: a suspend after the hand-over and before the document opens voids the request.
-        local util = require("util")
-        local DocSettings = require("docsettings")
-        local function new_foreign(name)
-            local path = evidence .. "/" .. name .. "-" .. os.time() .. ".epub"
-            assert(Epub.build{path = path, title = name, language = "zh-CN", source_url = "https://example.com/", book_id = name,
-                revision = "1", chapters = {{chapter_key = "1", title = name, xhtml = string.rep("<p>" .. name .. "正文。</p>", 40)}}})
-            return path
-        end
-        local function forget_sidecar(path) os.execute("rm -rf '" .. DocSettings:getSidecarDir(path) .. "'") end
-        local function saved_md5(path) return DocSettings:open(path):readSetting("partial_md5_checksum") end
-        local function slurp(path) local f = io.open(path, "rb"); if not f then return nil end; local s = f:read("*a"); f:close(); return s end
-        local function arc_of(path) return data_root .. "/arc6/" .. util.partialMD5(path) .. ".lua" end
-        os.execute("mkdir -p '" .. data_root .. "/arc6'")
-        G_reader_settings:saveSetting("document_metadata_arc_folder", data_root .. "/arc6")
-        G_reader_settings:saveSetting("document_metadata_arc_on_closing", true)
-        -- X: a Kovelia file KOReader has never seen (a copy under the account's files, outside the history),
-        -- so KOReader's own opening treats it as a new book (the MD5 on the prototype, the archive lookup).
-        local x_src = assert(call(function(cb) app.reading:openChapter(book, "2", {}, cb) end, "guest chapter 2"))
-        local x = {path = app:account().root .. "/files/r6-x-" .. os.time() .. ".epub"}
-        assert(os.execute("cp '" .. x_src.path .. "' '" .. x.path .. "'"))
-        assert(K.ownsFile(x.path), "a Kovelia file")
-        local x_body = "return {doc_props = {title = 'kept'}, metadata_arc = {}, annotations = {{text = 'x'}}}\n"
-        local xf = assert(io.open(arc_of(x.path), "w")); xf:write(x_body); xf:close()
-        if ReaderUI.instance then ReaderUI.instance:onClose(); sleep(0.2) end
-        forget_sidecar(x.path)
-        do
-            local arc = arc_of(x.path)
-            local old = assert(io.open(arc .. ".old", "w")); old:write("backup"); old:close()
-            for _, mode in ipairs({"nil", "throw"}) do
-                local fresh = x.path .. mode .. ".epub"
-                assert(os.execute("cp '" .. x.path .. "' '" .. fresh .. "'"))
-                local read_md5, reads = util.partialMD5, 0
-                util.partialMD5 = function(file, ...)
-                    if file == fresh then
-                        reads = reads + 1
-                        if reads == 1 then
-                            if mode == "throw" then error("first MD5 failed") end
-                            return nil
-                        end
-                    end
-                    return read_md5(file, ...)
-                end
-                ReaderUI:showReader(fresh)
-                assert(reads == 1, "no duplicate MD5 lookup or archive prompt: " .. mode)
-                wait_until(function() return current_file() == fresh end, 5, "MD5 failure: " .. mode)
-                util.partialMD5 = read_md5
-                ReaderUI.instance:onClose()
-                sleep(0.2)
-                assert(reads >= 2 and saved_md5(fresh) == read_md5(fresh), "reader retried the MD5")
-                assert(slurp(arc) == x_body and slurp(arc .. ".old") == "backup", "archive and backup untouched")
-                os.remove(fresh)
-                forget_sidecar(fresh)
-            end
-        end
-        -- (a) W then X, both KOReader's own openings in one tick.
-        local w = new_foreign("w6")
-        local seq = ready_seq
-        local callbacks = {}
-        local function bookmark(target_ui)
-            callbacks[#callbacks + 1] = target_ui.document.file
-            target_ui.rolling:onGotoPercent(0.5)
-        end
-        ReaderUI:showReader(w, nil, nil, nil, bookmark)
-        require("apps/filemanager/filemanager"):openFile(x.path, nil, nil, nil, function(target_ui)
-            assert(target_ui.document.file == x.path, "X owns the bookmark callback")
-            bookmark(target_ui)
-        end)
-        wait_until(function() return ready_seq >= seq + 2 and current_file() == x.path end, 20, "W then X")
-        sleep(0.3)
-        ReaderUI.instance:onClose()
-        sleep(0.2)
-        assert(#callbacks == 2 and callbacks[1] == w and callbacks[2] == x.path, "both bookmark callbacks exactly once")
-        assert(slurp(arc_of(x.path)) == x_body, "X's archive is untouched")
-        assert(saved_md5(w) == util.partialMD5(w), "W records its own MD5")
-        assert(lfs.attributes(arc_of(w), "mode") == "file", "W archived under its own MD5")
-        -- (b) W open, then KOReader's own opening of X: W is archived as KOReader does.
-        ReaderUI:showReader(x.path .. ".absent.epub", nil, nil, nil, bookmark)
-        local w2 = new_foreign("w6b")
-        reader_open(function() ReaderUI:showReader(w2) end, "W2", true)
-        reader_open(function() ReaderUI:showReader(x.path) end, "X over W2", true)
-        assert(lfs.attributes(arc_of(w2), "mode") == "file", "W2 archived when X replaced it")
-        assert(#callbacks == 2 and not ReaderUI.after_open_callback, "failed open leaked no callback")
-        assert(slurp(arc_of(x.path)) == x_body, "X's archive still untouched")
-        ReaderUI.instance:onClose()
-        sleep(0.2)
-        os.remove(x.path)
-        forget_sidecar(x.path)
-        G_reader_settings:delSetting("document_metadata_arc_on_closing")
-        G_reader_settings:delSetting("document_metadata_arc_folder")
-        -- (c) A successful open, then closed without a sidecar: neither requested nor protected.
+        -- (c) A successful open, then closed with only reading state: neither requested nor protected.
         local g4 = assert(call(function(cb) app.reading:openChapter(book, "4", {}, cb) end, "guest chapter 4"))
         reader_open(function() ReaderPort.open(g4, {chapter_id = "4", user = true, context = book}) end, "g4")
         assert(not ReaderPort.isRequested(g4.path) and not ReaderPort.isPending(g4.path), "nothing requested once open")
         ReaderUI.instance:onClose()
         sleep(0.2)
-        forget_sidecar(g4.path)
-        assert(not K.isProtected(g4.path), "not protected once closed without a sidecar")
+        assert(not K.isProtected(g4.path), "reading state alone does not protect a closed file")
         -- (d) KOReader's own opening of g4 runs before Kovelia's request for it.
         local seq2 = ready_seq
         ReaderPort.open(g4, {chapter_id = "4", user = true, context = book})
@@ -1800,7 +1865,7 @@ local scenario = function()
         ReaderUI.doShowReader = real_do
         local back6 = assert(call(function(cb) app.reading:openChapter(book, "1", {}, cb) end, "guest chapter 1"))
         reader_open(function() ReaderPort.open(back6, {chapter_id = "1", user = true, context = book}) end, "reader again")
-        print("PASS reader: review r6 openings (native W/X archives and MD5s, nothing left requested, native first, suspend in the hand-over)")
+        print("PASS reader: review r6 openings (nothing left requested, native first, suspend in the hand-over)")
     end
 
     do
@@ -1955,146 +2020,6 @@ local scenario = function()
         end
         p12_test()
         print("PASS reader: review r8 shared lifecycle (hand-over suspend/resume, listener removal, one pause per broadcast)")
-    end
-
-    do
-        -- Review r8 P1-1: a Kovelia open passes ReaderUI:new its own non-nil after_open_callback, so a
-        -- synchronous re-entry during ReaderUI's init cannot lend another book's callback through the
-        -- shared prototype; a failed open leaves no callback behind either.
-        local function p11_test()
-            local p11_doc = require("docsettings")
-            local p11_src = assert(call(function(cb) app.reading:openChapter(book, "2", {}, cb) end, "r8 callback source"))
-            local p11_base = app:account().root .. "/files/r8-cb-" .. os.time() .. "-"
-            local p11_foreign_base = evidence .. "/r8-cb-w-" .. os.time() .. "-"
-            local p11_seq = 0
-            local function p11_account_path(tag, ext)
-                p11_seq = p11_seq + 1
-                local path = p11_base .. tag .. "-" .. p11_seq .. (ext or ".epub")
-                os.execute("rm -rf '" .. p11_doc:getSidecarDir(path) .. "'")
-                return path
-            end
-            local function p11_copy(tag)
-                local path = p11_account_path(tag, ".epub")
-                assert(os.execute("cp '" .. p11_src.path .. "' '" .. path .. "'"))
-                return path
-            end
-            local function p11_foreign(tag)
-                p11_seq = p11_seq + 1
-                local path = p11_foreign_base .. tag .. "-" .. p11_seq .. ".epub"
-                os.execute("rm -rf '" .. p11_doc:getSidecarDir(path) .. "'")
-                assert(Epub.build{path = path, title = tag, language = "zh-CN", source_url = "https://example.com/", book_id = tag,
-                    revision = "1", chapters = {{chapter_key = "1", title = tag, xhtml = string.rep("<p>" .. tag .. "正文。</p>", 40)}}})
-                return path
-            end
-            if ReaderUI.instance then ReaderUI.instance:onClose(); sleep(0.2) end
-            -- X has no callback: its post-ReaderReady callback opens W with callbackW.
-            do
-                local x1, w1 = p11_copy("x1"), p11_foreign("w1")
-                local cb = {}
-                local orig_handle = ReaderUI.handleEvent
-                ReaderUI.handleEvent = function(self, ev, ...)
-                    local r = orig_handle(self, ev, ...)
-                    if ev.handler == "onReaderReady" and self.document and self.document.file == x1 then
-                        table.insert(self.postReaderReadyCallback, function()
-                            ReaderUI:showReader(w1, nil, nil, nil, function(p11_ui)
-                                cb[#cb + 1] = p11_ui and p11_ui.document and p11_ui.document.file
-                            end)
-                        end)
-                    end
-                    return r
-                end
-                local seq = ready_seq
-                ReaderUI:showReader(x1)
-                wait_until(function() return ready_seq >= seq + 2 and current_file() == w1 end, 20, "X without callback opens W")
-                sleep(0.3)
-                ReaderUI.handleEvent = orig_handle
-                assert(#cb == 1 and cb[1] == w1, "callbackW ran once with W's document: " .. #cb .. " " .. tostring(cb[1]))
-                ReaderUI.instance:onClose()
-                sleep(0.2)
-                assert(rawget(ReaderUI, "after_open_callback") == nil, "no callback on the prototype after the first re-entry")
-            end
-            -- X and W both have callbacks: each runs once for its own document.
-            do
-                local x2, w2 = p11_copy("x2"), p11_foreign("w2")
-                local cb = {}
-                local orig_handle = ReaderUI.handleEvent
-                ReaderUI.handleEvent = function(self, ev, ...)
-                    local r = orig_handle(self, ev, ...)
-                    if ev.handler == "onReaderReady" and self.document and self.document.file == x2 then
-                        table.insert(self.postReaderReadyCallback, function()
-                            ReaderUI:showReader(w2, nil, nil, nil, function(p11_ui)
-                                cb[#cb + 1] = {who = "W", file = p11_ui and p11_ui.document and p11_ui.document.file}
-                            end)
-                        end)
-                    end
-                    return r
-                end
-                local seq = ready_seq
-                ReaderUI:showReader(x2, nil, nil, nil, function(p11_ui)
-                    cb[#cb + 1] = {who = "X", file = p11_ui and p11_ui.document and p11_ui.document.file}
-                end)
-                wait_until(function() return ready_seq >= seq + 2 and current_file() == w2 end, 20, "X and W both with callbacks")
-                sleep(0.3)
-                ReaderUI.handleEvent = orig_handle
-                local p11_seen = {}
-                for _, item in ipairs(cb) do
-                    p11_seen[item.who] = (p11_seen[item.who] or 0) + 1
-                    local expected_file = item.who == "X" and x2 or w2
-                    assert(item.file == expected_file, item.who .. " callback got its own document: " .. tostring(item.file))
-                end
-                assert(#cb == 2 and p11_seen.X == 1 and p11_seen.W == 1, "both callbacks once: " .. #cb)
-                ReaderUI.instance:onClose()
-                sleep(0.2)
-                assert(rawget(ReaderUI, "after_open_callback") == nil, "no callback on the prototype after the second re-entry")
-            end
-            -- A registered callback on a corrupt .epub fails at openDocument and never runs for the next book.
-            do
-                local DocumentRegistry = require("document/documentregistry")
-                local bad = p11_account_path("bad", ".epub")
-                local bf = assert(io.open(bad, "wb")); bf:write("this is not an epub archive"); bf:close()
-                local w3 = p11_foreign("w3")
-                local cb = {}
-                local attempts, registered = 0, false
-                local orig_open = DocumentRegistry.openDocument
-                DocumentRegistry.openDocument = function(dr, file, ...)
-                    if file == bad then attempts = attempts + 1 end
-                    return orig_open(dr, file, ...)
-                end
-                local orig_coro = ReaderUI.showReaderCoroutine
-                ReaderUI.showReaderCoroutine = function(rui, file, ...)
-                    if file == bad and rui.after_open_callback ~= nil then registered = true end
-                    return orig_coro(rui, file, ...)
-                end
-                -- CREngine accepts any .epub into a document object; MuPDF refuses the corrupt content
-                -- inside openDocument, so the host's openDocument failure branch is reached.
-                local prev_provider = G_reader_settings:readSetting("provider")
-                G_reader_settings:saveSetting("provider", {epub = "mupdf"})
-                local seq = ready_seq
-                ReaderUI:showReader(bad, nil, nil, nil, function(p11_ui)
-                    cb[#cb + 1] = p11_ui and p11_ui.document and p11_ui.document.file or "nil"
-                end)
-                wait_until(function() return attempts >= 1 end, 10, "corrupt open attempted")
-                sleep(0.5)
-                assert(registered and attempts == 1, "host registered the callback before openDocument failed")
-                assert(#cb == 0, "failed document's callback never ran")
-                if prev_provider then G_reader_settings:saveSetting("provider", prev_provider)
-                else G_reader_settings:delSetting("provider") end
-                ReaderUI:showReader(w3)
-                wait_until(function() return ready_seq >= seq + 1 and current_file() == w3 end, 20, "next book after the failed open")
-                sleep(0.3)
-                DocumentRegistry.openDocument = orig_open
-                ReaderUI.showReaderCoroutine = orig_coro
-                assert(#cb == 0, "next book does not run the failed document's callback")
-                ReaderUI.instance:onClose()
-                sleep(0.2)
-                assert(rawget(ReaderUI, "after_open_callback") == nil, "no callback on the prototype at the end")
-            end
-            local p11_back = assert(call(function(cb) app.reading:openChapter(book, "1", {}, cb) end, "r8 callback reader"))
-            reader_open(function() ReaderPort.open(p11_back, {chapter_id = "1", user = true, context = book}) end, "r8 callback reader")
-            assert(rawget(ReaderUI, "after_open_callback") == nil, "no callback left after a Kovelia open")
-        end
-        p11_test()
-        print("PASS reader: review r8 open callbacks (re-entry isolation with and without callbacks, failed open, no prototype leftover)")
     end
 
     do
