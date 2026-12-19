@@ -236,6 +236,8 @@ return function(t)
         local stmt = c:prepare("CREATE TRIGGER deny BEFORE DELETE ON publications BEGIN SELECT RAISE(ABORT, 'deny'); END")
         stmt:step(); stmt:close()
         assert(not lib:_retire(store, pub, "revision"))
+        assert(not lib:_retire(store, pub, "revision"))
+        t.eq(#lib.retire_retry, 1, "one retirement per publication")
         c:exec("DROP TRIGGER deny")
         for _, col in ipairs({"title", "seq"}) do
             c:exec("ALTER TABLE publications RENAME COLUMN " .. col .. " TO hidden")
@@ -277,15 +279,21 @@ return function(t)
             return SqlStore.new{root = root, methods = AccountDB.STORE_METHODS, generation_methods = AccountDB.GENERATION_METHODS,
                 open = function() return AccountDB.open(root .. "/account.sqlite3", {account_key = "acct", clock = function() return now end}) end}
         end
-        local store = open_store()
         local lib = Library.new{}
-        now = 9101; local r1 = assert(lib:commitPublication(store, meta("same"), staged("s1"), "sha-s1", 100))
-        now = 9102; assert(lib:commitPublication(store, meta("same"), staged("s2"), "sha-s2", 100))
-        os.remove(r1.path); lfs.mkdir(r1.path); write(r1.path .. "/busy", "x")
-        now = 9103; assert(lib:commitPublication(store, meta("same"), staged("s3"), "sha-s3", 100))
-        t.ok(lfs.attributes(r1.path, "mode") == "directory", "left for later")
-        os.remove(r1.path .. "/busy")
-        store:retire()
+        local function retire_store()
+            local store = open_store()
+            now = 9101; local r1 = assert(lib:commitPublication(store, meta("same"), staged("s1"), "sha-s1", 100))
+            now = 9102; assert(lib:commitPublication(store, meta("same"), staged("s2"), "sha-s2", 100))
+            os.remove(r1.path); lfs.mkdir(r1.path); write(r1.path .. "/busy", "x")
+            now = 9103; assert(lib:commitPublication(store, meta("same"), staged("s3"), "sha-s3", 100))
+            t.ok(lfs.attributes(r1.path, "mode") == "directory", "left for later")
+            os.remove(r1.path .. "/busy")
+            store:retire()
+            return r1
+        end
+        local r1 = retire_store()
+        collectgarbage("collect")
+        t.eq(lib.stores[root], nil, "retired stores can be collected")
         -- Signed out and in again: a new store instance of the same account.
         local again = open_store()
         now = 9104; assert(lib:commitPublication(again, meta("next"), staged("n1"), "sha-n1", 100))
@@ -364,6 +372,9 @@ return function(t)
                     sha256 = string.rep(img_sha, 64), media_type = "image/png", content_revision = "i", bytes = 4}} or {}}))
         end
         local old = commit("<p>旧</p>", "c", "d")
+        for _, path in ipairs(Library.filesOf(old)) do lib.leftover[path] = store.root end
+        lib:_maintain(store)
+        t.ok(not next(lib.leftover), "references settle leftover files and assets")
         -- A pack manifest lists the old files.
         local pinned = lib:pinFiles(Library.filesOf(old))
         local new = commit("<p>新</p>", "e", "f")

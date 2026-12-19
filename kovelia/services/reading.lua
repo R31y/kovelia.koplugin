@@ -228,7 +228,10 @@ function Reading:openChapter(book, chapter_id, opts, done)
     entry = {waiters = {done}, foreground = foreground}
     self.inflight[key] = entry
     local function finish(p, e)
-        if self.inflight[key] == entry then self.inflight[key] = nil end
+        if self.inflight[key] == entry then
+            self.inflight[key] = nil
+            if not p and self:valid(ctx) then self.library:evictPrefetch(ctx.store) end
+        end
         for _, w in ipairs(entry.waiters) do
             local ok, we = pcall(w, p, e, p and p.chapter_index[chapter_id])
             if not ok then io.stderr:write("kovelia: reading waiter failed: ", tostring(we), "\n") end

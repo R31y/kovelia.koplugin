@@ -257,6 +257,7 @@ function Download:_finish(run, state, err)
     self.late_restarts = 0
     job.state, job.error = state, err
     if not self:_save(run.ctx, job, err) then return end
+    if state == "failed" then self.library:evictPrefetch(run.ctx.store) end
     self:_later(0)
 end
 

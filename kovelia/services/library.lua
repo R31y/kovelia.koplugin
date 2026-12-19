@@ -31,7 +31,7 @@ function Library.new(opts)
     opts = opts or {}
     return setmetatable({lfs = filesystem(), is_protected = opts.is_protected or Library.hasSidecar,
         prefetch_budget = opts.prefetch_budget or Library.PREFETCH_BUDGET, active = opts.active, pins = {},
-        orphans = {}, leftover = {}, retire_retry = {}, stores = {}}, Library)
+        orphans = {}, leftover = {}, retire_retry = {}, stores = setmetatable({}, {__mode = "v"})}, Library)
 end
 
 local function fkey(book_key, chapter_id, profile_key) return book_key .. "\0" .. chapter_id .. "\0" .. profile_key end
@@ -151,8 +151,8 @@ function Library:_removeUnreferenced(store, paths)
         return false
     end
     for _, f in ipairs(fragments) do
-        paths[f.path] = nil
-        for _, a in ipairs(f.assets) do paths[a.path] = nil end
+        paths[f.path], self.leftover[f.path] = nil, nil
+        for _, a in ipairs(f.assets) do paths[a.path], self.leftover[a.path] = nil, nil end
     end
     for path in pairs(paths) do
         -- A pinned file goes when its last pin is released (unpinFiles checks it again then).
@@ -200,7 +200,6 @@ function Library:retireBeyond(store, job, count)
     if not pubs then return nil, e end
     for _, pub in ipairs(pubs) do
         if beyond(pub, scope) then
-            self:_cancelRetire(store, pub.pub_id)
             self:_retire(store, pub, "beyond", scope)
         end
     end
@@ -308,6 +307,7 @@ end
 -- its file). A retirement the database refused stays listed with its staleness condition so
 -- maintenance re-checks it before retrying.
 function Library:_retire(store, pub, kind, scope)
+    self:_cancelRetire(store, pub.pub_id)
     local ok, e
     if self.is_protected(pub.path) then
         ok, e = store:archivePublication(pub.pub_id)

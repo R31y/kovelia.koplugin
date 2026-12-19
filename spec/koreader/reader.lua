@@ -276,6 +276,21 @@ local scenario = function()
     count_store(app:account(), "account")
     local profile = assert(app.reading:profile(book))
 
+    do
+        local isolated = require("kovelia.services.application").new{data_dir = data_root .. "/placement",
+            source = app.source, bus = bus, cover_key = require("kovelia.core.infra.hash").sha256}
+        local store = isolated:account()
+        isolated.library.prefetch_budget = 1
+        local blocked = assert(io.open(store.root .. "/files", "w")); blocked:close()
+        local pub, e = call(function(cb) isolated.reading:openChapter(book, "1", {profile = profile}, cb) end, "blocked placement")
+        assert(not pub and e.code == "DISK_FULL" and not next(isolated.reading.inflight))
+        assert(#store:allFragments() == 0, "failed chapter collected after inflight release")
+        local job = assert(isolated.download:enqueue(book, {kind = "volume", chapter_ids = {"2"}, profile = profile}))
+        wait_until(function() return store:getJob(job.job_id).state == "failed" end, 20, "failed volume placement")
+        assert(not next(isolated.library.pins) and #store:allFragments() == 0, "failed volume collected after pins and active release")
+        isolated:close()
+    end
+
     -- E1 miss: nothing local; fetch, pack, open.
     local e1_miss = reader_open(function()
         app.reading:openChapter(book, "1", {}, function(pub, err)
@@ -1075,13 +1090,13 @@ local scenario = function()
             return n
         end
         do
-            local settled = dwell_in("2", function()
+            local old_settled = dwell_in("2", function()
                 on_db([[CREATE TRIGGER kvl_old BEFORE INSERT ON sync_outbox
                     WHEN NEW.payload LIKE '%"chapter_id":"2"%' BEGIN SELECT RAISE(ABORT, 'old intent'); END]])
             end)
             ReaderUI.instance.rolling:onGotoViewRel(1)
             ReaderUI.instance:onClose()
-            wait_until(function() return settled() ~= nil end, 20, "old chapter refused")
+            wait_until(function() return old_settled() ~= nil end, 20, "old chapter refused")
             local deferred = p._deferred_map[book.ref.key]
             assert(deferred and deferred.chapter.intent_only, "only X's intent is outstanding")
             local puts = history_puts()
@@ -1482,7 +1497,7 @@ local scenario = function()
             for _, mode in ipairs({"nil", "throw"}) do
                 local fresh = x.path .. mode .. ".epub"
                 assert(os.execute("cp '" .. x.path .. "' '" .. fresh .. "'"))
-                local partial, reads = util.partialMD5, 0
+                local read_md5, reads = util.partialMD5, 0
                 util.partialMD5 = function(file, ...)
                     if file == fresh then
                         reads = reads + 1
@@ -1491,15 +1506,15 @@ local scenario = function()
                             return nil
                         end
                     end
-                    return partial(file, ...)
+                    return read_md5(file, ...)
                 end
                 ReaderUI:showReader(fresh)
                 assert(reads == 1, "no duplicate MD5 lookup or archive prompt: " .. mode)
                 wait_until(function() return current_file() == fresh end, 5, "MD5 failure: " .. mode)
-                util.partialMD5 = partial
+                util.partialMD5 = read_md5
                 ReaderUI.instance:onClose()
                 sleep(0.2)
-                assert(reads >= 2 and saved_md5(fresh) == partial(fresh), "reader retried the MD5")
+                assert(reads >= 2 and saved_md5(fresh) == read_md5(fresh), "reader retried the MD5")
                 assert(slurp(arc) == x_body and slurp(arc .. ".old") == "backup", "archive and backup untouched")
                 os.remove(fresh)
                 forget_sidecar(fresh)
@@ -1509,14 +1524,14 @@ local scenario = function()
         local w = new_foreign("w6")
         local seq = ready_seq
         local callbacks = {}
-        local function bookmark(ui)
-            callbacks[#callbacks + 1] = ui.document.file
-            ui.rolling:onGotoPercent(0.5)
+        local function bookmark(target_ui)
+            callbacks[#callbacks + 1] = target_ui.document.file
+            target_ui.rolling:onGotoPercent(0.5)
         end
         ReaderUI:showReader(w, nil, nil, nil, bookmark)
-        require("apps/filemanager/filemanager"):openFile(x.path, nil, nil, nil, function(ui)
-            assert(ui.document.file == x.path, "X owns the bookmark callback")
-            bookmark(ui)
+        require("apps/filemanager/filemanager"):openFile(x.path, nil, nil, nil, function(target_ui)
+            assert(target_ui.document.file == x.path, "X owns the bookmark callback")
+            bookmark(target_ui)
         end)
         wait_until(function() return ready_seq >= seq + 2 and current_file() == x.path end, 20, "W then X")
         sleep(0.3)
@@ -1840,9 +1855,9 @@ local scenario = function()
         assert(retried, "the retried book")
         do
             local attach, claimed = p.attach
-            p.attach = function(port, ...)
-                local result = attach(port, ...)
-                claimed = port._claimed_pending
+            p.attach = function(attached, ...)
+                local result = attach(attached, ...)
+                claimed = attached._claimed_pending
                 ReaderPort.voidOpens()
                 return result
             end
