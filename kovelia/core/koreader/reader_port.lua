@@ -334,6 +334,7 @@ function ReaderPort:_cancel()
     for _, name in ipairs({"capture_timer", "stall_timer", "chapter_timer"}) do
         if self[name] then self.unschedule(self[name]); self[name] = nil end
     end
+    self.chapter_req = nil
 end
 
 -- KOReader's table of contents matches the publication when it has one entry per chapter with the
@@ -428,18 +429,33 @@ end
 -- backwards). A requested open counts as entering the chapter.
 function ReaderPort:_applyPending(ui, pending)
     if not pending or not wanted(pending) then return end
+    local gen, pub, doc = self.generation, self.publication, ui and ui.document
+    local cap = self.capture_timer
     if pending.at_end and ui.rolling then
-        self:_gotoChapterEnd(pending.chapter_id, ui)
+        self:_gotoChapterEnd(pending.chapter_id, ui, false)
     elseif pending.chapter_id then
-        self:gotoChapter(pending.chapter_id, ui)
+        self:gotoChapter(pending.chapter_id, ui, false)
     elseif pending.at_start and ui.rolling then
         ui.rolling:onGotoPercent(0)
     end
-    if pending.user then
-        local xp = self:_xpointer(ui)
-        local index = xp and self:_chapterIndex(ui, xp)
-        if index then self:_armChapter(ui, index) end
+    -- onGotoXPointer/onGotoPage/onGotoPercent dispatch PageUpdate/PosUpdate synchronously: a handler may
+    -- revoke this request or replace the reader before the jump returns.
+    if not wanted(pending) or self.generation ~= gen or self.publication ~= pub or self.ui ~= ui
+        or not ui.document or ui.document ~= doc then
+        if self.chapter_timer and self.chapter_req == pending then
+            self.unschedule(self.chapter_timer)
+            self.chapter_timer, self.chapter_req = nil, nil
+        end
+        if self.capture_timer and self.capture_timer ~= cap then
+            self.unschedule(self.capture_timer)
+            self.capture_timer = nil
+        end
+        return
     end
+    local xp = self:_xpointer(ui)
+    local index = xp and self:_chapterIndex(ui, xp)
+    if index and index ~= self.current_index then self.current_index = index end
+    if pending.user and index then self:_armChapter(ui, index, pending) end
 end
 
 function ReaderPort:onPendingTarget()
@@ -451,8 +467,9 @@ function ReaderPort:onPendingTarget()
     self:_applyPending(self.ui, pending)
 end
 
--- Jump within the open publication; false when the chapter is not in it.
-function ReaderPort:gotoChapter(chapter_id, ui)
+-- Jump within the open publication; false when the chapter is not in it. `arm == false` leaves
+-- updating the current chapter and arming the chapter timer to the caller.
+function ReaderPort:gotoChapter(chapter_id, ui, arm)
     ui = ui or self.ui
     local pub = self.publication
     local index = pub and pub.chapter_index and pub.chapter_index[chapter_id]
@@ -464,7 +481,7 @@ function ReaderPort:gotoChapter(chapter_id, ui)
     ui.rolling:onGotoXPointer(item.xpointer)
     -- The next jump counts from here at once (a second tap must not use the chapter before this one);
     -- entering the chapter is a reading event like any other chapter change.
-    if self.ready and index ~= self.current_index then
+    if arm ~= false and self.ready and index ~= self.current_index then
         self.current_index = index
         self:_armChapter(ui, index)
     end
@@ -472,7 +489,7 @@ function ReaderPort:gotoChapter(chapter_id, ui)
 end
 
 -- The last page of a chapter (the end of the file for its last or only chapter).
-function ReaderPort:_gotoChapterEnd(chapter_id, ui)
+function ReaderPort:_gotoChapterEnd(chapter_id, ui, arm)
     local pub = self.publication
     local index = chapter_id and pub.chapter_index and pub.chapter_index[chapter_id]
     local toc = index and index < #pub.chapters and self:_toc(ui)
@@ -481,9 +498,18 @@ function ReaderPort:_gotoChapterEnd(chapter_id, ui)
     if next_item and next_item.xpointer and doc and type(doc.getPageFromXPointer) == "function"
         and type(ui.rolling.onGotoPage) == "function" then
         local page = doc:getPageFromXPointer(next_item.xpointer)
-        if page and page > 1 then return ui.rolling:onGotoPage(page - 1) end
+        if page and page > 1 then ui.rolling:onGotoPage(page - 1) else ui.rolling:onGotoPercent(100) end
+    else
+        ui.rolling:onGotoPercent(100)
     end
-    ui.rolling:onGotoPercent(100)
+    if arm ~= false and self.ready then
+        local xp = self:_xpointer(ui)
+        local at = xp and self:_chapterIndex(ui, xp)
+        if at and at ~= self.current_index then
+            self.current_index = at
+            self:_armChapter(ui, at)
+        end
+    end
 end
 
 -- Chapter id `step` chapters away inside the open publication, or nil at its edge.
@@ -632,16 +658,20 @@ function ReaderPort:_armStall()
     self.schedule(math.max(0.5, due - self.clock()), self.stall_timer)
 end
 
-function ReaderPort:_armChapter(ui, index)
+function ReaderPort:_armChapter(ui, index, req)
     if self.chapter_timer then self.unschedule(self.chapter_timer) end
     local gen = self.generation
-    self.chapter_timer = function()
-        self.chapter_timer = nil
+    local timer
+    timer = function()
+        if self.chapter_timer ~= timer then return end
+        self.chapter_timer, self.chapter_req = nil, nil
         if gen ~= self.generation or self.suspended then return end
+        if req and not wanted(req) then return end
         local xp = self:_xpointer(ui)
         if xp and self:_chapterIndex(ui, xp) == index then self:_write("chapter", true) end
     end
-    self.schedule(self.chapter_dwell, self.chapter_timer)
+    self.chapter_timer, self.chapter_req = timer, req
+    self.schedule(self.chapter_dwell, timer)
 end
 
 -- PageUpdate / PosUpdate: no write; the position is compared once the event chain has settled.

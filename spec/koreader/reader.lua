@@ -2357,6 +2357,95 @@ local scenario = function()
             ReaderUI.instance:onClose()
             sleep(0.2)
         end
+
+        do
+            -- Review r8 P1-3: a synchronous PageUpdate/PosUpdate handler revoking the pending target
+            -- during the real onGotoXPointer jump must leave no chapter timer and no later chapter
+            -- checkpoint, outbox row or site PUT; an unreverted jump still schedules one chapter intent.
+            local function p13_test()
+                local p13_puts = function()
+                    local n = 0
+                    for _, ent in ipairs(server_log()) do
+                        if ent.method == "PUT" and ent.path:find("^/api/user/read%-history/hameln/100") then n = n + 1 end
+                    end
+                    return n
+                end
+                local p13_chapters = {}
+                local p13_real_record = app.sync.recordReading
+                app.sync.recordReading = function(sync, ref, chapter, position, title, opts)
+                    if opts and opts.intent and chapter then p13_chapters[chapter] = (p13_chapters[chapter] or 0) + 1 end
+                    return p13_real_record(sync, ref, chapter, position, title, opts)
+                end
+                local p13_orig_handle = ReaderUI.handleEvent
+                local p13_armed, p13_fired, p13_in_jump = false, false, false
+                local p13_RR = require("apps/reader/modules/readerrolling")
+                local p13_orig_goto = p13_RR.onGotoXPointer
+                p13_RR.onGotoXPointer = function(rolling, xp, ...)
+                    p13_in_jump = true
+                    local r = p13_orig_goto(rolling, xp, ...)
+                    p13_in_jump = false
+                    return r
+                end
+                ReaderUI.handleEvent = function(self, ev, ...)
+                    local r = p13_orig_handle(self, ev, ...)
+                    if p13_armed and not p13_fired and p13_in_jump
+                        and (ev.handler == "onPageUpdate" or ev.handler == "onPosUpdate") then
+                        p13_fired = true
+                        ReaderPort.voidOpens()
+                    end
+                    return r
+                end
+                -- Attach path: the jump runs in the post-ReaderReady baseline; its first PageUpdate revokes it.
+                p13_chapters, p13_armed, p13_fired = {}, true, false
+                local outbox_before, puts_before = #app:account():listOutbox(), p13_puts()
+                reader_open(function() ReaderPort.open(retried, {chapter_id = "5", user = true, context = book}) end,
+                    "r8 revoked jump while attaching")
+                p13_armed = false
+                assert(p13_fired, "a real PageUpdate happened during the attach jump")
+                assert(p:position() and p:position().chapter_id == "5", "the jump had reached chapter 5 before revocation")
+                assert(not p.chapter_timer, "no chapter timer after the revoked attach jump")
+                sleep(ReaderPort.CHAPTER_DWELL + 0.6)
+                assert(not p13_chapters["5"], "no chapter checkpoint for the revoked attach jump")
+                assert(#app:account():listOutbox() == outbox_before and p13_puts() == puts_before,
+                    "no outbox row or site PUT for the revoked attach jump")
+                ReaderUI.instance:onClose()
+                sleep(0.2)
+                -- Already open: open a base position without an intent, then jump to 5 and revoke in PageUpdate.
+                reader_open(function() ReaderPort.open(retried, {chapter_id = "3", user = false, context = book}) end, "r8 jump base")
+                wait_until(function() local pos = p:position(); return pos and pos.chapter_id == "3" end, 10, "r8 base at 3")
+                sleep(0.3)
+                assert(not p.chapter_timer, "the base open armed no chapter timer")
+                p13_chapters, p13_armed, p13_fired = {}, true, false
+                outbox_before, puts_before = #app:account():listOutbox(), p13_puts()
+                ReaderPort.open(retried, {chapter_id = "5", user = true, context = book})
+                wait_until(function() return p13_fired end, 5, "r8 revoked pending jump")
+                p13_armed = false
+                assert(p:position().chapter_id == "5", "the pending jump reached chapter 5 before revocation")
+                assert(not p.chapter_timer, "no chapter timer after the revoked onPendingTarget jump")
+                sleep(ReaderPort.CHAPTER_DWELL + 0.6)
+                assert(not p13_chapters["5"], "no chapter checkpoint after the revoked onPendingTarget jump")
+                assert(#app:account():listOutbox() == outbox_before and p13_puts() == puts_before,
+                    "no outbox row or site PUT after the revoked onPendingTarget jump")
+                ReaderUI.instance:onClose()
+                sleep(0.2)
+                -- A normal unreverted pending jump schedules exactly one chapter intent.
+                reader_open(function() ReaderPort.open(retried, {chapter_id = "3", user = false, context = book}) end, "r8 normal base")
+                wait_until(function() local pos = p:position(); return pos and pos.chapter_id == "3" end, 10, "r8 normal base at 3")
+                sleep(0.3)
+                p13_chapters = {}
+                ReaderPort.open(retried, {chapter_id = "5", user = true, context = book})
+                wait_until(function() return p.chapter_timer ~= nil and p:position().chapter_id == "5" end, 5, "r8 normal pending jump")
+                sleep(ReaderPort.CHAPTER_DWELL + 0.6)
+                assert(p13_chapters["5"] == 1, "one chapter intent for the normal jump: " .. tostring(p13_chapters["5"]))
+                ReaderUI.instance:onClose()
+                sleep(0.2)
+                ReaderUI.handleEvent = p13_orig_handle
+                p13_RR.onGotoXPointer = p13_orig_goto
+                app.sync.recordReading = p13_real_record
+            end
+            p13_test()
+            print("PASS reader: review r8 jump reentry (revoked jump arms no intent; normal jump arms one)")
+        end
         reader_open(function() ReaderPort.open(retried, {chapter_id = "3", user = true, context = book}) end, "retried book")
         wait_until(function() return p:position() and p:position().chapter_id == "3" end, 10, "at 3")
         local retried_ui = ReaderUI.instance
