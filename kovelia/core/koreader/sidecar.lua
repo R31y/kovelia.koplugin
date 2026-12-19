@@ -54,13 +54,7 @@ function Sidecar.isProtected(path)
     return not ok or result
 end
 
-local function prepare(path)
-    -- Hash-location listings index doc_props directly, while writing doc_props before first open
-    -- clears document.is_new and skips KOReader's first-open pagemap and stylesheet setup.
-    local reader_settings = rawget(_G, "G_reader_settings")
-    if reader_settings and reader_settings:readSetting("document_metadata_folder", "doc") == "hash" then
-        return
-    end
+local function prepare(path, meta)
     local file = DocSettings:findSidecarFile(path)
     local primary, other
     visit_candidates(path, function(candidate)
@@ -69,15 +63,22 @@ local function prepare(path)
         if candidate == file then primary = data else other = true end
     end)
     if file and not primary then primary = assert(read_candidate(file), "unreadable existing sidecar") end
-    if primary and primary.partial_md5_checksum then return end
+    if primary and primary.partial_md5_checksum and primary.doc_props then return end
     if not primary and other then error("non-primary sidecar candidate exists") end
     local settings = DocSettings:open(path)
-    settings:saveSetting("partial_md5_checksum", assert(util.partialMD5(path)))
+    if settings:hasNot("partial_md5_checksum") then
+        settings:saveSetting("partial_md5_checksum", assert(util.partialMD5(path)))
+    end
+    -- The hash metadata viewer indexes doc_props even before a book has been opened.
+    if settings:hasNot("doc_props") then
+        settings:saveSetting("doc_props", {title = meta.title or "", authors = meta.author or "", language = meta.language or "und"})
+        settings:saveSetting("kovelia_placeholder", true)
+    end
     assert(settings:flush(), "could not flush sidecar")
 end
 
-function Sidecar.prepare(path)
-    local ok, err = pcall(prepare, path)
+function Sidecar.prepare(path, meta)
+    local ok, err = pcall(prepare, path, meta)
     BookList.resetBookInfoCache(path)
     if not ok then require("logger").warn("Kovelia: cannot prepare sidecar", path, err) end
 end

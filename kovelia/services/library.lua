@@ -368,7 +368,7 @@ function Library:commitPublication(store, meta, staged, sha256, bytes)
     if hold and hold.store == store then
         hold.max_slice = math.max(hold.max_slice, slice_number(meta, hold.scope) or 0)
     end
-    if self.sidecar then self.sidecar.prepare(path) end
+    if self.sidecar then self.sidecar.prepare(path, meta) end
     -- A re-committed publication is now current again: cancel any stale queued retirement for it.
     self:_cancelRetire(store, pub_id)
     self.leftover[path] = nil
