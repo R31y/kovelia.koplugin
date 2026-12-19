@@ -229,6 +229,47 @@ return function(t)
         t.eq(#lib.retire_retry, 0, "nothing left to retry")
     end)
 
+    t.test("Library: getPublication and listPublications errors retain retirement responsibility", function()
+        local store, lib = account(), Library.new{}
+        local pub = assert(lib:commitPublication(store, meta("read"), staged("read"), "sha-read", 10))
+        local c = require("lua-ljsqlite3/init").open(store.root .. "/account.sqlite3")
+        local stmt = c:prepare("CREATE TRIGGER deny BEFORE DELETE ON publications BEGIN SELECT RAISE(ABORT, 'deny'); END")
+        stmt:step(); stmt:close()
+        assert(not lib:_retire(store, pub, "revision"))
+        c:exec("DROP TRIGGER deny")
+        for _, col in ipairs({"title", "seq"}) do
+            c:exec("ALTER TABLE publications RENAME COLUMN " .. col .. " TO hidden")
+            local stale, e = lib:_stillStale(store, lib.retire_retry[1])
+            lib:_maintain(store)
+            c:exec("ALTER TABLE publications RENAME COLUMN hidden TO " .. col)
+            t.ok(e and stale == nil and #lib.retire_retry == 1, "unverified after missing " .. col)
+            t.ok(exists(pub.path) and store:getPublication(pub.pub_id), "no destructive retry")
+        end
+        lib:_maintain(store)
+        t.eq(#lib.retire_retry, 0)
+        t.ok(exists(pub.path) and store:getPublication(pub.pub_id))
+        c:close()
+    end)
+
+    t.test("Library: a second slice restored with different content retains both revisions", function()
+        local store, lib = account(), Library.new{}
+        local m = meta("vol#2")
+        local job = {book_key = m.book_key, spec = {kind = m.kind, family_key = "vol", profile = {key = "p1"}, chapter_ids = {"1", "2"}}}
+        local a = assert(lib:commitPublication(store, m, staged("a"), "sha-a", 10))
+        local c = require("lua-ljsqlite3/init").open(store.root .. "/account.sqlite3")
+        local stmt = c:prepare("CREATE TRIGGER deny BEFORE DELETE ON publications BEGIN SELECT RAISE(ABORT, 'deny'); END")
+        stmt:step(); stmt:close()
+        assert(lib:commitPublication(store, meta("vol#1"), staged("one"), "sha-one", 10))
+        assert(lib:retireBeyond(store, job, 1))
+        t.eq(#lib.retire_retry, 1)
+        local b = assert(lib:commitPublication(store, m, staged("b"), "sha-b", 10))
+        assert(lib:retireBeyond(store, job, 2))
+        c:exec("DROP TRIGGER deny"); c:close()
+        lib:_maintain(store)
+        t.eq(#lib.retire_retry, 0)
+        t.ok(exists(a.path) and exists(b.path) and store:getPublication(a.pub_id) and store:getPublication(b.pub_id), "A and B stay")
+    end)
+
     t.test("Library: a removal that failed is retried by a later instance of the same account's store", function()
         local root = tmp .. "/acc-same"
         mkdirs(root)

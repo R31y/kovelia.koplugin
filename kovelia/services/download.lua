@@ -335,7 +335,7 @@ function Download:_run(run, book)
             n = n + 1
             local slice = slices[n]
             if not slice then
-                if not next(job.progress.failed) then self:_retireBeyond(ctx, job, #slices) end
+                if not next(job.progress.failed) then self.library:retireBeyond(ctx.store, job, #slices) end
                 return self:_finish(run, next(job.progress.failed) and "partial" or "done")
             end
             local list = {}
@@ -379,27 +379,6 @@ function Download:_run(run, book)
         end)
     end
     next_chapter()
-end
-
--- After a run that fetched every chapter: books of this job's family (same kind, family, profile)
--- numbered beyond the ones it produced are retired (an earlier run packed more of them around a failed
--- chapter). Earlier revisions of the books it produced follow the library's revision rule.
--- Only a book whose every chapter this run fetched: one holding a chapter outside the run (a newer job
--- of the family with more chapters) stays.
-function Download:_retireBeyond(ctx, job, count)
-    local prefix = job.spec.family_key .. "#"
-    local covered = {}
-    for _, id in ipairs(job.spec.chapter_ids or {}) do covered[id] = true end
-    local function is_beyond(_, pub)
-        local rest = pub.kind == job.spec.kind and pub.family_key:sub(1, #prefix) == prefix and pub.family_key:sub(#prefix + 1)
-        local n = rest and rest:match("^%d+$") and tonumber(rest)
-        if not (n and n > count) then return false end
-        for _, c in ipairs(pub.chapters or {}) do if not covered[c.chapter_id] then return false end end
-        return true
-    end
-    for _, pub in ipairs(ctx.store:listPublications(job.book_key, job.spec.profile.key) or {}) do
-        if is_beyond(ctx.store, pub) then self.library:_retire(ctx.store, pub, "beyond", is_beyond) end
-    end
 end
 
 -- Suspend: nothing runs and no timer stays armed; retry times stay with the jobs (resume decides anew).

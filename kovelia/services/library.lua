@@ -172,24 +172,55 @@ function Library:_cancelRetire(store, pub_id)
     self.retire_retry = kept
 end
 
--- Re-checks whether a previously failed retirement is still stale before executing it. A
--- publication re-committed in the meantime has a newer created_at/family position and stays alive.
+local function slice_number(pub, scope)
+    if pub.book_key ~= scope.book_key or pub.profile_key ~= scope.profile_key or pub.kind ~= scope.kind then return end
+    local family, n = pub.family_key:match("^(.*)#(%d+)$")
+    if family == scope.family then return tonumber(n) end
+end
+
+local function beyond(pub, scope)
+    local n = slice_number(pub, scope)
+    if not n or n <= scope.count then return false end
+    for _, c in ipairs(pub.chapters) do if not scope.covered[c.chapter_id] then return false end end
+    return true
+end
+
+-- A completed run supersedes earlier coverage decisions, including pending removals.
+function Library:retireBeyond(store, job, count)
+    local spec = job.spec
+    local scope = {book_key = job.book_key, profile_key = spec.profile.key, kind = spec.kind,
+        family = spec.family_key, count = count, covered = {}}
+    for _, id in ipairs(spec.chapter_ids) do scope.covered[id] = true end
+    for _, item in ipairs(self.retire_retry) do
+        if item.account == acct_key(store) and item.kind == "beyond" and slice_number(item.pub, scope) then
+            item.scope = scope
+        end
+    end
+    local pubs, e = store:listPublications(scope.book_key, scope.profile_key)
+    if not pubs then return nil, e end
+    for _, pub in ipairs(pubs) do
+        if beyond(pub, scope) then
+            self:_cancelRetire(store, pub.pub_id)
+            self:_retire(store, pub, "beyond", scope)
+        end
+    end
+    return true
+end
+
+-- nil means the candidate could not be verified and must be retained for retry.
 function Library:_stillStale(store, item)
-    local cur = store:getPublication(item.pub.pub_id)
+    local cur, e = store:getPublication(item.pub.pub_id)
+    if e then return nil, e end
     if not cur or cur.archived then return false end
-    if item.kind == "revision" then
-        local fam = {}
-        for _, p in ipairs(store:listPublications(cur.book_key, cur.profile_key) or {}) do
-            if p.kind == cur.kind and p.family_key == cur.family_key and not p.archived then
-                fam[#fam + 1] = p
-            end
+    if item.kind == "beyond" then return beyond(cur, item.scope) end
+    local pubs, err = store:listPublications(cur.book_key, cur.profile_key)
+    if not pubs then return nil, err end
+    local rank = 0
+    for _, p in ipairs(pubs) do
+        if p.kind == cur.kind and p.family_key == cur.family_key and not p.archived then
+            rank = rank + 1
+            if p.pub_id == cur.pub_id then return rank > Library.KEEP_REVISIONS end
         end
-        for i = 1, math.min(Library.KEEP_REVISIONS, #fam) do
-            if fam[i].pub_id == cur.pub_id then return false end
-        end
-        return true
-    elseif item.kind == "beyond" then
-        return item.still_beyond and item.still_beyond(store, cur) or false
     end
     return false
 end
@@ -203,8 +234,11 @@ function Library:_maintain(store)
     self.retire_retry = {}
     for _, item in ipairs(retry) do
         if item.account == akey then
-            if self:_stillStale(store, item) then
-                self:_retire(store, item.pub, item.kind, item.still_beyond)
+            local stale = self:_stillStale(store, item)
+            if stale == nil then
+                self.retire_retry[#self.retire_retry + 1] = item
+            elseif stale then
+                self:_retire(store, item.pub, item.kind, item.scope)
             end
         else
             self.retire_retry[#self.retire_retry + 1] = item
@@ -273,7 +307,7 @@ end
 -- The record goes first: a failed removal leaves file and record as they were (never a record without
 -- its file). A retirement the database refused stays listed with its staleness condition so
 -- maintenance re-checks it before retrying.
-function Library:_retire(store, pub, kind, still_beyond)
+function Library:_retire(store, pub, kind, scope)
     local ok, e
     if self.is_protected(pub.path) then
         ok, e = store:archivePublication(pub.pub_id)
@@ -283,7 +317,7 @@ function Library:_retire(store, pub, kind, still_beyond)
     end
     if not ok then
         self.retire_retry[#self.retire_retry + 1] = {account = acct_key(store), pub = pub,
-            kind = kind or "revision", still_beyond = still_beyond}
+            kind = kind or "revision", scope = scope}
     end
     return ok, e
 end
