@@ -523,6 +523,52 @@ local scenario = function()
     wait_until(function() return app:account():getJob(pj.job_id).state == "done" end, 60, "same job again")
     results.downloads = {budget_files = 3, oversize_files = 2, partial = "split around the failed chapter, retry of 1 chapter"}
 
+    do
+        -- Review r8 P1-5: a restored slice keeps its old revision even after the delete fault clears
+        -- before the new run commits slice 1; real Download:_run -> Reading:pack -> commitPublication.
+        local SQ3 = require("lua-ljsqlite3/init")
+        local function on_db(sql)
+            local c = SQ3.open(app:account().root .. "/account.sqlite3")
+            local stmt = c:prepare(sql); stmt:step(); stmt:close(); c:close()
+        end
+        local saved = app.download.limits
+        local two = {max_chapters = 2, max_xhtml_bytes = 64 * 1024 * 1024, max_asset_bytes = 64 * 1024 * 1024}
+        local one = {max_chapters = 3, max_xhtml_bytes = 64 * 1024 * 1024, max_asset_bytes = 64 * 1024 * 1024}
+        app.download.limits = two
+        local r8a = assert(app.download:enqueue(book, {kind = "range", title = "恢复二册", chapter_ids = {"1", "2", "3"}, family_key = "r8vol"}))
+        wait_until(function() return app:account():getJob(r8a.job_id).state == "done" end, 60, "r8 two slices")
+        local old
+        for _, pub in ipairs(app:account():listPublications(book.ref.key, profile.key)) do
+            if pub.family_key == "r8vol#2" then old = pub end
+        end
+        assert(old and #old.chapters == 1 and old.chapters[1].chapter_id == "3", "second slice is chapter 3")
+        on_db("CREATE TRIGGER kvl_r8_keep BEFORE DELETE ON publications WHEN OLD.pub_id = '" .. old.pub_id
+            .. "' BEGIN SELECT RAISE(ABORT, 'test: keep A'); END")
+        app.download.limits = one
+        local r8b = assert(app.download:enqueue(book, {kind = "range", title = "恢复一册", chapter_ids = {"1", "2", "3"}, family_key = "r8vol"}))
+        wait_until(function() return app:account():getJob(r8b.job_id).state == "done" end, 60, "r8 one slice")
+        local waiting = false
+        for _, item in ipairs(app.library.retire_retry) do
+            if item.kind == "beyond" and item.pub.pub_id == old.pub_id then waiting = true end
+        end
+        assert(app:account():getPublication(old.pub_id) and waiting, "A's retirement waits after the blocked run")
+        on_db("DROP TRIGGER kvl_r8_keep")
+        app.download.limits = two
+        local r8c = assert(app.download:enqueue(book, {kind = "range", title = "恢复二册新", chapter_ids = {"1", "2", "3", "4"}, family_key = "r8vol"}))
+        wait_until(function() return app:account():getJob(r8c.job_id).state == "done" end, 60, "r8 two slices again")
+        app.download.limits = saved
+        local kept_a, newer_b = false, nil
+        for _, pub in ipairs(app:account():listPublications(book.ref.key, profile.key)) do
+            if pub.pub_id == old.pub_id and not pub.archived then kept_a = true end
+            if pub.family_key == "r8vol#2" and pub.pub_id ~= old.pub_id then newer_b = pub end
+        end
+        assert(kept_a and lfs.attributes(old.path, "mode") == "file", "A stays readable with its file")
+        assert(newer_b and #newer_b.chapters == 2 and lfs.attributes(newer_b.path, "mode") == "file", "B is the new second slice")
+        for _, item in ipairs(app.library.retire_retry) do
+            assert(not (item.kind == "beyond" and item.pub.pub_id == old.pub_id), "A's old beyond responsibility is settled")
+        end
+    end
+
     -- Review r2: production paths of the dialogs, wenku coverage, download lifecycle and sign-in.
     local Language = require("kovelia.domain.language")
     local Download = require("kovelia.services.download")

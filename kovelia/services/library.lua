@@ -31,7 +31,7 @@ function Library.new(opts)
     opts = opts or {}
     return setmetatable({lfs = filesystem(), is_protected = opts.is_protected or Library.hasSidecar,
         prefetch_budget = opts.prefetch_budget or Library.PREFETCH_BUDGET, active = opts.active, pins = {},
-        orphans = {}, leftover = {}, retire_retry = {}, stores = setmetatable({}, {__mode = "v"})}, Library)
+        orphans = {}, leftover = {}, retire_retry = {}, suspended = {}, stores = setmetatable({}, {__mode = "v"})}, Library)
 end
 
 local function fkey(book_key, chapter_id, profile_key) return book_key .. "\0" .. chapter_id .. "\0" .. profile_key end
@@ -185,6 +185,44 @@ local function beyond(pub, scope)
     return true
 end
 
+local function beyondKey(account, scope)
+    return table.concat({account, scope.book_key, scope.kind, scope.profile_key, scope.family}, "\0")
+end
+
+-- While a download run commits slices of one family, pending `beyond` retirements of exactly that
+-- family wait: the scope they were judged under comes from an earlier complete run and may no longer
+-- hold once the run's slice count is known. Other families, profiles, kinds and accounts keep going.
+function Library:suspendBeyond(store, job)
+    local spec = job.spec
+    local scope = {book_key = job.book_key, kind = spec.kind, profile_key = spec.profile.key, family = spec.family_key}
+    local account = acct_key(store)
+    local key = beyondKey(account, scope)
+    self.suspended[key] = (self.suspended[key] or 0) + 1
+    self.stores[account] = store
+    return {store = store, scope = scope, key = key, slices = {}}
+end
+
+function Library:committedSlice(hold, n)
+    hold.slices[#hold.slices + 1] = n
+end
+
+-- complete: the run already replaced the family's scope with retireBeyond. Otherwise the slices this
+-- run committed appeared again and their old `beyond` responsibility falls back to the revision rule.
+function Library:releaseBeyond(hold, complete)
+    local left = (self.suspended[hold.key] or 1) - 1
+    self.suspended[hold.key] = left > 0 and left or nil
+    if complete or #hold.slices == 0 then return end
+    local max_slice = 0
+    for _, n in ipairs(hold.slices) do if n > max_slice then max_slice = n end end
+    local account = acct_key(hold.store)
+    local kept = {}
+    for _, item in ipairs(self.retire_retry) do
+        local stale_slice = item.kind == "beyond" and item.account == account and slice_number(item.pub, hold.scope)
+        if not (stale_slice and stale_slice <= max_slice) then kept[#kept + 1] = item end
+    end
+    self.retire_retry = kept
+end
+
 -- A completed run supersedes earlier coverage decisions, including pending removals.
 function Library:retireBeyond(store, job, count)
     local spec = job.spec
@@ -233,11 +271,15 @@ function Library:_maintain(store)
     self.retire_retry = {}
     for _, item in ipairs(retry) do
         if item.account == akey then
-            local stale = self:_stillStale(store, item)
-            if stale == nil then
+            if item.kind == "beyond" and self.suspended[beyondKey(akey, item.scope)] then
                 self.retire_retry[#self.retire_retry + 1] = item
-            elseif stale then
-                self:_retire(store, item.pub, item.kind, item.scope)
+            else
+                local stale = self:_stillStale(store, item)
+                if stale == nil then
+                    self.retire_retry[#self.retire_retry + 1] = item
+                elseif stale then
+                    self:_retire(store, item.pub, item.kind, item.scope)
+                end
             end
         else
             self.retire_retry[#self.retire_retry + 1] = item

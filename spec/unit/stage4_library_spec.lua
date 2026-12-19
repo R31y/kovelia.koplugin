@@ -272,6 +272,143 @@ return function(t)
         t.ok(exists(a.path) and exists(b.path) and store:getPublication(a.pub_id) and store:getPublication(b.pub_id), "A and B stay")
     end)
 
+    t.test("Library: a family hold keeps restored revisions until the run's slice count is applied", function()
+        local store, lib = account(), Library.new{}
+        local SQ3 = require("lua-ljsqlite3/init")
+        local function on_db(sql)
+            local c = SQ3.open(store.root .. "/account.sqlite3")
+            local stmt = c:prepare(sql); stmt:step(); stmt:close(); c:close()
+        end
+        local job = {book_key = "web:hameln:1", spec = {kind = "volume", family_key = "vol", profile = {key = "p1"},
+            chapter_ids = {"1", "2"}}}
+        -- Slice 2 keeps two revisions (A and the older X); slice 1 is the earlier complete scope.
+        now = 9301; local x = assert(lib:commitPublication(store, meta("vol#2"), staged("x", "XXXX"), "sha-x", 10))
+        now = 9302; local a = assert(lib:commitPublication(store, meta("vol#2"), staged("a", "AAAA"), "sha-a", 10))
+        now = 9303; assert(lib:commitPublication(store, meta("vol#1"), staged("one", "1111"), "sha-one", 10))
+        on_db("CREATE TRIGGER deny BEFORE DELETE ON publications BEGIN SELECT RAISE(ABORT, 'deny'); END")
+        assert(lib:retireBeyond(store, job, 1))
+        t.eq(#lib.retire_retry, 2, "X and A wait")
+        -- The fault clears before B is committed while the new run is still going.
+        local hold = lib:suspendBeyond(store, job)
+        on_db("DROP TRIGGER deny")
+        now = 9304; local b = assert(lib:commitPublication(store, meta("vol#2"), staged("b", "BBBB"), "sha-b", 10))
+        t.ok(exists(a.path) and store:getPublication(a.pub_id), "A survives B's commit under the old scope")
+        t.ok(not store:getPublication(x.pub_id) and not exists(x.path), "the third, oldest revision is retired by the revision rule")
+        assert(lib:retireBeyond(store, job, 2))
+        lib:releaseBeyond(hold, true)
+        lib:_maintain(store)
+        local kept_a, kept_b = store:getPublication(a.pub_id), store:getPublication(b.pub_id)
+        t.ok(kept_a and not kept_a.archived and exists(a.path), "A readable and unarchived")
+        t.ok(kept_b and not kept_b.archived and exists(b.path), "B readable and unarchived")
+        t.eq(#lib.retire_retry, 0, "the old beyond candidate was settled")
+    end)
+
+    t.test("Library: a family hold holds the old beyond candidate through the first new slice's commit", function()
+        local store, lib = account(), Library.new{}
+        local SQ3 = require("lua-ljsqlite3/init")
+        local function on_db(sql)
+            local c = SQ3.open(store.root .. "/account.sqlite3")
+            local stmt = c:prepare(sql); stmt:step(); stmt:close(); c:close()
+        end
+        local job = {book_key = "web:hameln:1", spec = {kind = "volume", family_key = "vol", profile = {key = "p1"},
+            chapter_ids = {"1", "2"}}}
+        now = 9401; assert(lib:commitPublication(store, meta("vol#1"), staged("o1", "OLD1"), "sha-o1", 10))
+        now = 9402; local a = assert(lib:commitPublication(store, meta("vol#2"), staged("a", "AAAA"), "sha-a", 10))
+        on_db("CREATE TRIGGER deny BEFORE DELETE ON publications BEGIN SELECT RAISE(ABORT, 'deny'); END")
+        assert(lib:retireBeyond(store, job, 1))
+        t.eq(#lib.retire_retry, 1)
+        -- Fault clears before the new run's slice 1 commits; the old scope would retire A right there.
+        local hold = lib:suspendBeyond(store, job)
+        on_db("DROP TRIGGER deny")
+        now = 9403; local s1 = assert(lib:commitPublication(store, meta("vol#1"), staged("s1", "NEW1"), "sha-s1", 10))
+        t.ok(exists(a.path) and store:getPublication(a.pub_id), "slice 1's commit does not retire A")
+        now = 9404; local b = assert(lib:commitPublication(store, meta("vol#2"), staged("b", "BBBB"), "sha-b", 10))
+        assert(lib:retireBeyond(store, job, 2))
+        lib:releaseBeyond(hold, true)
+        lib:_maintain(store)
+        t.ok(exists(a.path) and exists(b.path) and exists(s1.path), "A, B and slice 1 stay on disk")
+        t.eq(store:getPublication(a.pub_id).archived, false)
+        t.eq(#lib.retire_retry, 0)
+    end)
+
+    t.test("Library: an unfinished run revokes beyond candidates for the slices it committed", function()
+        local store, lib = account(), Library.new{}
+        local SQ3 = require("lua-ljsqlite3/init")
+        local function on_db(sql)
+            local c = SQ3.open(store.root .. "/account.sqlite3")
+            local stmt = c:prepare(sql); stmt:step(); stmt:close(); c:close()
+        end
+        local job = {book_key = "web:hameln:1", spec = {kind = "volume", family_key = "vol", profile = {key = "p1"},
+            chapter_ids = {"1", "2", "3"}}}
+        now = 9501; local a2 = assert(lib:commitPublication(store, meta("vol#2"), staged("a2", "A2"), "sha-a2", 10))
+        now = 9502; local a3 = assert(lib:commitPublication(store, meta("vol#3"), staged("a3", "A3"), "sha-a3", 10))
+        on_db("CREATE TRIGGER deny BEFORE DELETE ON publications BEGIN SELECT RAISE(ABORT, 'deny'); END")
+        assert(lib:retireBeyond(store, job, 1))
+        t.eq(#lib.retire_retry, 2)
+        local hold = lib:suspendBeyond(store, job)
+        on_db("DROP TRIGGER deny")
+        -- The partial run commits slice 2 again with new content, then stops before slice 3.
+        now = 9503; local b2 = assert(lib:commitPublication(store, meta("vol#2"), staged("b2", "B2"), "sha-b2", 10))
+        lib:committedSlice(hold, 2)
+        lib:releaseBeyond(hold, false)
+        lib:_maintain(store)
+        local kept_a2, kept_b2 = store:getPublication(a2.pub_id), store:getPublication(b2.pub_id)
+        t.ok(kept_a2 and not kept_a2.archived and exists(a2.path), "the restored slice 2 revision stays")
+        t.ok(kept_b2 and exists(b2.path))
+        t.ok(not store:getPublication(a3.pub_id) and not exists(a3.path), "a slice the run never restored is still retired")
+        t.eq(#lib.retire_retry, 0)
+    end)
+
+    t.test("Library: a held family leaves other families, profiles, kinds and accounts unaffected", function()
+        local store, lib = account(), Library.new{}
+        local store2 = account()
+        local SQ3 = require("lua-ljsqlite3/init")
+        local function deny(store_, sql)
+            local c = SQ3.open(store_.root .. "/account.sqlite3")
+            local stmt = c:prepare(sql); stmt:step(); stmt:close(); c:close()
+        end
+        local function scope(family, profile, kind)
+            return {book_key = "web:hameln:1", kind = kind or "volume", profile_key = profile or "p1", family = family,
+                count = 1, covered = {["1"] = true, ["2"] = true}}
+        end
+        local function range(family)
+            local m = meta(family)
+            m.kind = "range"
+            return m
+        end
+        now = 9601; local held = assert(lib:commitPublication(store, meta("vol#2"), staged("h", "H"), "sha-h", 10))
+        now = 9602; local family = assert(lib:commitPublication(store, meta("other#2"), staged("f", "F"), "sha-f", 10))
+        now = 9603; local profile = assert(lib:commitPublication(store, meta("vol#2", "p2"), staged("p", "P"), "sha-p", 10))
+        now = 9604; local kind = assert(lib:commitPublication(store, range("vol#2"), staged("k", "K"), "sha-k", 10))
+        now = 9605; local account2 = assert(lib:commitPublication(store2, meta("vol#2"), staged("h2", "H2"), "sha-h2", 10))
+        deny(store, "CREATE TRIGGER deny BEFORE DELETE ON publications BEGIN SELECT RAISE(ABORT, 'deny'); END")
+        deny(store2, "CREATE TRIGGER deny2 BEFORE DELETE ON publications BEGIN SELECT RAISE(ABORT, 'deny2'); END")
+        assert(not lib:_retire(store, held, "beyond", scope("vol")))
+        assert(not lib:_retire(store, family, "beyond", scope("other")))
+        assert(not lib:_retire(store, profile, "beyond", scope("vol", "p2")))
+        assert(not lib:_retire(store, kind, "beyond", scope("vol", "p1", "range")))
+        assert(not lib:_retire(store2, account2, "beyond", scope("vol")))
+        t.eq(#lib.retire_retry, 5)
+        local job = {book_key = "web:hameln:1", spec = {kind = "volume", family_key = "vol", profile = {key = "p1"},
+            chapter_ids = {"1", "2"}}}
+        local hold = lib:suspendBeyond(store, job)
+        deny(store, "DROP TRIGGER deny")
+        deny(store2, "DROP TRIGGER deny2")
+        lib:_maintain(store)
+        t.ok(store:getPublication(held.pub_id) and exists(held.path), "the held family's candidate waits")
+        t.eq(#lib.retire_retry, 2, "the held candidate and the other account's wait")
+        for _, pub in ipairs({family, profile, kind}) do
+            t.ok(not store:getPublication(pub.pub_id) and not exists(pub.path), "other family, profile and kind retire")
+        end
+        lib:_maintain(store2)
+        t.ok(not store2:getPublication(account2.pub_id) and not exists(account2.path), "another account's candidate retires")
+        t.eq(#lib.retire_retry, 1)
+        lib:releaseBeyond(hold, true)
+        lib:_maintain(store)
+        t.ok(not store:getPublication(held.pub_id) and not exists(held.path), "the held candidate retires once released")
+        t.eq(#lib.retire_retry, 0)
+    end)
+
     t.test("Library: a removal that failed is retried by a later instance of the same account's store", function()
         local root = tmp .. "/acc-same"
         mkdirs(root)

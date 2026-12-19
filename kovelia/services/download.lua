@@ -169,6 +169,10 @@ function Download:_release()
     if run then
         for _, paths in ipairs(run.pins) do self.library:unpinFiles(paths) end
         run.pins = {}
+        if run.beyond then
+            self.library:releaseBeyond(run.beyond, run.beyond_done == true)
+            run.beyond = nil
+        end
     end
 end
 
@@ -317,6 +321,7 @@ function Download:_run(run, book)
         end)
     end
     local ids, fetched, i = spec.chapter_ids, {}, 0
+    run.beyond = self.library:suspendBeyond(ctx.store, job)
     local function pack_all()
         local slices = {}
         for _, group in ipairs(runs_of(ids, fetched)) do
@@ -336,8 +341,14 @@ function Download:_run(run, book)
             n = n + 1
             local slice = slices[n]
             if not slice then
-                if not next(job.progress.failed) then self.library:retireBeyond(ctx.store, job, #slices) end
-                return self:_finish(run, next(job.progress.failed) and "partial" or "done")
+                if not next(job.progress.failed) then
+                    self.library:retireBeyond(ctx.store, job, #slices)
+                    run.beyond_done = true
+                    self:_release()
+                    self.library:_maintain(ctx.store)
+                    return self:_finish(run, "done")
+                end
+                return self:_finish(run, "partial")
             end
             local list = {}
             for k, item in ipairs(slice) do list[k] = item.entry end
@@ -347,6 +358,7 @@ function Download:_run(run, book)
                 pinned = true, title = self.reading.title(book) .. " — " .. title}, function(pub, err)
                 if not self:_current(run) then return end
                 if not pub then return self:_stop(run, err) end
+                if run.beyond then self.library:committedSlice(run.beyond, n) end
                 job.progress.files = job.progress.files + 1
                 if not self:_save(ctx, job) then return end
                 next_slice()
