@@ -31,11 +31,13 @@ local NOT_APPLIED = {RATE_LIMITED = true, AUTH_REQUIRED = true, FORBIDDEN = true
     INVALID_HEADER = true, SUSPENDED = true, IPC_BACKPRESSURE = true}
 
 -- opts: source (DataSource), session, catalog, account (function -> AccountDB store), clock,
--- scheduler {schedule(seconds, fn) -> handle, cancel(handle)}, is_offline (function -> bool)
+-- scheduler {schedule(seconds, fn) -> handle, cancel(handle)}, is_offline (function -> bool),
+-- on_decision (function(store_root, book_key): a conflict resolution decided the work's website progress)
 function Sync.new(opts)
     return setmetatable({source = opts.source, session = opts.session, catalog = opts.catalog,
         account = opts.account, clock = opts.clock or os.time, scheduler = opts.scheduler,
-        is_offline = opts.is_offline, paused = nil, running = false, again = false, timer = nil}, Sync)
+        is_offline = opts.is_offline, on_decision = opts.on_decision or function() end,
+        paused = nil, running = false, again = false, timer = nil}, Sync)
 end
 
 function Sync:canWriteProgress()
@@ -161,6 +163,7 @@ function Sync:resolveUseLocal(ref)
     local id, ie = store:enqueueIntent("progress", ref.key, {provider_id = ref.provider_id, novel_id = ref.novel_id,
         chapter_id = progress.chapter_id})
     if not id then return nil, ie end
+    self.on_decision(store.root, ref.key)
     self:flush()
     return id
 end
@@ -175,6 +178,7 @@ function Sync:resolveUseSite(ref)
     if not ok then return nil, e end
     ok, e = store:setBaseline(ref.key, site)
     if not ok then return nil, e end
+    self.on_decision(store.root, ref.key)
     return site
 end
 

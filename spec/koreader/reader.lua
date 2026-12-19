@@ -1157,6 +1157,155 @@ local scenario = function()
             assert(history_puts() == puts + 1 and dwell_store:getSyncState(book.ref.key).baseline_chapter == failing_target
                 and tostring(server_history("alice", "hameln/100")):find(failing_target, 1, true), "only Z reached the site")
         end
+
+        do
+            -- Review r8 P1-4: a conflict decision commits or drops the work's website progress intent;
+            -- ReaderPort then drops that work's old deferred chapter intent, while another work's
+            -- deferred checkpoint is untouched and the decision's failed writes keep the old duty.
+            local r8_range = assert(app.download:enqueue(book, {kind = "range", title = "r8 决定",
+                chapter_ids = {"4", "5"}, family_key = "r8p14"}))
+            wait_until(function() return app:account():getJob(r8_range.job_id).state == "done" end, 60, "r8 conflict range book")
+            local r8_book2 = assert(call(function(cb) app.catalog:webDetail({provider_id = "syosetu", novel_id = "n200"}, cb) end,
+                "r8 second work"))
+            local r8_pub2 = assert(call(function(cb) app.reading:openChapter(r8_book2, "a1", {}, cb) end, "r8 second work chapter"))
+            local function p14_puts_of(chapter_id)
+                local n = 0
+                for _, ent in ipairs(server_log()) do
+                    if ent.method == "PUT" and ent.path:find("^/api/user/read%-history/hameln/100") and ent.body == chapter_id then
+                        n = n + 1
+                    end
+                end
+                return n
+            end
+            local function p14_pick(banned)
+                for _, ch in ipairs({"1", "2", "3"}) do if not banned[ch] then return ch end end
+                error("r8: no spare chapter")
+            end
+            local function p14_run(p14_choice)
+                local p14_ref = book.ref
+                local p14_x, p14_y = "4", "5"
+                on_db("CREATE TRIGGER kvl_r8_x BEFORE INSERT ON sync_outbox WHEN NEW.payload LIKE '%\"chapter_id\":\"" .. p14_x
+                    .. "\"%' BEGIN SELECT RAISE(ABORT, 'r8: blocked X'); END")
+                on_db("CREATE TRIGGER kvl_r8_b2 BEFORE INSERT ON sync_outbox WHEN NEW.payload LIKE '%\"novel_id\":\"n200\"%' "
+                    .. "BEGIN SELECT RAISE(ABORT, 'r8: blocked other'); END")
+                -- Another work's deferred chapter checkpoint survives a same-account sign-in whose outbox insert fails.
+                reader_open(function()
+                    if ReaderUI.instance then ReaderUI.instance:switchDocument(r8_pub2.path, true) else ReaderUI:showReader(r8_pub2.path) end
+                end, "r8 other work reader")
+                ReaderPort.open(r8_pub2, {chapter_id = "a1", user = true, context = r8_book2})
+                wait_until(function() local pos = p.ready and p:position(); return pos and pos.chapter_id == "a1" end, 20,
+                    "r8 other work at a1")
+                local p14_other_done
+                ctl{op = "delay", prefix = "/api/v1/auth/login", seconds = 3, times = 1}
+                app.session:login("alice", "pw-a", function(ok, e) p14_other_done = ok or (e and e.code) end)
+                sleep(ReaderPort.CHAPTER_DWELL + 0.6)
+                wait_until(function() return p14_other_done ~= nil end, 20, "r8 other work sign-in")
+                sleep(0.3)
+                assert(p14_other_done == true, "r8 other work sign-in: " .. tostring(p14_other_done))
+                local p14_d2 = p._deferred_map and p._deferred_map[r8_book2.ref.key]
+                assert(p14_d2 and p14_d2.chapter and p14_d2.chapter.position.chapter_id == "a1",
+                    "other work's deferred chapter intent waits")
+                -- Chapter X's website intent fails during sign-in verification; the later position Y writes locally.
+                local p14_settled = dwell_in(p14_x)
+                controller():step(1)
+                ReaderUI.instance:onClose()
+                wait_until(function() return p14_settled() ~= nil end, 20, "r8 sign-in after moving to Y")
+                sleep(0.3)
+                assert(p14_settled() == true, "r8 sign-in: " .. tostring(p14_settled()))
+                local p14_d = p._deferred_map and p._deferred_map[p14_ref.key]
+                assert(p14_d and p14_d.chapter and p14_d.chapter.intent_only and not p14_d.latest,
+                    "X's website intent stays intent_only after Y's local position was written")
+                assert(dwell_store:getProgress(p14_ref.key).chapter_id == p14_y, "Y is the local position")
+                assert(p._deferred_map[r8_book2.ref.key] and p._deferred_map[r8_book2.ref.key].chapter,
+                    "other work's deferred checkpoint survived the second sign-in")
+                -- A third site value S observed through fresh detail forms a real conflict (site S vs local Y).
+                local p14_prev = dwell_store:getSyncState(p14_ref.key).baseline_chapter
+                local p14_s = p14_pick({[p14_x] = true, [p14_y] = true, [tostring(p14_prev)] = true})
+                ctl{op = "set_history", user = "alice", key = "hameln/100", chapter = p14_s}
+                assert(call(function(cb) app.catalog:webDetail({provider_id = "hameln", novel_id = "100"}, cb, {max_age = -1}) end,
+                    "r8 conflict detail").detail.last_read_chapter_id == p14_s)
+                local p14_cf = assert(app.sync:conflict(p14_ref), "conflict formed from the site value")
+                assert(p14_cf.site_chapter == p14_s and p14_cf.local_chapter == p14_y, "conflict S vs Y")
+                if p14_choice == "local" then
+                    -- The outbox write fails: the old deferred chapter intent must stay.
+                    on_db("CREATE TRIGGER kvl_r8_outbox BEFORE INSERT ON sync_outbox WHEN NEW.target = '" .. p14_ref.key
+                        .. "' BEGIN SELECT RAISE(ABORT, 'r8: outbox'); END")
+                    local p14_id, p14_err = app.sync:resolveUseLocal(p14_ref)
+                    assert(p14_id == nil and p14_err ~= nil, "outbox failure reported")
+                    on_db("DROP TRIGGER kvl_r8_outbox")
+                    p14_d = p._deferred_map and p._deferred_map[p14_ref.key]
+                    assert(p14_d and p14_d.chapter and p14_d.chapter.intent_only and p14_d.chapter.position.chapter_id == p14_x,
+                        "old chapter intent kept after outbox failure")
+                    -- That failed write moved the baseline and cleared the conflict: observe another site value.
+                    p14_s = p14_pick({[p14_s] = true, [p14_x] = true, [p14_y] = true,
+                        [tostring(dwell_store:getSyncState(p14_ref.key).baseline_chapter)] = true})
+                    ctl{op = "set_history", user = "alice", key = "hameln/100", chapter = p14_s}
+                    assert(call(function(cb) app.catalog:webDetail({provider_id = "hameln", novel_id = "100"}, cb, {max_age = -1}) end,
+                        "r8 conflict detail again").detail.last_read_chapter_id == p14_s)
+                    p14_cf = assert(app.sync:conflict(p14_ref), "new conflict after the failed outbox write")
+                    assert(p14_cf.site_chapter == p14_s and p14_cf.local_chapter == p14_y)
+                end
+                -- The baseline write fails: the old deferred chapter intent and the conflict stay.
+                on_db("CREATE TRIGGER kvl_r8_base BEFORE UPDATE ON sync_state WHEN OLD.book_key = '" .. p14_ref.key
+                    .. "' BEGIN SELECT RAISE(ABORT, 'r8: baseline'); END")
+                if p14_choice == "local" then
+                    local p14_id, p14_err = app.sync:resolveUseLocal(p14_ref)
+                    assert(p14_id == nil and p14_err ~= nil, "baseline failure reported")
+                else
+                    local p14_site, p14_err = app.sync:resolveUseSite(p14_ref)
+                    assert(p14_site == nil and p14_err ~= nil, "site baseline failure reported")
+                end
+                on_db("DROP TRIGGER kvl_r8_base")
+                p14_d = p._deferred_map and p._deferred_map[p14_ref.key]
+                assert(p14_d and p14_d.chapter and p14_d.chapter.intent_only and p14_d.chapter.position.chapter_id == p14_x,
+                    "old chapter intent kept after the failed decision")
+                p14_cf = assert(app.sync:conflict(p14_ref), "failed decision kept the conflict")
+                assert(p14_cf.site_chapter == p14_s)
+                -- The real decision commits or drops the work's website intent.
+                if p14_choice == "local" then
+                    assert(app.sync:resolveUseLocal(p14_ref))
+                    wait_until(function()
+                        return not app.sync.running and dwell_store:getIntent("progress", p14_ref.key) == nil
+                    end, 20, "r8 local decision synced")
+                    assert(tostring(server_history("alice", "hameln/100")) == p14_y, "site took the local Y")
+                    assert(dwell_store:getSyncState(p14_ref.key).baseline_chapter == p14_y, "baseline is Y")
+                else
+                    assert(app.sync:resolveUseSite(p14_ref) == p14_s)
+                    assert(tostring(server_history("alice", "hameln/100")) == p14_s, "site keeps S")
+                    assert(dwell_store:getSyncState(p14_ref.key).baseline_chapter == p14_s, "baseline is S")
+                end
+                local p14_hd = p._deferred_map and p._deferred_map[p14_ref.key]
+                assert(not (p14_hd and p14_hd.chapter), "the decision superseded the old chapter intent")
+                assert(p._deferred_map and p._deferred_map[r8_book2.ref.key] and p._deferred_map[r8_book2.ref.key].chapter,
+                    "another work's deferred checkpoint untouched")
+                local p14_x_puts = p14_puts_of(p14_x)
+                on_db("DROP TRIGGER kvl_r8_x")
+                on_db("DROP TRIGGER kvl_r8_b2")
+                -- With the fault gone: one more local checkpoint, then a same-account sign-in.
+                local p14_cp = assert(call(function(cb) app.reading:openChapter(book, p14_y, {}, cb) end, "r8 checkpoint book"))
+                reader_open(function()
+                    if ReaderUI.instance then ReaderUI.instance:switchDocument(p14_cp.path, true) else ReaderUI:showReader(p14_cp.path) end
+                end, "r8 checkpoint reader")
+                ReaderPort.open(p14_cp, {chapter_id = p14_y, user = true, context = book})
+                wait_until(function() local pos = p.ready and p:position(); return pos and pos.chapter_id == p14_y end, 20, "r8 checkpoint at Y")
+                ReaderUI.instance.rolling:onGotoViewRel(1)
+                sleep(0.2)
+                ReaderUI.instance:onClose()
+                sleep(0.3)
+                assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "r8 re-login after decision"))
+                wait_until(function()
+                    return not app.sync.running and dwell_store:getIntent("progress", r8_book2.ref.key) == nil
+                        and tostring(server_history("alice", "syosetu/n200")) == "a1"
+                end, 20, "other work's deferred checkpoint settles")
+                assert(not p:hasDeferred(r8_book2.ref.key), "other work's deferred checkpoint settled")
+                local p14_expected = p14_choice == "local" and p14_y or p14_s
+                assert(p14_puts_of(p14_x) == p14_x_puts, "no PUT for the superseded chapter X")
+                assert(tostring(server_history("alice", "hameln/100")) == p14_expected, "site holds the chosen value")
+                assert(dwell_store:getSyncState(p14_ref.key).baseline_chapter == p14_expected, "baseline holds the chosen value")
+            end
+            p14_run("local")
+            p14_run("site")
+        end
         -- The switch is read once per network session: a reconnect starts a new one.
         ctl{op = "set_paused", user = "alice", value = true}
         app:onNetworkConnected()

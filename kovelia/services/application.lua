@@ -49,8 +49,12 @@ function Application.new(opts)
     local function recovered() return self:_recoveredAccount() end
     self.catalog = Catalog.new{source = self.source, session = self.session, account = current, clock = self.clock,
         on_web_detail = function(ref, detail) self.sync:observeDetail(ref, detail) end}
+    self.decision_listeners = {}
     self.sync = Sync.new{source = self.source, session = self.session, catalog = self.catalog, account = recovered,
-        clock = self.clock, scheduler = opts.scheduler, is_offline = opts.is_offline}
+        clock = self.clock, scheduler = opts.scheduler, is_offline = opts.is_offline,
+        on_decision = function(root, book_key)
+            for _, fn in ipairs(self.decision_listeners) do fn(root, book_key) end
+        end}
     self.search = Search.new{catalog = self.catalog, account = current}
     -- Fragments running operations still need: chapters being opened or packed alone, and every
     -- chapter of a queued or running download under its fixed profile.
@@ -153,6 +157,11 @@ end
 -- already current): work it postponed may resume.
 function Application:onLoginSettled(fn)
     self.revert_listeners[#self.revert_listeners + 1] = fn
+end
+
+-- fn(store_root, book_key) after a conflict resolution committed or dropped a work's website intent.
+function Application:onDecision(fn)
+    self.decision_listeners[#self.decision_listeners + 1] = fn
 end
 
 -- initial: called from new(). Resuming queued downloads and sync then waits start_delay, so opening a

@@ -529,6 +529,19 @@ function ReaderPort:_write(kind, entered)
     return ok, e
 end
 
+-- An explicit decision about this work's website progress (a new intent was committed or the waiting
+-- one dropped): the book's deferred chapter intent no longer applies. Its deferred local position
+-- `latest` stays: local progress and website intent are separate duties.
+function ReaderPort:supersede(store, book_key)
+    local map = self._deferred_map
+    local d = map and map[book_key]
+    if not d or not d.store then return end
+    local root = type(store) == "table" and store.root or store
+    if d.store.root ~= root then return end
+    d.chapter = nil
+    if not d.latest then map[book_key] = nil end
+end
+
 -- The sign-in ended and this account is still current (it failed, or signed in to the same account):
 -- every book's deferred checkpoints are settled independently. If the latest local position writes
 -- while the chapter intent fails (e.g. outbox failure), the retained chapter entry is marked

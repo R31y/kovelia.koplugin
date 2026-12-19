@@ -78,6 +78,9 @@ function Kovelia.app()
         -- Opens requested for that account are void even before any port exists.
         require("kovelia.core.koreader.reader_port").setAccount(function() return (shared_app:account()) end)
         shared_app:onLoginSettled(function() if shared_port then shared_port:loginSettled() end end)
+        shared_app:onDecision(function(root, book_key)
+            if shared_port then shared_port:supersede(root, book_key) end
+        end)
         -- A job state that could not be saved halts the queue (resumed on wake-up or reconnect): say so.
         shared_app:onDownloadChange(function(_, err)
             if shared_app.download.halted and err then
