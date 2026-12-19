@@ -570,8 +570,8 @@ local function json_stream_feed(st, chunk)
                 i = i + 1
                 if ex == "obj_key_str" then st.expect = "obj_colon" else json_after_value(st) end
             else
-                -- Fast skip to next quote or backslash inside long JSON strings.
-                local next_sp = chunk:find('["\\]', i)
+                if ch:byte() < 32 then st.status = "not_json"; return end
+                local next_sp = chunk:find('["\\%z\1-\31]', i)
                 i = next_sp or (len + 1)
             end
         elseif ex == "lit" then

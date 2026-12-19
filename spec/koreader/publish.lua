@@ -393,11 +393,11 @@ local scenario = function()
             for i = 1, spec.n do
                 local sh = shared[((i - 1) % 16) + 1]
                 local img_tags = '<img src="' .. sh.name .. '" alt=""/>'
-                local assets = {stage_asset(sh)}
+                local chapter_assets = {stage_asset(sh)}
                 if i <= spec.uniq then
                     local un = unique[i]
                     img_tags = img_tags .. '<img src="' .. un.name .. '" alt=""/>'
-                    assets[2] = stage_asset(un)
+                    chapter_assets[2] = stage_asset(un)
                 end
                 local xhtml = "<p>第" .. i .. "话正文。</p>" .. img_tags
                 local rel = "content/ch-" .. spec.n .. "-" .. i .. ".xhtml"
@@ -405,7 +405,7 @@ local scenario = function()
                 fragments[i] = assert(library:commitFragment(store, book.ref.key, {
                     xhtml_path = pack_root .. "/" .. rel, xhtml_sha256 = Hash.sha256(xhtml), bytes = #xhtml,
                     chapter_id = "c" .. i, title = "第" .. i .. "话", profile_key = zh.key, complete = true,
-                    content_revision = Epub.digest(xhtml), assets = assets}))
+                    content_revision = Epub.digest(xhtml), assets = chapter_assets}))
             end
             local pv, pe, done
             local start = Telemetry.monotonicNow()

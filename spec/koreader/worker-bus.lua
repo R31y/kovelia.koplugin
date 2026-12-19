@@ -370,6 +370,51 @@ scenario = function()
     print(string.format("PASS worker: memory recycle (%s) with %d requests in the pipe, all moved and settled once", bye.reason, moved))
     recycle_bus:shutdown()
 
+    -- Break the pipe on the second resend. Only the first request's teardown callback
+    -- changes session, shuts down or cancels the lane, inside the failed send.
+    for _, action in ipairs({"session", "shutdown", "lane"}) do
+        local hb = Bus.new{plugin_root = root, staging_dir = staging, idle_timeout_s = 30,
+            bootstrap_module = "spec.helpers.stage2_bootstrap", task_lanes = LANES,
+            worker_options = {test_origin = "http://127.0.0.1:" .. port, heap_margin_kb = 256, test_recycle_pause_ms = 2000},
+            config = {test_mode = true}}
+        bus = hb
+        assert(await("ping", {}))
+        local ids, resend_calls, sending, reentered, failed = {}, {{}, {}, {}}
+        local send = hb._sendReq
+        hb._sendReq = function(self_, id, job)
+            if id ~= ids[2] or not job.resubmits then return send(self_, id, job) end
+            require("kovelia.core.worker.posix_ipc").close(self_._write_fd)
+            self_._write_fd = -1
+            sending = true
+            local ok, err = send(self_, id, job)
+            sending, failed = false, not ok and err ~= nil
+            return ok, err
+        end
+        hb:submit("hog", {seconds = 0.3}, nil, function(v)
+            assert(v)
+            for i = 1, 3 do
+                ids[i] = hb:submit("echo", {value = string.rep(tostring(i), 40000)}, nil, function(value, err)
+                    table.insert(resend_calls[i], value and "ok" or err.code)
+                    if i == 1 then
+                        reentered = sending
+                        if action == "session" then hb:onSessionChanged()
+                        elseif action == "shutdown" then hb:shutdown()
+                        else hb:cancelLane("interactive") end
+                    end
+                end)
+            end
+        end)
+        wait_until(function() return failed end, 30, action .. ": failed resend")
+        assert(reentered and table.concat(resend_calls[1]) == "WORKER_RESTARTED", "teardown callback inside real send failure")
+        for i = 2, 3 do
+            local expected = action == "session" and "ACCOUNT_CHANGED" or action == "shutdown" and "CANCELLED" or ""
+            assert(table.concat(resend_calls[i], ",") == expected, action .. ": request " .. i .. " got " .. table.concat(resend_calls[i], ","))
+        end
+        assert(not next(hb._jobs) and not next(hb._handoff) and hb._in_flight == 0, "nothing left after " .. action)
+        hb:shutdown()
+    end
+    print("PASS worker: failed resend reentered by session change, shutdown and lane cancellation")
+
     -- Review r5 P1-8: callbacks run while a handed-off request is being sent again (as on a failed send)
     -- cancel it and another one, or shut the bus down. A cancelled request is never called back and is
     -- not left registered; after a shutdown every request is settled exactly once, none as success.

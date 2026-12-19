@@ -212,24 +212,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length else b""
         if path.startswith("/__ctl"):
             return self.control(method, path, body)
-        # When the request arrived (CLOCK_MONOTONIC, the clock of Kovelia's Telemetry.monotonicNow); the
-        # entry itself is logged when the request is answered (after an injected delay).
-        arrived = time.monotonic()
+        # Arrival must be visible to a paint-window snapshot even while the reply is delayed.
         with lock:
+            name, sent_bearer = self.user_name()
+            entry = {"method": method, "path": path, "query": parsed.query, "user": name,
+                     "bearer": sent_bearer, "body": body.decode("utf-8", "replace"),
+                     "ctype": self.headers.get("Content-Type") or "", "arrived": time.monotonic()}
+            state["log"].append(entry)
             delay = None
             for f in state["faults"]:
                 if f["kind"] == "delay" and f["times"] > 0 and f.get("method") in (None, method) and path.startswith(f["prefix"]):
                     f["times"] -= 1
                     delay = f["seconds"]
                     break
-        if delay:
-            time.sleep(delay)
+        try:
+            if delay:
+                time.sleep(delay)
+            self.respond(method, path, q, body)
+        finally:
+            with lock:
+                entry["ts"] = time.monotonic()
+
+    def respond(self, method, path, q, body):
         with lock:
             name, sent_bearer = self.user_name()
-            state["log"].append({"method": method, "path": path, "query": parsed.query, "user": name,
-                                 "bearer": sent_bearer, "body": body.decode("utf-8", "replace"),
-                                 "ctype": self.headers.get("Content-Type") or "",
-                                 "ts": time.monotonic(), "arrived": arrived})
             f = self.fault(method, path)
             if f and f["kind"] == "status":
                 headers = {"Retry-After": str(f["retry_after"])} if f.get("retry_after") else None

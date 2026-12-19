@@ -308,10 +308,10 @@ return function(t)
         measure()
         t.ok(decoded == string.rep("1", 310000), "entities spanning scan boundaries")
         t.ok(longest < 0.05, string.format("longest continuous entity scan %.4f s", longest))
-        local n = 0
+        local ticks = 0
         local _, cancelled = Verify.walk(sample, function() error("cancelled during entity decoding") end, function()
-            n = n + 1
-            return n < 40
+            ticks = ticks + 1
+            return ticks < 40
         end)
         t.eq(cancelled and cancelled.code, "CANCELLED")
         t.ok(not ok((good:gsub("<package ", '<package ' .. string.rep("n", 1025) .. '="x" '))), "bounded XML names")
@@ -356,6 +356,13 @@ return function(t)
         t.ok(not Verify.file(tmp .. "/jdeep.txt", "卷.txt"), "JSON nested beyond the depth limit")
         write(tmp .. "/jbigtext.txt", "[" .. string.rep("第一章 正文开始了。", 30000))
         t.ok(Verify.file(tmp .. "/jbigtext.txt", "卷.txt"), "plain text of the same size starting with '['")
+        for _, text in ipairs({'["第一行\n第二行"]', '{"a\tb":"c"}', '{"a":"b\rc"}',
+                '["' .. string.rep("x", Verify.YIELD_BYTES - 2) .. '\ntext"]'}) do
+            write(tmp .. "/control.txt", text)
+            t.ok(Verify.file(tmp .. "/control.txt", "卷.txt"), "raw control is not JSON")
+        end
+        write(tmp .. "/control.txt", '["第一行\\n第二行"]')
+        t.ok(not Verify.file(tmp .. "/control.txt", "卷.txt"), "escaped newline is JSON")
         write(tmp .. "/jtrail.txt", '{"a": 1} 之后是正文')
         t.ok(Verify.file(tmp .. "/jtrail.txt", "卷.txt"), "a JSON-like start followed by text")
     end)
