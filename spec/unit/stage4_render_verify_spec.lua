@@ -81,6 +81,19 @@ return function(t)
         t.eq(Render.title({title_jp = "J", title_zh = "Z"}, "ja"), "J"); t.eq(Render.title({title_jp = "J"}, "zh"), "J")
     end)
 
+    t.test("Verify: attribute references crossing a block decode intact or fail at the single-reference limit", function()
+        local function attribute(value)
+            local decoded
+            local ok = Verify.walk('<r a="' .. value .. '"/>', function(node) decoded = node.attrs.a end)
+            if ok then return decoded end
+        end
+        local prefix = string.rep("x", 65534)
+        t.eq(attribute(prefix .. "&#65;&amp;"), prefix .. "A&")
+        t.eq(attribute("&#" .. string.rep("0", 65531) .. "65;"), "A")
+        t.ok(not attribute("&#" .. string.rep("0", 65532) .. "65;"), "65537-byte reference rejected")
+        t.ok(not attribute(prefix .. "&#" .. string.rep("0", 150000) .. "65;"), "multi-block numeric reference rejected")
+    end)
+
     t.test("Verify: a written EPUB passes; a changed byte, unsafe paths, missing spine and size limits fail", function()
         local good = tmp .. "/good.epub"
         assert(Epub.build{path = good, title = "T", language = "zh-CN", source_url = "https://n.novelia.cc/x", book_id = "b",
@@ -316,6 +329,9 @@ return function(t)
         t.eq(cancelled and cancelled.code, "CANCELLED")
         t.ok(not ok((good:gsub("<package ", '<package ' .. string.rep("n", 1025) .. '="x" '))), "bounded XML names")
         t.ok(not ok((good:gsub('c1.xhtml', 'c1.xhtml#' .. string.rep("x", 13000)))), "bounded href before fragment removal")
+        local image = '<item id="image" href="' .. string.rep("x", 12285) .. '.png"/>'
+        t.ok(not ok((good:gsub("<manifest>", "<manifest>" .. image))), "unreferenced image href exceeds 12288 bytes")
+        t.ok(not ok((good:gsub("<manifest>", "<manifest>" .. image:gsub('"image"', '"a"')))), "overwritten href still rejected")
         -- An OPF near the 2 MiB metadata limit (28000 manifest items): walked within the bounds,
         -- in well under a second, yielding as it goes.
         local items = {}

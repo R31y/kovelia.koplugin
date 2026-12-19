@@ -230,7 +230,9 @@ local function attribute_value(text, first, last, yield, since_ref)
         if chunk:find("<", 1, true) then return false end
         if stop < last then
             local amp = chunk:find("&[#%w]*$")
-            if amp and amp > 1 then
+            -- A reference (including '&' and ';') must fit in one full scan block.
+            if amp == 1 then return false end
+            if amp then
                 stop = first + amp - 2
                 chunk = chunk:sub(1, amp - 1)
             end
@@ -483,7 +485,9 @@ function Verify.package(xml, opf_path, members, yield)
         end
         if e.parent ~= root or not is(root, "package", OPF_NS) then
             if is(e, "item", OPF_NS) and is(e.parent, "manifest", OPF_NS) and e.parent.parent == root then
-                if e.attrs.id and e.attrs.href then items[e.attrs.id] = e.attrs.href end
+                local href = e.attrs.href
+                if href and #href > Verify.MAX_HREF_BYTES then bad_ref = true
+                elseif e.attrs.id and href then items[e.attrs.id] = href end
             elseif is(e, "itemref", OPF_NS) and is(e.parent, "spine", OPF_NS) and e.parent.parent == root then
                 if not e.attrs.idref then bad_ref = true else itemrefs[#itemrefs + 1] = e.attrs.idref end
             end
