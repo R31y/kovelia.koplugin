@@ -119,14 +119,19 @@ end
 -- is, RSS split into heap (Anonymous) and file-backed pages (shared libraries mapped by the first image
 -- or archive task), and its peak. The heap is back within 2 MiB of idle in place, or the worker was
 -- replaced; RSS beyond that is file-backed and reported as such.
-local p6_stages = {}
-local function settled(label, idle, idle_pid)
+local p6_stages, starts = {}, {}
+local function begin_stage(label)
+    starts[label] = live_mem().pid
+end
+
+local function settled(label, idle)
     local t = Telemetry.monotonicNow() + 2
     while Telemetry.monotonicNow() < t do coroutine.yield() end
     local m = live_mem()
-    local previous = p6_stages[#p6_stages]
-    m.label, m.start_pid, m.end_pid = label, previous and previous.end_pid or idle_pid, m.pid
+    local start = assert(starts[label])
+    m.label, m.start_pid, m.end_pid = label, start, m.pid
     m.recycled = m.start_pid ~= m.end_pid
+    assert(m.start_pid == start and m.recycled == (start ~= m.pid), "stage ping identities: " .. label)
     m.rss_delta_kib = m.rss_kib - idle.rss_kib
     m.anon_delta_kib = m.anon_kib - idle.anon_kib
     m.file_delta_kib = m.file_rss_kib - idle.file_rss_kib
@@ -169,7 +174,7 @@ local scenario = function()
     -- Staging on a Linux filesystem, as on the device: the evidence directory may be a Windows mount.
     local staging = (os.getenv("KOVELIA_DATA_TMP") or "/tmp") .. "/kovelia-publish-" .. os.time() .. "-" .. math.random(1e6)
     lfs.mkdir(staging)
-    bus = Bus.new{plugin_root = root, staging_dir = staging, idle_timeout_s = 60, task_lanes = Specs.lanes(),
+    bus = Bus.new{plugin_root = root, staging_dir = staging, idle_timeout_s = 5, task_lanes = Specs.lanes(),
         worker_options = {test_origin = base}, config = {test_mode = true}}
     -- Every worker that exits reports its peak (VmHWM) in its bye; all of them count for P6.
     local byes = {}
@@ -217,6 +222,7 @@ local scenario = function()
 
     -- 2. E6: ten illustrations, one larger than the screen (scaled), one missing (placeholder).
     local ci, ki = keeper("img10")
+    begin_stage("images")
     local _, _, e6 = job("chapter", chapter("img10", zh), ki)
     results.e6_chapter_10_images_ms = e6 * 1000
     local iv = ci.value
@@ -226,8 +232,12 @@ local scenario = function()
     assert(big and big.width <= 600 and big.height <= 800 and big.media_type == "image/png", "large illustration scaled")
     assert(slurp(big.path):sub(1, 8) == "\137PNG\r\n\26\n")
     assert(slurp(ci.chapter.path):find("［插图未能下载］", 1, true))
-    results.worker_after_images = settled("images", results.worker_idle, pong.pid)
+    results.worker_after_images = settled("images", results.worker_idle)
     print(string.format("PASS chapter: 10 illustrations + 1 scaled to %dx%d + 1 placeholder in %.0f ms (E6)", big.width, big.height, e6 * 1000))
+
+    -- Force a real idle exit between stages, never credited to the next task.
+    bus._idle_timeout_s = 60
+    wait_until(function() return not bus:_probeRunning() end, 12, "inter-stage idle exit")
 
     -- 2b. Chapter near the 64 MiB total illustration budget (P1-10 / P1-11): 5 distinct valid PNGs of
     -- ~13 MiB each (~65 MiB total); first 4 fit (~52 MiB kept), 5th exceeds the remaining budget and
@@ -254,6 +264,8 @@ local scenario = function()
             budget_paths[i] = p
         end
         local cb, kb = keeper("cb")
+        begin_stage("imgbudget")
+        assert(starts.imgbudget ~= results.worker_after_images.end_pid, "inter-stage worker change")
         local cbv, cbe = job("chapter", chapter("imgbudget", zh), kb)
         assert(cbv, "imgbudget chapter failed: " .. tostring(cbe and cbe.code) .. " " .. tostring(cbe and cbe.message))
         local kept_bytes = 0
@@ -264,12 +276,13 @@ local scenario = function()
         assert(slurp(cb.chapter.path):find("［插图未能下载］", 1, true), "5th image turned into placeholder")
         for _, p in ipairs(budget_paths) do os.remove(p) end
         results.chapter_image_budget = {kept_assets = #cb.assets, missing_images = cb.value.missing_images, kept_bytes = kept_bytes}
-        results.worker_after_imgbudget = settled("imgbudget", results.worker_idle, pong.pid)
+        results.worker_after_imgbudget = settled("imgbudget", results.worker_idle)
         print(string.format("PASS chapter budget: %d assets (%.1f MiB) kept under 64 MiB cap, 5th rejected to placeholder",
             #cb.assets, kept_bytes / 1048576))
     end
 
     -- 3. pack: single chapter, three-chapter bilingual with illustrations; EPUBCheck, no error or warning.
+    begin_stage("pack")
     local single = pack("single", {c1.chapter}, {})
     local assets = {}
     for _, a in ipairs(ci.assets) do assets[#assets + 1] = a end
@@ -277,14 +290,16 @@ local scenario = function()
     assert(#mv.anchors == 3 and mv.anchors[3].chapter_key == "img10" and #mv.sha256 == 64)
     local ja = pack("ja", {co.chapter}, {}, "ja")
     results.pack_three_chapters_ms = pack_s * 1000
-    results.worker_after_pack = settled("pack", results.worker_idle, pong.pid)
+    results.worker_after_pack = settled("pack", results.worker_idle)
     -- A fragment changed after it was staged is refused while copying.
     local tampered = {chapter_key = "x", title = "x", path = copy(c1.chapter.path, out_dir .. "/t.xhtml"),
         content_revision = c1.chapter.content_revision}
     local tf = assert(io.open(tampered.path, "ab")); tf:write("<p>!</p>"); tf:close()
+    begin_stage("pack_failed")
     local _, te = job("pack", {title = "t", book_id = "b", revision = "t", language = "zh-CN", source_url = "https://n.novelia.cc/x",
         chapters = {tampered}})
     assert(te and te.code == "EPUB_BUILD_FAILED", "changed fragment refused")
+    settled("pack_failed", results.worker_idle)
     local checks = {}
     for _, path in ipairs({single, multi, ja}) do
         local ok, report = check_epub(path)
@@ -407,6 +422,7 @@ local scenario = function()
                     chapter_id = "c" .. i, title = "第" .. i .. "话", profile_key = zh.key, complete = true,
                     content_revision = Epub.digest(xhtml), assets = chapter_assets}))
             end
+            if spec.n == 128 then begin_stage("pack_256") end
             local pv, pe, done
             local start = Telemetry.monotonicNow()
             reading:pack(assert(reading:context()), book, zh, fragments, {kind = "volume", family_key = "big" .. spec.n,
@@ -434,13 +450,14 @@ local scenario = function()
         end
         store:close()
         os.execute("rm -rf '" .. store.root .. "'")
-        results.worker_after_pack_256 = settled("pack_256", results.worker_idle, pong.pid)
+        results.worker_after_pack_256 = settled("pack_256", results.worker_idle)
         print(string.format("PASS manifest packs: 128 ch (80 imgs, %.0f ms) & 256 ch (144 imgs, %.0f ms) verified via libarchive",
             results.manifest_packs["128"].ms, results.manifest_packs["256"].ms))
     end
 
     -- 4. cover.
     local cover
+    begin_stage("cover")
     assert(job("cover", {url = base .. "/img/big.png", max_w = 300, max_h = 450}, function(v)
         local bb = assert(CoverCodec.decode(v, slurp(v.path)))
         cover = {w = bb:getWidth(), h = bb:getHeight()}
@@ -449,6 +466,7 @@ local scenario = function()
     assert(cover.w <= 300 and cover.h <= 450 and cover.h > cover.w)
     local _, ce = job("cover", {url = "http://10.0.0.1/x.png"})
     assert(ce and ce.code ~= nil, "a non-public cover address is refused")
+    settled("cover", results.worker_idle)
     -- Progressive JPEGs (real files, KOReader's TurboJPEG): one just under the coefficient budget is
     -- decoded by the worker (its peak counts in P6 below); one over it is refused from its header.
     local tj = require("ffi").loadlib("turbojpeg", "0.5.0", "turbojpeg", "0.4.0", "turbojpeg", "0.3.0", "turbojpeg")
@@ -472,11 +490,14 @@ local scenario = function()
     local near = progressive("near.jpg", 2880, 2880, tj.TJSAMP_420)
     local _, _, near_info = require("kovelia.core.infra.image_probe").dimensions(slurp(near), "image/jpeg")
     assert(near_info.progressive and near_info.coef_bytes <= 24 * 1024 * 1024, "the near-limit file is within the budget")
+    begin_stage("progressive")
     assert(job("cover", {url = base .. "/img/near.jpg", max_w = 300, max_h = 450}), "a progressive JPEG near the budget")
-    results.worker_after_progressive = settled("progressive", results.worker_idle, pong.pid)
+    results.worker_after_progressive = settled("progressive", results.worker_idle)
     progressive("over.jpg", 3000, 3000, tj.TJSAMP_444)
+    begin_stage("cover_over")
     local _, oe = job("cover", {url = base .. "/img/over.jpg", max_w = 300, max_h = 450})
     assert(oe and oe.code == "COVER_TOO_LARGE", "a progressive JPEG over the budget is refused: " .. tostring(oe and oe.code))
+    settled("cover_over", results.worker_idle)
     print("PASS cover: decoded, scaled and compressed; private address refused; progressive JPEG budget")
 
     -- 5. wenku_volume: verified EPUB and TXT, bad files never returned.
@@ -489,6 +510,7 @@ local scenario = function()
         end)
         return v, e, staged_left, dt
     end
+    begin_stage("volumes")
     local ev, _, left = volume("第一卷.epub")
     assert(ev and ev.format == "epub" and ev.members == 7 and left == "file" and ev.filename == "zh.Ys.第一卷.epub")
     local tv = assert(volume("第二卷.txt"))
@@ -501,10 +523,11 @@ local scenario = function()
     assert(jp and jp.code == "INVALID_REQUEST")
     local left_over = 0
     for name in lfs.dir(staging) do if name ~= "." and name ~= ".." then left_over = left_over + 1 end end
-    results.worker_after_volumes = settled("volumes", results.worker_idle, pong.pid)
+    results.worker_after_volumes = settled("volumes", results.worker_idle)
     print("PASS wenku_volume: EPUB and TXT verified, CRC damage and web pages refused, ja refused")
 
     -- 6. P4 on the 63 MiB sample.
+    begin_stage("final")
     if p4_sample then
         ctl{op = "volume_file", volume = "p4.epub", path = p4_sample}
         local p = io.popen("sha256sum " .. string.format("%q", p4_sample)); local want = p:read("*a"):match("^(%x+)"); p:close()
@@ -565,12 +588,7 @@ local scenario = function()
             last_v.bytes / 1048576, dl_med, sha_med, verify_med, read_med / 1048576, commit_med))
     end
 
-    results.worker_settled = settled("final", results.worker_idle, pong.pid)
-    local pid = pong.pid
-    for _, m in ipairs(p6_stages) do
-        assert(m.start_pid == pid and m.recycled == (pid ~= m.end_pid), "stage PID continuity: " .. m.label)
-        pid = m.end_pid
-    end
+    results.worker_settled = settled("final", results.worker_idle)
     local again
     bus:submit("ping", {}, nil, function(v) again = v end)
     wait_until(function() return again end, 15, "ping")
