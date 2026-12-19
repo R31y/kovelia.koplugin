@@ -331,13 +331,15 @@ function ReaderPort:attach(ui, pub)
     if pending and pending.context then self.context = pending.context
     elseif not (self.context and self.context_book == pub.book_key) then self.context = nil end
     self.context_book = pub.book_key
-    local gen = self.generation
+    local gen, doc = self.generation, ui.document
     local function baseline()
         self:_applyPending(ui, self._claimed_pending)
+        if gen ~= self.generation or self.ui ~= ui or self.publication ~= pub or ui.document ~= doc then return end
         self._claimed_pending = nil
         self.last_xpointer = self:_xpointer(ui)
         self.current_index = self.last_xpointer and self:_chapterIndex(ui, self.last_xpointer)
         self.ready = true
+        return true
     end
     self.capture_timer = function()
         self.capture_timer = nil
@@ -351,8 +353,7 @@ function ReaderPort:attach(ui, pub)
     if type(ui.postReaderReadyCallback) == "table" then
         ui:registerPostReaderReadyCallback(function()
             if gen ~= self.generation or not ui.document or self.ready then return end
-            baseline()
-            if self.capture_timer then self.unschedule(self.capture_timer); self.capture_timer = nil end
+            if baseline() and self.capture_timer then self.unschedule(self.capture_timer); self.capture_timer = nil end
         end)
     end
     self.schedule(ReaderPort.CAPTURE_DELAY, self.capture_timer)
@@ -380,7 +381,7 @@ function ReaderPort:_applyPending(ui, pending)
             self.unschedule(self.chapter_timer)
             self.chapter_timer, self.chapter_req = nil, nil
         end
-        if self.capture_timer and self.capture_timer ~= cap then
+        if self.generation == gen and self.capture_timer and self.capture_timer ~= cap then
             self.unschedule(self.capture_timer)
             self.capture_timer = nil
         end
