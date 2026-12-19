@@ -37,7 +37,7 @@ function Reading:context()
 end
 
 function Reading:valid(ctx)
-    return ctx ~= nil and self.account() == ctx.store
+    return ctx ~= nil and not ctx.cancelled and self.account() == ctx.store
         and (not self.session or (self.session.generation == ctx.gen and not self.session:isTransitioning()))
 end
 
@@ -98,6 +98,10 @@ end
 -- foreground: the reader is waiting for the result (not prefetch, not a queued download). The request
 -- leaves only under the credentials generation the operation started with.
 function Reading:_submit(ctx, op, payload, done, foreground)
+    if ctx.run_step then
+        local callback = done
+        done = function(...) ctx.run_step(callback, ...) end
+    end
     return self.bus:submit(op, payload, {foreground = foreground == true, expected_gen = ctx.bus_gen}, done)
 end
 

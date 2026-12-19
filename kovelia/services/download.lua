@@ -77,7 +77,7 @@ end
 -- After an account change or a voided sign-in: callbacks of the run in progress are void.
 function Download:reset()
     self.epoch = self.epoch + 1
-    self:_release()
+    self:_release(self.running)
     self.paused, self.halted, self.late_restarts = false, false, 0
     self:_disarm()
 end
@@ -149,33 +149,33 @@ end
 
 -- Persists a state change. A failure stops the automatic queue (the database and the run would
 -- disagree); it is reported and the queue waits for resume().
-function Download:_save(ctx, job, err)
-    local ok, e = ctx.store:saveJob(job)
+function Download:_save(run, err)
+    local ok, e = run.ctx.store:saveJob(run.job)
     if not ok then
-        self:_release()
+        self:_release(run)
         self.halted = true
-        self.on_change(job, e)
+        self.on_change(run.job, e)
         return false
     end
-    self.on_change(job, err)
-    return true
+    local active = self.running == run
+    self.on_change(run.job, err)
+    if active then return self:_current(run) end
+    return run.epoch == self.epoch and not self.running
+end
+
+function Download:_release(run)
+    if not run or self.running ~= run then return end
+    self.running = nil
+    run.ctx.cancelled = true
+    if run.beyond then
+        self.library:releaseBeyond(run.beyond, run.beyond_done == true)
+        run.beyond = nil
+    end
+    for _, paths in ipairs(run.pins) do self.library:unpinFiles(paths) end
+    run.pins = {}
 end
 
 -- One timer for the queue: an earlier deadline replaces a later one.
--- The run in progress ends: the files it held are released.
-function Download:_release()
-    local run = self.running
-    self.running = nil
-    if run then
-        for _, paths in ipairs(run.pins) do self.library:unpinFiles(paths) end
-        run.pins = {}
-        if run.beyond then
-            self.library:releaseBeyond(run.beyond, run.beyond_done == true)
-            run.beyond = nil
-        end
-    end
-end
-
 function Download:_later(delay)
     local due = self.clock() + delay
     if self._timer then
@@ -221,9 +221,19 @@ end
 function Download:_start(ctx, job, book)
     local run = {ctx = ctx, epoch = self.epoch, job = job, pins = {}}
     self.running = run
-    job.state, job.progress.retry_at = "running", nil
-    if not self:_save(ctx, job) then return end
-    self:_run(run, book)
+    -- Each worker reply starts a new Lua stack, outside the initial protected call.
+    ctx.run_step = function(step, ...)
+        local ok, err = pcall(step, ...)
+        if not ok then
+            io.stderr:write("kovelia: download step failed: ", tostring(err), "\n")
+            if self.running == run then self:_finish(run, "failed", Errors.new("DOWNLOAD_FAILED", "下载任务异常")) end
+        end
+    end
+    ctx.run_step(function()
+        job.state, job.progress.retry_at = "running", nil
+        if not self:_save(run) then return end
+        self:_run(run, book)
+    end)
 end
 
 -- True while the callback still belongs to the current run of the current account.
@@ -242,9 +252,9 @@ end
 -- cancellation arrived after the reconnect): continue shortly, a bounded number of times.
 function Download:_requeue(run)
     local job = run.job
-    self:_release()
+    self:_release(run)
     job.state = "queued"
-    if not self:_save(run.ctx, job) then return end
+    if not self:_save(run) then return end
     if offline_now(self) then
         self.paused = true
     elseif self.late_restarts < Download.MAX_LATE_RESTARTS then
@@ -257,21 +267,25 @@ end
 
 function Download:_finish(run, state, err)
     local job = run.job
-    self:_release()
+    self:_release(run)
     self.late_restarts = 0
     job.state, job.error = state, err
-    if not self:_save(run.ctx, job, err) then return end
-    if state == "failed" then self.library:evictPrefetch(run.ctx.store) end
+    if not self:_save(run, err) then return end
+    local maintain = state == "failed" and self.library.evictPrefetch or run.beyond_done and self.library._maintain
+    if maintain then
+        local ok, e = pcall(maintain, self.library, run.ctx.store)
+        if not ok then io.stderr:write("kovelia: download maintenance failed: ", tostring(e), "\n") end
+    end
     self:_later(0)
 end
 
 -- Ends the run on an error of a step that is not per chapter.
 function Download:_stop(run, err)
     local code = err and err.code
-    if code == "ACCOUNT_CHANGED" then self:_release(); return end
+    if code == "ACCOUNT_CHANGED" then self:_release(run); return end
     if lifecycle(err) then return self:_requeue(run) end
     -- Refused because the bus is shutting down: the job stays queued for the next session.
-    if code == "CANCELLED" then self:_release(); return end
+    if code == "CANCELLED" then self:_release(run); return end
     self:_finish(run, "failed", err)
 end
 
@@ -285,9 +299,9 @@ function Download:_wenkuFailed(run, err)
     job.progress.attempts = n
     local delay = err and err.retryable ~= false and Download.WENKU_RETRY[n]
     if not delay then return self:_finish(run, "failed", err) end
-    self:_release()
+    self:_release(run)
     job.state, job.progress.retry_at = "queued", self.clock() + delay
-    if not self:_save(run.ctx, job, err) then return end
+    if not self:_save(run, err) then return end
     -- Other jobs due now run meanwhile; otherwise the timer waits for the first one due.
     self:pump()
 end
@@ -345,8 +359,6 @@ function Download:_run(run, book)
                     local ok, e = self.library:retireBeyond(ctx.store, job, #slices)
                     if not ok then io.stderr:write("kovelia: slice enumeration deferred: ", tostring(e and e.message), "\n") end
                     run.beyond_done = true
-                    self:_release()
-                    self.library:_maintain(ctx.store)
                     return self:_finish(run, "done")
                 end
                 return self:_finish(run, "partial")
@@ -360,7 +372,7 @@ function Download:_run(run, book)
                 if not self:_current(run) then return end
                 if not pub then return self:_stop(run, err) end
                 job.progress.files = job.progress.files + 1
-                if not self:_save(ctx, job) then return end
+                if not self:_save(run) then return end
                 next_slice()
             end)
         end
@@ -387,7 +399,7 @@ function Download:_run(run, book)
                 fetched[id] = f
                 run.pins[#run.pins + 1] = self.library:pinFiles(Library.filesOf(f))
             end
-            if not self:_save(ctx, job) then return end
+            if not self:_save(run) then return end
             next_chapter()
         end)
     end

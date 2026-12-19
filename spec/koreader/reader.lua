@@ -548,6 +548,75 @@ local function slice_readback(app, book, profile)
     print("PASS reader: review r9 committed slice survives SQLite read-back failure")
 end
 
+local function download_cleanup(app, book, profile)
+    local store, lib, download = app:account(), app.library, app.download
+    local spec = {kind = "range", family_key = "readback", profile = profile, chapter_ids = {"1", "2"}}
+    download.limits.max_chapters = 1
+    local function released()
+        assert(not download.running and not next(lib.pins) and not next(lib.suspended), "run, pins and family hold released")
+    end
+    local reset_at, fired, pinned
+    app:onDownloadChange(function(job)
+        if job.state ~= "running" or not download.running then return end
+        if next(lib.pins) and next(lib.suspended) then pinned = true end
+        if reset_at and job.progress.files == reset_at then
+            reset_at, fired = nil, true
+            download:reset()
+        end
+    end)
+    for _, n in ipairs({0, 1}) do
+        reset_at, fired = n, false
+        local manifests = app.reading.manifest_seq
+        local job = assert(download:enqueue(book, spec))
+        wait_until(function() return fired end, 10, "reset on running save " .. n)
+        released()
+        assert(app.reading.manifest_seq == manifests + n, "reset run stopped before next pack")
+        assert(store:deleteJob(job.job_id))
+    end
+    local pending = assert(download:enqueue(book, {kind = "range", family_key = "owner", profile = profile, chapter_ids = {"1"}}))
+    local previous = assert(download.running)
+    download:reset()
+    download:pump()
+    local replacement = assert(download.running)
+    assert(previous ~= replacement and next(app.reading.pack_pins))
+    download:_release(previous)
+    assert(download.running == replacement and next(lib.suspended) and next(replacement.pins), "late cleanup cannot release another run")
+    download:reset()
+    assert(store:deleteJob(pending.job_id))
+    wait_until(function() return not next(app.reading.pack_pins) end, 10, "old pack replies drained")
+    released()
+    for _, pub in ipairs(store:listPublications(book.ref.key, profile.key)) do
+        assert(pub.family_key ~= "owner#1", "cancelled pack cannot commit")
+    end
+    local conn = require("lua-ljsqlite3/init").open(store.root .. "/account.sqlite3")
+    local stmt = conn:prepare("CREATE TRIGGER keep_old BEFORE DELETE ON publications BEGIN SELECT RAISE(ABORT, 'keep'); END")
+    stmt:step(); stmt:close()
+    local scope = {book_key = book.ref.key, spec = {kind = "range", family_key = "readback", profile = profile,
+        chapter_ids = {"1", "2", "3", "4"}}}
+    assert(lib:retireBeyond(store, scope, 1))
+    assert(#lib.retire_retry == 2)
+    local cached = assert(lib:fragment(store, book.ref.key, "2", profile.key))
+    conn:exec("UPDATE fragments SET assets = 'true' WHERE chapter_id = '2'")
+    for _, async in ipairs({false, true}) do
+        if async then assert(store:deleteFragment(book.ref.key, "1", profile.key)) end
+        pinned = false
+        local job = assert(download:enqueue(book, spec))
+        if async then assert(download.running and next(lib.suspended), "worker reply pending") end
+        wait_until(function() return store:getJob(job.job_id).state == "failed" end, 10, "exception settled: " .. tostring(async))
+        assert(pinned and store:getJob(job.job_id).error.code == "DOWNLOAD_FAILED", "fault after real fragment pin")
+        released()
+    end
+    assert(store:putFragment(cached))
+    conn:exec("DROP TRIGGER keep_old")
+    conn:close()
+    assert(#lib.retire_retry == 2)
+    local kept = lib.retire_retry[1].pub
+    lib:_maintain(store)
+    assert(not next(lib.retire_retry) and not store:getPublication(kept.pub_id) and not lib:exists(kept.path),
+        "maintenance retries the family after reset and exceptions")
+    print("PASS reader: review r9 download reset and synchronous/asynchronous exception cleanup")
+end
+
 local scenario = function()
     local app = K.app()
     local bus = K.bus()
@@ -575,6 +644,7 @@ local scenario = function()
         local isolated = require("kovelia.services.application").new{data_dir = data_root .. "/slices",
             source = app.source, bus = bus, cover_key = require("kovelia.core.infra.hash").sha256}
         slice_readback(isolated, book, profile)
+        download_cleanup(isolated, book, profile)
         isolated:close()
     end
     native_sidecars(app)
