@@ -648,6 +648,7 @@ function ReaderPort:_settle()
 end
 
 function ReaderPort:suspend()
+    if self.suspended then return end
     ReaderPort.voidOpens()
     if self.publication and self.ready then
         local crossed = self:_settle()
@@ -661,7 +662,7 @@ function ReaderPort:suspend()
 end
 
 function ReaderPort:resume()
-    if not self.publication then return end
+    if not self.suspended or not self.publication then return end
     self.suspended = false
     self.generation = self.generation + 1
     if self.ready then

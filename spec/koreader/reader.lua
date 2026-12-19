@@ -1888,16 +1888,26 @@ local scenario = function()
                     end
                 end
             end
-            local function p12_chapter_5_requests()
-                return requests("/api/novel/hameln/100/chapter/5")
-            end
+            local enabled = Telemetry.enabled()
+            Telemetry.setEnabled(true)
+            local function polls() return Telemetry.snapshot().counters.bus_timer_callbacks or 0 end
+            local slow_path = "/api/novel/hameln/100/chapter/5"
+            results.handover_suspend = {}
             if ReaderUI.instance then ReaderUI.instance:onClose(); sleep(0.2) end
             for _, p12_queued in ipairs({false, true}) do
                 app:account():deleteFragment(book.ref.key, "5", profile.key)
-                ctl{op = "delay", prefix = "/api/novel/hameln/100/chapter/5", seconds = 2.5, times = 1}
+                local mark_log = #server_log()
+                ctl{op = "delay", prefix = slow_path, seconds = 2.5, times = 1}
                 local p12_job = assert(app.download:enqueue(book, {kind = "range", title = "休眠转发",
                     chapter_ids = {"5"}, family_key = "r8life" .. tostring(p12_queued)}))
-                wait_until(function() return app.download.running ~= nil and bus:inFlightCount() >= 1 end, 15, "slow download in flight")
+                local slow_index
+                wait_until(function()
+                    local log = server_log()
+                    for i = mark_log + 1, #log do
+                        if log[i].path == slow_path and log[i].arrived and not log[i].ts then slow_index = i; return true end
+                    end
+                end, 15, "slow download arrived and not yet answered")
+                assert(app.download.running and bus:inFlightCount() >= 1)
                 assert(bus:hasActiveTimer(), "bus poll timer active while the job runs")
                 local p12_terminal = 0
                 local function p12_count_terminal(job)
@@ -1913,9 +1923,11 @@ local scenario = function()
                     return p12_real_do(rui, file, ...)
                 end
                 local p12_captured, p12_delivered = nil, false
+                local started, before
                 local function p12_suspend()
                     p12_delivered = true
                     UIManager:broadcastEvent(Event:new("Suspend"))
+                    started, before = now(), polls()
                 end
                 UIManager.broadcastEvent = function(um, ev, ...)
                     local r = p12_real_b(um, ev, ...)
@@ -1935,9 +1947,17 @@ local scenario = function()
                 assert(not bus:hasActiveTimer(), "bus poll timer stopped while suspended")
                 assert(app.download.paused, "download queue paused")
                 wait_until(function() return app:account():getJob(p12_job.job_id).state == "queued" end, 10, "download requeued by suspend")
-                local p12_reqs, p12_mark = p12_chapter_5_requests(), #server_log()
                 sleep(1.0)
-                assert(#server_log() == p12_mark and p12_chapter_5_requests() == p12_reqs, "no download request during suspend")
+                wait_until(function() return server_log()[slow_index].ts end, 6, "delayed response completed")
+                local stopped, log = now(), server_log()
+                local callbacks = polls() - before
+                results.handover_suspend[#results.handover_suspend + 1] = {queued = p12_queued, start = started, stop = stopped,
+                    bus_timer_callbacks = callbacks, arrived = log[slow_index].arrived, answered = log[slow_index].ts}
+                assert(callbacks == 0, "no Bus timer callback during hand-over suspend")
+                assert(log[slow_index].arrived <= started and log[slow_index].ts > started, "request spans suspend")
+                for i = mark_log + 1, #log do
+                    assert(log[i].arrived < started or log[i].arrived > stopped, "request arrived during suspend")
+                end
                 local p12_held = app:account():getJob(p12_job.job_id)
                 assert(p12_held.state == "queued" and not p12_held.error and not next(p12_held.progress.failed or {}),
                     "download not recorded as a normal failure: " .. tostring(p12_held.state))
@@ -1948,9 +1968,10 @@ local scenario = function()
                 local p12_after = app:account():getJob(p12_job.job_id)
                 assert(not p12_after.error and not next(p12_after.progress.failed or {}), "download resumed cleanly")
                 assert(p12_terminal == 1, "download settled once after resume: " .. p12_terminal)
-                assert(not bus:isPaused(), "bus resumed")
+                assert(not bus:isPaused() and polls() > before, "bus resumed polling")
                 sleep(0.2)
             end
+            Telemetry.setEnabled(enabled)
             -- Success path: the temporary listener is removed once the document opens.
             local p12_ok_listener, p12_ok_opens = nil, 0
             local p12_real_ok = ReaderUI.doShowReader
@@ -2017,6 +2038,46 @@ local scenario = function()
             app.onSuspend, app.onResume = p12_real_as, p12_real_ar
             bus.onSuspend, bus.onResume = p12_real_bs, p12_real_br
             sleep(0.2)
+
+            -- The listener is already above the old reader when the hand-over calls onClose.
+            local old = ReaderUI.instance
+            local close, checkpoint = old.onClose, app.checkpoint
+            local events, expected, saved = {}, nil, nil
+            app.checkpoint = function(a, pub, pos, kind, ...)
+                local ok, err, id = checkpoint(a, pub, pos, kind, ...)
+                if ok then events[#events + 1] = kind end
+                return ok, err, id
+            end
+            app.onSuspend = function(a, ...)
+                events[#events + 1] = "app"
+                return p12_real_as(a, ...)
+            end
+            bus.onSuspend = function(b, ...)
+                events[#events + 1] = "bus"
+                saved = app:account():getProgress(book.ref.key)
+                return p12_real_bs(b, ...)
+            end
+            old.onClose = function(rui, ...)
+                assert(p12_listener_in_stack() and p12_on_stack(rui) and p.ui == rui and p.ready)
+                rui.onClose = close
+                assert(expected ~= p.last_xpointer, "position has not settled")
+                UIManager:broadcastEvent(Event:new("Suspend"))
+                return close(rui, ...)
+            end
+            local alternate = assert(call(function(cb)
+                app.reading:openChapter(book, "img10", {}, cb)
+            end, "handover to another publication"))
+            assert(alternate.path ~= current_file())
+            old.rolling:onGotoViewRel(1)
+            expected = old.document:getXPointer()
+            assert(expected and expected ~= p.last_xpointer and p.capture_timer, "page turn awaiting capture")
+            ReaderPort.open(alternate, {chapter_id = "img10", context = book})
+            wait_until(function() return bus:isPaused() end, 5, "listener suspended before onClose")
+            app.checkpoint, app.onSuspend, bus.onSuspend = checkpoint, p12_real_as, p12_real_bs
+            assert(table.concat(events, ",") == "suspend,app,bus", "listener order: " .. table.concat(events, ","))
+            assert(saved and saved.position.pub_id == p12_back.pub_id and saved.position.xpointer == expected, "position saved before Bus pause")
+            UIManager:broadcastEvent(Event:new("Resume"))
+            reader_open(function() ReaderPort.open(p12_back, {chapter_id = "1", context = book}) end, "reader after listener suspend")
         end
         p12_test()
         print("PASS reader: review r8 shared lifecycle (hand-over suspend/resume, listener removal, one pause per broadcast)")
@@ -2501,10 +2562,15 @@ local scenario = function()
             assert(cross_turns < 200, "the chapter boundary is reached")
         until p:_chapterIndex(cui, cui.document:getXPointer()) ~= start_index
         local t_cross = now()
-        cui.kovelia:onSuspend()
+        local generation = p.generation
+        UIManager:broadcastEvent(Event:new("Suspend"))
+        UIManager:broadcastEvent(Event:new("Suspend"))
+        assert(p.generation == generation + 1 and p.suspended, "one suspend per crossing")
         assert(now() - t_cross < 0.1, "suspended within 100 ms of the crossing")
         sleep(1)
-        cui.kovelia:onResume()
+        UIManager:broadcastEvent(Event:new("Resume"))
+        UIManager:broadcastEvent(Event:new("Resume"))
+        assert(p.generation == generation + 2 and not p.suspended, "one resume per crossing")
         wait_until(function() return #intents >= 1 end, ReaderPort.CHAPTER_DWELL + 5, "the chapter entered after the wake-up")
         sleep(ReaderPort.CHAPTER_DWELL + 1.5)
         app.sync.recordReading = real_record
@@ -2515,7 +2581,10 @@ local scenario = function()
         local puts = 0
         for i = log_mark + 1, #server_log() do
             local e = server_log()[i]
-            if e.method == "PUT" and e.path:find("^/api/user/read%-history/hameln/100") then puts = puts + 1 end
+            if e.method == "PUT" and e.path:find("^/api/user/read%-history/hameln/100") then
+                assert(e.user == "alice" and e.body == "4")
+                puts = puts + 1
+            end
         end
         assert(puts == 1, "one website progress write: " .. puts)
         results.review_r4_cross_suspend = {turns = cross_turns, intents = #intents, site_writes = puts}

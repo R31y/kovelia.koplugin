@@ -17,6 +17,7 @@ local process_suspended = false
 local function process_suspend()
     if process_suspended then return end
     process_suspended = true
+    if shared_port and shared_port.publication then shared_port:suspend() end
     require("kovelia.core.koreader.reader_port").onSystemSuspend()
     if shared_app then shared_app:onSuspend() end
     if shared_bus then shared_bus:onSuspend() end
