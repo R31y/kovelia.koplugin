@@ -294,6 +294,28 @@ return function(t)
         local scan_yields = 0
         t.ok(Verify.package(long_attr, "c.opf", members, function() scan_yields = scan_yields + 1; return true end), "a long attribute value")
         t.ok(os.clock() - t0 < 0.5 and scan_yields >= 6, "linear in its length and yields by bytes: " .. scan_yields)
+        local spaces = string.rep(" ", 300000)
+        t.ok(ok(spaces .. good:gsub("</package>", "</package" .. spaces .. ">") .. spaces), "long root whitespace")
+        local dense = string.rep("&#x31;", 310000)
+        local sample = '<r a="' .. dense .. '"/' .. spaces:sub(1, 30000) .. '>'
+        local last, longest, decoded = os.clock(), 0
+        local function measure()
+            local at = os.clock()
+            longest, last = math.max(longest, at - last), at
+            return true
+        end
+        t.ok(Verify.walk(sample, function(node) decoded = node.attrs.a end, measure))
+        measure()
+        t.ok(decoded == string.rep("1", 310000), "entities spanning scan boundaries")
+        t.ok(longest < 0.05, string.format("longest continuous entity scan %.4f s", longest))
+        local n = 0
+        local _, cancelled = Verify.walk(sample, function() error("cancelled during entity decoding") end, function()
+            n = n + 1
+            return n < 40
+        end)
+        t.eq(cancelled and cancelled.code, "CANCELLED")
+        t.ok(not ok((good:gsub("<package ", '<package ' .. string.rep("n", 1025) .. '="x" '))), "bounded XML names")
+        t.ok(not ok((good:gsub('c1.xhtml', 'c1.xhtml#' .. string.rep("x", 13000)))), "bounded href before fragment removal")
         -- An OPF near the 2 MiB metadata limit (28000 manifest items): walked within the bounds,
         -- in well under a second, yielding as it goes.
         local items = {}

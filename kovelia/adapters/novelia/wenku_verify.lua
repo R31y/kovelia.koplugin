@@ -137,7 +137,8 @@ local YIELD_SCAN_BYTES = 64 * 1024
 local NAME_START = "[%a_\128-\255]"
 local NAME_CONT = "[%w_%.%-\128-\255]"
 local NAME = NAME_START .. NAME_CONT .. "*"
-local QNAME = "^(" .. NAME .. ")(:?)(" .. NAME_CONT .. "*)"
+Verify.MAX_NAME_BYTES = 1024
+Verify.MAX_HREF_BYTES = 3 * 4096
 
 -- Checks that a parsed QName (no ':' or exactly one ':' with valid NCName on both sides) is valid.
 -- Returns prefix ("" if unprefixed), local_name; or nil if invalid.
@@ -214,28 +215,61 @@ local function find_char_yield(xml, pat, from, yield, since_ref)
     return false
 end
 
--- The attribute area of a start tag, consumed in order: name, '=', a quoted value, whitespace between.
--- Linear scan without overlapping patterns; rejects raw '<' inside attribute values, repeated QNames,
--- malformed QNames, or anything left over. Uses bounded chunk searches so huge attribute values yield
--- as they are scanned. Returns attrs (table), false (malformed), or nil + err (cancelled).
-local function attributes(text, yield, since_ref)
-    local out, n, pos, len = {}, 0, 1, #text
+local function read_name(text, pos)
+    local name = text:sub(pos, pos + Verify.MAX_NAME_BYTES):match("^[%w_%.%-:\128-\255]+")
+    if not name or #name > Verify.MAX_NAME_BYTES then return nil end
+    return name
+end
+
+-- Keep a reference spanning two chunks intact, without rescanning the whole attribute.
+local function attribute_value(text, first, last, yield, since_ref)
+    local parts
+    while first <= last do
+        local stop = math.min(first + YIELD_SCAN_BYTES - 1, last)
+        local chunk = text:sub(first, stop)
+        if chunk:find("<", 1, true) then return false end
+        if stop < last then
+            local amp = chunk:find("&[#%w]*$")
+            if amp and amp > 1 then
+                stop = first + amp - 2
+                chunk = chunk:sub(1, amp - 1)
+            end
+        end
+        local value = entities(chunk)
+        if not account_bytes(#chunk, yield, since_ref) then return nil, Errors.new("CANCELLED", "已取消") end
+        if not parts and stop == last then return value end
+        parts = parts or {}
+        parts[#parts + 1] = value
+        first = stop + 1
+    end
+    return parts and table.concat(parts) or ""
+end
+
+-- Parse in place so neither a long tag nor its whitespace tail needs a second full scan.
+local function attributes(text, pos, yield, since_ref)
+    local out, n = {}, 0
     while true do
         local s, se = find_char_yield(text, "%S", pos, yield, since_ref)
         if s == nil then return nil, se end
-        if not s then return out end
-        pos = s
-        -- Single linear scan of the attribute name (bounded per chunk).
-        local name_end, ne = find_char_yield(text, "[^%w_%.%-:\128-\255]", pos, yield, since_ref)
-        if name_end == nil then return nil, ne end
-        local name = name_end and text:sub(pos, name_end - 1) or text:sub(pos)
-        if #name == 0 or not split_qname(name) then return false end
-        pos = pos + #name
-        local eq, eqe = find_char_yield(text, "%S", pos, yield, since_ref)
+        if not s then return false end
+        local ch = text:sub(s, s)
+        if ch == ">" then return out, s + 1, false end
+        if ch == "/" then
+            local end_tag, err = find_char_yield(text, "%S", s + 1, yield, since_ref)
+            if end_tag == nil then return nil, err end
+            if not end_tag or text:sub(end_tag, end_tag) ~= ">" then return false end
+            return out, end_tag + 1, true
+        end
+        if s == pos then return false end
+        local name = read_name(text, s)
+        if not name or not split_qname(name) or out[name] ~= nil then return false end
+        n = n + 1
+        if n > Verify.MAX_ATTRIBUTES then return false end
+        if not account_bytes(#name, yield, since_ref) then return nil, Errors.new("CANCELLED", "已取消") end
+        local eq, eqe = find_char_yield(text, "%S", s + #name, yield, since_ref)
         if eq == nil then return nil, eqe end
         if not eq or text:sub(eq, eq) ~= "=" then return false end
-        pos = eq + 1
-        local qs, qse = find_char_yield(text, "%S", pos, yield, since_ref)
+        local qs, qse = find_char_yield(text, "%S", eq + 1, yield, since_ref)
         if qs == nil then return nil, qse end
         if not qs then return false end
         local q = text:sub(qs, qs)
@@ -243,15 +277,10 @@ local function attributes(text, yield, since_ref)
         local close, ce = find_literal_yield(text, q, qs + 1, yield, since_ref)
         if close == nil then return nil, ce end
         if not close then return false end
-        local raw_val = text:sub(qs + 1, close - 1)
-        if raw_val:find("<", 1, true) then return false end
-        if out[name] ~= nil then return false end
-        n = n + 1
-        if n > Verify.MAX_ATTRIBUTES then return false end
-        out[name] = entities(raw_val)
+        local value, e = attribute_value(text, qs + 1, close - 1, yield, since_ref)
+        if not value then return value, e end
+        out[name] = value
         pos = close + 1
-        -- Pairs are separated by whitespace.
-        if pos <= len and not text:sub(pos, pos):match("%s") then return false end
     end
 end
 
@@ -305,14 +334,15 @@ local function walk(xml, fn, yield)
     if xml:sub(1, 3) == "\239\187\191" then pos = 4 end
     local top = {ns = {xml = "http://www.w3.org/XML/1998/namespace"}, prefixes = 1, depth = 0}
     while true do
-        local s, se = find_literal_yield(xml, "<", pos, yield, since_ref)
-        if s == nil then return nil, se end
-        if not s then
-            -- Text after the closing root tag must be whitespace only.
-            if pos <= #xml and xml:find("%S", pos) then return false end
-            return top.depth == 0 and roots == 1
+        local s, se
+        if top.depth == 0 then
+            s, se = find_char_yield(xml, "%S", pos, yield, since_ref)
+            if s and xml:sub(s, s) ~= "<" then return false end
+        else
+            s, se = find_literal_yield(xml, "<", pos, yield, since_ref)
         end
-        if top.depth == 0 and s > pos and xml:sub(pos, s - 1):find("%S") then return false end
+        if s == nil then return nil, se end
+        if not s then return top.depth == 0 and roots == 1 end
         if xml:sub(s, s + 3) == "<!--" then
             local e, ce = find_literal_yield(xml, "-->", s + 4, yield, since_ref)
             if e == nil then return nil, ce end
@@ -338,58 +368,39 @@ local function walk(xml, fn, yield)
         elseif xml:sub(s + 1, s + 1) == "!" then
             return false
         else
-            local i, quote = s + 1, nil
-            while true do
-                local next_i, ne
-                if quote then
-                    next_i, ne = find_literal_yield(xml, quote, i, yield, since_ref)
-                else
-                    next_i, ne = find_char_yield(xml, "[\"'>]", i, yield, since_ref)
-                end
-                if next_i == nil then return nil, ne end
-                if not next_i then return false end
-                local ch = xml:sub(next_i, next_i)
-                if quote then quote = nil
-                elseif ch == ">" then i = next_i; break
-                else quote = ch end
-                i = next_i + 1
-            end
-            local body = xml:sub(s + 1, i - 1)
-            pos = i + 1
-            local close = body:sub(1, 1) == "/"
-            if close then body = body:sub(2) end
-            local prefix_or_name, colon, local_name = body:match(QNAME)
-            if not prefix_or_name or (colon == ":" and (local_name == "" or not local_name:find("^" .. NAME .. "$"))) then
-                return false
-            end
-            local qname = prefix_or_name .. colon .. local_name
-            local rest = body:sub(#qname + 1)
+            local close = xml:sub(s + 1, s + 1) == "/"
+            local start = s + (close and 2 or 1)
+            local qname = read_name(xml, start)
+            if not qname then return false end
+            local prefix, name = split_qname(qname)
+            if not prefix then return false end
+            if not account_bytes(#qname, yield, since_ref) then return nil, Errors.new("CANCELLED", "已取消") end
+            pos = start + #qname
             if close then
-                if top.depth == 0 or top.qname ~= qname or not rest:match("^%s*$") then return false end
-                top = top.parent_frame
+                local end_tag, err = find_char_yield(xml, "%S", pos, yield, since_ref)
+                if end_tag == nil then return nil, err end
+                if not end_tag or xml:sub(end_tag, end_tag) ~= ">" or top.qname ~= qname then return false end
+                pos, top = end_tag + 1, top.parent_frame
             else
-                local empty = rest:match("/%s*$") ~= nil
-                if empty then rest = rest:gsub("/%s*$", "") end
-                if rest ~= "" and not rest:match("^%s") then return false end
                 count = count + 1
                 if top.depth == 0 then roots = roots + 1 end
                 if roots > 1 or count > Verify.MAX_ELEMENTS or top.depth + 1 > Verify.MAX_DEPTH then return false end
-                local attrs, ae = attributes(rest, yield, since_ref)
-                if attrs == nil then return nil, ae end
-                if not attrs then return false end
+                local attrs, next_pos, empty = attributes(xml, pos, yield, since_ref)
+                if not attrs then return attrs, next_pos end
+                pos = next_pos
                 local ns, prefixes = top.ns, top.prefixes
                 for k, v in pairs(attrs) do
-                    local prefix = k == "xmlns" and "" or k:match("^xmlns:(.+)$")
-                    if prefix then
-                        if prefix ~= "" and not prefix:find("^" .. NAME .. "$") then return false end
+                    local declared = k == "xmlns" and "" or k:match("^xmlns:(.+)$")
+                    if declared then
+                        if declared ~= "" and not declared:find("^" .. NAME .. "$") then return false end
                         if #v > Verify.MAX_NS_URI_BYTES then return false end
                         if ns == top.ns then
                             ns = {}
                             for a, b in pairs(top.ns) do ns[a] = b end
                         end
-                        if ns[prefix] == nil then prefixes = prefixes + 1 end
+                        if ns[declared] == nil then prefixes = prefixes + 1 end
                         if prefixes > Verify.MAX_PREFIXES then return false end
-                        ns[prefix] = v
+                        ns[declared] = v
                     end
                 end
                 -- Verify attribute prefixes are bound and expanded names are unique using nested
@@ -410,8 +421,6 @@ local function walk(xml, fn, yield)
                         bucket[al] = true
                     end
                 end
-                local prefix = colon == ":" and prefix_or_name or ""
-                local name = colon == ":" and local_name or prefix_or_name
                 if prefix ~= "" and (ns[prefix] == nil or ns[prefix] == "") then return false end
                 local frame = {qname = qname, name = name, ns = ns, prefixes = prefixes, uri = ns[prefix], attrs = attrs,
                     parent = top.depth > 0 and top or nil, parent_frame = top, depth = top.depth + 1}
@@ -444,11 +453,14 @@ function Verify.rootfile(xml, yield)
 end
 
 -- An OPF href relative to the OPF's directory, as an archive member name (case kept).
-local function resolve(base_dir, href)
+local function resolve(base_dir, href, yield, budget)
+    if #href > Verify.MAX_HREF_BYTES then return nil end
+    if not account_bytes(#href * 2 + #base_dir, yield, budget) then return nil, Errors.new("CANCELLED", "已取消") end
     href = href:gsub("[#?].*$", ""):gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
     if href == "" or href:match("^%a[%w+.-]*:") or href:sub(1, 1) == "/" then return nil end
     local parts = {}
     for part in ((base_dir ~= "" and base_dir .. "/" or "") .. href):gmatch("[^/]+") do
+        if not account_bytes(#part + 1, yield, budget) then return nil, Errors.new("CANCELLED", "已取消") end
         if part == ".." then
             if #parts == 0 then return nil end
             parts[#parts] = nil
@@ -484,21 +496,19 @@ function Verify.package(xml, opf_path, members, yield)
         return false
     end
     local base_dir = opf_path:match("^(.*)/[^/]*$") or ""
-    local resolved, resolve_bytes = {}, 0
+    local resolved, budget = {}, {0}
     for idx, idref in ipairs(itemrefs) do
         local href = items[idref]
         if not href then return false end
         local member = resolved[href]
         if member == nil then
-            member = resolve(base_dir, href) or false
+            local err
+            member, err = resolve(base_dir, href, yield, budget)
+            if err then return nil, err end
             resolved[href] = member
-            resolve_bytes = resolve_bytes + #href
         end
         if not member or not (members and members[member]) then return false end
-        if (idx % YIELD_ELEMENTS == 0 or resolve_bytes >= YIELD_SCAN_BYTES) then
-            resolve_bytes = 0
-            if yield and not yield() then return nil, Errors.new("CANCELLED", "已取消") end
-        end
+        if idx % YIELD_ELEMENTS == 0 and yield and not yield() then return nil, Errors.new("CANCELLED", "已取消") end
     end
     return true
 end
