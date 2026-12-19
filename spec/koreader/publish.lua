@@ -528,9 +528,11 @@ local scenario = function()
     print("PASS wenku_volume: EPUB and TXT verified, CRC damage and web pages refused, ja refused")
 
     -- 6. P4 on the 63 MiB sample.
-    begin_stage("final")
+    local prepared_pid
     if p4_sample then
         ctl{op = "volume_file", volume = "p4.epub", path = p4_sample}
+        -- An idle exit during parent-side preparation must not count as a final-stage recycle.
+        wait_until(function() return not bus:_probeRunning() end, 75, "P4 preparation idle exit")
         local p = io.popen("sha256sum " .. string.format("%q", p4_sample)); local want = p:read("*a"):match("^(%x+)"); p:close()
         -- The parent's part: the staged file moved into an account and registered (one transaction).
         local SqlStore = require("kovelia.core.infra.sql_store")
@@ -546,6 +548,11 @@ local scenario = function()
             local acct = SqlStore.new{root = acct_root, methods = AccountDB.STORE_METHODS,
                 generation_methods = AccountDB.GENERATION_METHODS,
                 open = function() return AccountDB.open(acct_root .. "/account.sqlite3", {account_key = "p4"}) end}
+            if run_i == 1 then
+                prepared_pid = live_mem().pid
+                assert(prepared_pid ~= results.worker_after_volumes.end_pid, "worker changed during P4 preparation")
+                begin_stage("final")
+            end
             local commit_s
             local rv, re, rtotal = job("wenku_volume", {novel_id = wid, volume_id = "p4.epub", profile = wzh, p4_control = true}, function(r)
                 local c0 = Telemetry.monotonicNow()
@@ -591,9 +598,15 @@ local scenario = function()
         assert(verify_med * 10 <= 591, string.format("P4 after-download check %.1f ms", verify_med))
         print(string.format("PASS P4: %.2f MiB, download med %.0f ms (SHA-256 in the stream med %.1f ms vs libcrypto %.1f ms), read-back verify med %.0f ms (%.1f MiB read), parent commit med %.1f ms",
             last_v.bytes / 1048576, dl_med, sha_med, reference_ms, verify_med, read_med / 1048576, commit_med))
+    else
+        begin_stage("final")
     end
 
     results.worker_settled = settled("final", results.worker_idle)
+    if prepared_pid then
+        local final = results.worker_settled
+        assert(final.start_pid == prepared_pid and final.recycled == (prepared_pid ~= final.end_pid), "final starts after P4 preparation")
+    end
     local again
     bus:submit("ping", {}, nil, function(v) again = v end)
     wait_until(function() return again end, 15, "ping")
