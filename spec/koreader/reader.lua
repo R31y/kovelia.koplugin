@@ -589,11 +589,88 @@ local function sidecar_retirement(app)
         app.library.prefetch_budget = budget
         print("PASS reader: review r10 handmade data, CSS and book reviews survive eviction and retirement")
     end
+    do
+        local BookInfo = require("apps/filemanager/filemanagerbookinfo")
+        local util = require("util")
+        local saved_pagemap = G_reader_settings:readSetting("pagemap_chars_per_synthetic_page")
+        G_reader_settings:saveSetting("document_metadata_folder", "hash")
+        G_reader_settings:saveSetting("pagemap_chars_per_synthetic_page", 1000)
+        local ch = epub("hash-chapter", "chapter")
+        local vol_path = data_root .. "/hash-vol.epub"
+        assert(Epub.build{path = vol_path, title = "hash-volume", language = "zh-CN", source_url = "https://example.com/",
+            book_id = "hash-volume", revision = "1", chapters = {
+                {chapter_key = "1", title = "V1", xhtml = string.rep("<p>分册一。</p>", 60)},
+                {chapter_key = "2", title = "V2", xhtml = string.rep("<p>分册二。</p>", 60)},
+            }})
+        local vol_bytes = assert(util.readFromFile(vol_path))
+        local vol = assert(app.library:commitPublication(store, {book_key = "web:hameln:901", kind = "volume",
+            family_key = "hash-volume", profile_key = "zh", title = "hash-volume",
+            chapters = {{chapter_id = "1", title = "V1"}, {chapter_id = "2", title = "V2"}}},
+            vol_path, Hash.sha256(vol_bytes), #vol_bytes))
+        local wk = commit("hash-wenku", 1, true)
+        local function check_hash_menu(expect_items)
+            local before_n = #UIManager._window_stack
+            BookInfo.showBooksWithHashBasedMetadata()
+            assert(#UIManager._window_stack == before_n + 1, "hash metadata viewer shown")
+            local viewer = UIManager._window_stack[#UIManager._window_stack].widget
+            for _, item in ipairs(expect_items) do
+                assert(viewer.text:find(item, 1, true), "hash metadata viewer lists " .. item)
+            end
+            UIManager:close(viewer)
+        end
+        check_hash_menu({})
+        assert(not DocSettings:findSidecarFile(ch.path) and not DocSettings:findSidecarFile(vol.path)
+            and not DocSettings:findSidecarFile(wk.path), "hash mode does not pre-create sidecars without doc_props")
+        local ext = data_root .. "/external-new-hash.epub"
+        assert(Epub.build{path = ext, title = "ext-new", language = "zh-CN", source_url = "https://example.com/",
+            book_id = "ext-new", revision = "1", chapters = {{chapter_key = "1", title = "ext-new",
+                xhtml = string.rep("<p>hash-chapter正文。</p>", 90)}}})
+        reader_open(function() ReaderUI:showReader(ext) end, "external new hash book", true)
+        local ext_ui = ReaderUI.instance
+        local ext_is_new = ext_ui.document.is_new
+        local ext_pagemap = ext_ui.doc_settings:readSetting("pagemap_chars_per_synthetic_page")
+        local ext_has_pagemap = ext_ui.document:hasPageMap()
+        local ext_css = ext_ui.typeset.css
+        local ext_pages = ext_ui.document:getPageCount()
+        assert(ext_is_new and ext_pagemap == 1000 and ext_has_pagemap, "external new book initializes synthetic pagemap")
+        ext_ui:onClose()
+        sleep(0.2)
+        reader_open(function() ReaderUI:showReader(ch.path) end, "first open hash chapter")
+        local ch_ui = ReaderUI.instance
+        assert(ch_ui.document.is_new == ext_is_new, "hash chapter first open keeps is_new")
+        assert(ch_ui.doc_settings:readSetting("pagemap_chars_per_synthetic_page") == ext_pagemap,
+            "hash chapter first open matches external synthetic pagemap")
+        assert(ch_ui.document:hasPageMap() == ext_has_pagemap and ch_ui.typeset.css == ext_css
+            and ch_ui.document:getPageCount() == ext_pages, "hash chapter pagination and stylesheet match external new book")
+        assert(ch_ui.doc_props.title == "hash-chapter", "hash chapter uses real doc_props")
+        ch_ui:onClose()
+        sleep(0.2)
+        for _, pub in ipairs({vol, wk}) do
+            reader_open(function() ReaderUI:showReader(pub.path) end, "first open " .. pub.title)
+            assert(ReaderUI.instance.document.is_new, "first open keeps is_new: " .. pub.title)
+            ReaderUI.instance:onClose()
+            sleep(0.2)
+        end
+        check_hash_menu({"hash-chapter", "hash-volume", ch.path, vol.path, wk.path})
+        for _, p in ipairs({ext, ch.path, vol.path, wk.path}) do DocSettings:open(p):purge() end
+        if saved_pagemap ~= nil then G_reader_settings:saveSetting("pagemap_chars_per_synthetic_page", saved_pagemap)
+        else G_reader_settings:delSetting("pagemap_chars_per_synthetic_page") end
+        G_reader_settings:saveSetting("document_metadata_folder", original_location)
+        print("PASS reader: review r10 hash mode skips pre-created sidecars and keeps first-open semantics")
+    end
     for _, location in ipairs({"doc", "dir", "hash"}) do
         G_reader_settings:saveSetting("document_metadata_folder", location)
         for _, field in ipairs({"empty", "state", "annotations", "highlight", "bookmarks", "annotations_rolling", "backup", "broken"}) do
             local family = location .. field
-            local x = commit(family, 1)
+            local is_hash = location == "hash"
+            local x = commit(family, 1, is_hash)
+            if is_hash then
+                assert(not DocSettings:findSidecarFile(x.path), "hash location does not pre-create sidecar")
+                local seeded = DocSettings:open(x.path)
+                seeded:saveSetting("doc_props", {title = family})
+                seeded:saveSetting("partial_md5_checksum", assert(require("util").partialMD5(x.path)))
+                assert(seeded:flush())
+            end
             local file, where = DocSettings:findSidecarFile(x.path)
             assert(where == location, "configured sidecar location")
             local settings = DocSettings:open(x.path)
@@ -613,11 +690,11 @@ local function sidecar_retirement(app)
                 settings:saveSetting(field, {{text = "keep"}})
                 assert(settings:flush())
                 BookList.setBookInfoCacheProperty(x.path, "been_opened", false)
-                assert(commit(family, 1).path == x.path)
+                assert(commit(family, 1, is_hash).path == x.path)
                 assert(DocSettings:open(x.path):readSetting(field)[1].text == "keep", "recommit preserves user data")
             end
-            commit(family, 2)
-            commit(family, 3)
+            commit(family, 2, is_hash)
+            commit(family, 3, is_hash)
             local old = store:getPublication(x.pub_id)
             if field == "empty" or field == "state" then
                 assert(not old and not app.library:exists(x.path), "unannotated revision retired: " .. family)

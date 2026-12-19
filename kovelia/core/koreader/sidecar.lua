@@ -55,6 +55,12 @@ function Sidecar.isProtected(path)
 end
 
 local function prepare(path)
+    -- Hash-location listings index doc_props directly, while writing doc_props before first open
+    -- clears document.is_new and skips KOReader's first-open pagemap and stylesheet setup.
+    local reader_settings = rawget(_G, "G_reader_settings")
+    if reader_settings and reader_settings:readSetting("document_metadata_folder", "doc") == "hash" then
+        return
+    end
     local file = DocSettings:findSidecarFile(path)
     local primary, other
     visit_candidates(path, function(candidate)
