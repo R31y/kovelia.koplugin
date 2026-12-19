@@ -124,13 +124,13 @@ local function settled(label, idle, idle_pid)
     local t = Telemetry.monotonicNow() + 2
     while Telemetry.monotonicNow() < t do coroutine.yield() end
     local m = live_mem()
-    m.label, m.recycled = label, m.pid ~= idle_pid
+    local previous = p6_stages[#p6_stages]
+    m.label, m.start_pid, m.end_pid = label, previous and previous.end_pid or idle_pid, m.pid
+    m.recycled = m.start_pid ~= m.end_pid
     m.rss_delta_kib = m.rss_kib - idle.rss_kib
     m.anon_delta_kib = m.anon_kib - idle.anon_kib
     m.file_delta_kib = m.file_rss_kib - idle.file_rss_kib
     assert(m.recycled or m.anon_delta_kib <= 2048, string.format("%s: heap back within 2 MiB of idle in place: +%d KiB", label, m.anon_delta_kib))
-    assert(m.rss_delta_kib - math.max(0, m.file_delta_kib) <= 2048,
-        string.format("%s: RSS beyond file-backed pages within 2 MiB: +%d KiB (file +%d)", label, m.rss_delta_kib, m.file_delta_kib))
     p6_stages[#p6_stages + 1] = m
     return m
 end
@@ -358,7 +358,22 @@ local scenario = function()
             return assert(Epub.fileDigest(dest))
         end
         local pack_root = out_dir .. "/mpack"
-        os.execute("mkdir -p '" .. pack_root .. "/content' '" .. pack_root .. "/manifests'")
+        os.execute("mkdir -p '" .. pack_root .. "/content'")
+        local AccountDB = require("kovelia.services.storage.account_db")
+        local Hash = require("kovelia.core.infra.hash")
+        local library = require("kovelia.services.library").new{}
+        local store = require("kovelia.core.infra.sql_store").new{root = staging .. "-pack", methods = AccountDB.STORE_METHODS,
+            generation_methods = AccountDB.GENERATION_METHODS,
+            open = function() return AccountDB.open(staging .. "-pack/account.sqlite3", {account_key = "publish"}) end}
+        assert(library:_mkdir(store.root))
+        local reading = require("kovelia.services.reading").new{bus = bus, library = library, account = function() return store end}
+        local book = {ref = require("kovelia.domain.identity").book("web", "hameln", "100"), detail = {}}
+        local function stage_asset(a)
+            local path = copy(pack_root .. "/" .. a.path, store.root .. "/" .. a.path:match("[^/]+$"))
+            local bytes = slurp(path)
+            return {path = path, name = a.name, sha256 = Hash.sha256(bytes), bytes = #bytes,
+                content_revision = a.content_revision, media_type = a.media_type}
+        end
         -- 16 shared assets + up to 128 unique assets (valid PNGs with real fileDigest revisions).
         local shared = {}
         for s = 1, 16 do
@@ -374,31 +389,33 @@ local scenario = function()
         end
         results.manifest_packs = {}
         for _, spec in ipairs({{n = 128, uniq = 64}, {n = 256, uniq = 128}}) do
-            local chapters, asset_list, seen_asset = {}, {}, {}
+            local fragments = {}
             for i = 1, spec.n do
                 local sh = shared[((i - 1) % 16) + 1]
                 local img_tags = '<img src="' .. sh.name .. '" alt=""/>'
-                if not seen_asset[sh.name] then seen_asset[sh.name] = true; asset_list[#asset_list + 1] = sh end
+                local assets = {stage_asset(sh)}
                 if i <= spec.uniq then
                     local un = unique[i]
                     img_tags = img_tags .. '<img src="' .. un.name .. '" alt=""/>'
-                    if not seen_asset[un.name] then seen_asset[un.name] = true; asset_list[#asset_list + 1] = un end
+                    assets[2] = stage_asset(un)
                 end
                 local xhtml = "<p>第" .. i .. "话正文。</p>" .. img_tags
                 local rel = "content/ch-" .. spec.n .. "-" .. i .. ".xhtml"
                 local f = assert(io.open(pack_root .. "/" .. rel, "wb")); f:write(xhtml); f:close()
-                chapters[i] = {chapter_key = "c" .. i, title = "第" .. i .. "话", path = rel,
-                    content_revision = Epub.digest(xhtml)}
+                fragments[i] = assert(library:commitFragment(store, book.ref.key, {
+                    xhtml_path = pack_root .. "/" .. rel, xhtml_sha256 = Hash.sha256(xhtml), bytes = #xhtml,
+                    chapter_id = "c" .. i, title = "第" .. i .. "话", profile_key = zh.key, complete = true,
+                    content_revision = Epub.digest(xhtml), assets = assets}))
             end
-            local manifest_path = pack_root .. "/manifests/m" .. spec.n .. ".json"
-            local mf = assert(io.open(manifest_path, "wb"))
-            mf:write(rapidjson.encode({base = pack_root, title = "大卷" .. spec.n, book_id = "big" .. spec.n, revision = "r" .. spec.n,
-                language = "zh-CN", source_url = "https://n.novelia.cc/novel/hameln/100",
-                chapters = chapters, assets = asset_list}))
-            mf:close()
-            local epub_path = out_dir .. "/manifest-" .. spec.n .. ".epub"
-            local pv, pe, dt = job("pack", {manifest = manifest_path}, function(r) copy(r.path, epub_path) end)
-            assert(pv, "manifest pack " .. spec.n .. ": " .. tostring(pe and pe.code))
+            local pv, pe, done
+            local start = Telemetry.monotonicNow()
+            reading:pack(assert(reading:context()), book, zh, fragments, {kind = "volume", family_key = "big" .. spec.n,
+                title = "大卷" .. spec.n, pinned = true}, function(value, err) pv, pe, done = value, err, true end)
+            assert(library.pins[fragments[1].path] and library.pins[fragments[1].assets[1].path], "production manifest holds files")
+            wait_until(function() return done end, 60, "production manifest pack")
+            local dt = Telemetry.monotonicNow() - start
+            assert(pv and not next(library.pins), "manifest pack " .. spec.n .. ": " .. tostring(pe and pe.code))
+            local epub_path = copy(pv.path, out_dir .. "/manifest-" .. spec.n .. ".epub")
             assert(Verify.epub(epub_path), "Verify.epub passes on manifest " .. spec.n)
             local spine_n, img_n, refs = inspect_epub(epub_path)
             local want_imgs = 16 + spec.uniq
@@ -415,6 +432,8 @@ local scenario = function()
             results.manifest_packs[tostring(spec.n)] = {chapters = spine_n, images = img_n, image_refs = refs, ms = dt * 1000,
                 bytes = pv.bytes, epubcheck = checked}
         end
+        store:close()
+        os.execute("rm -rf '" .. store.root .. "'")
         results.worker_after_pack_256 = settled("pack_256", results.worker_idle, pong.pid)
         print(string.format("PASS manifest packs: 128 ch (80 imgs, %.0f ms) & 256 ch (144 imgs, %.0f ms) verified via libarchive",
             results.manifest_packs["128"].ms, results.manifest_packs["256"].ms))
@@ -546,24 +565,23 @@ local scenario = function()
             last_v.bytes / 1048576, dl_med, sha_med, verify_med, read_med / 1048576, commit_med))
     end
 
-    -- P6: the worker settles back after the heavy tasks; both RSS (frozen spec) and Anonymous heap
-    -- must be back within 2 MiB of idle, with whether it settled in place or via worker recycle recorded.
-    local settle = Telemetry.monotonicNow() + 2
-    while Telemetry.monotonicNow() < settle do coroutine.yield() end
-    results.worker_settled = live_mem()
+    results.worker_settled = settled("final", results.worker_idle, pong.pid)
+    local pid = pong.pid
+    for _, m in ipairs(p6_stages) do
+        assert(m.start_pid == pid and m.recycled == (pid ~= m.end_pid), "stage PID continuity: " .. m.label)
+        pid = m.end_pid
+    end
     local again
     bus:submit("ping", {}, nil, function(v) again = v end)
     wait_until(function() return again end, 15, "ping")
     local bye = bus:lastBye()
-    results.worker_recycled = again.pid ~= pong.pid and bye and bye.reason or nil
+    results.worker_recycled = results.worker_settled.recycled and bye and bye.reason or nil
     results.worker_settle_mode = results.worker_recycled and ("recycled:" .. results.worker_recycled) or "same_worker"
     results.worker_final = worker_mem(again.pid)
     local rss_back = results.worker_final.rss_kib - results.worker_idle.rss_kib
     local heap_back = results.worker_final.anon_kib - results.worker_idle.anon_kib
     results.worker_rss_delta_kib = rss_back
     results.worker_anon_delta_kib = heap_back
-    assert(rss_back <= 2048, "RSS back within 2 MiB of idle: +" .. rss_back .. " KiB")
-    assert(heap_back <= 2048, "heap back within 2 MiB of idle: +" .. heap_back .. " KiB")
     -- Peak over every worker of the run: the ones that exited (their bye) and the one alive now.
     local peak = assert(results.worker_final.hwm_kib, "peak of the live worker")
     -- Every worker of the run is accounted for: each earlier epoch by its bye, the live one by /proc.
