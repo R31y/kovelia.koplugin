@@ -21,6 +21,7 @@ local function ui_manager() return require("ui/uimanager") end
 
 local pending_open = {}
 local pending_seq = 0
+local lifecycle = {}
 -- Requests belong to the account they were made in and only the latest one may open: Kovelia opens
 -- its files itself (KOReader's showReader steps, without the metadata-archive restore) and the
 -- deferred opening is its own closure holding the request, checked when the document is about to
@@ -162,9 +163,11 @@ local function hand_over(t, current)
     if not provider then return refuse(t) end
     t.provider, t.seamless = ReaderUI:extendProvider(t.path, provider), current ~= nil
     local Event = require("ui/event")
-    -- ShowingReader removes both plugin hosts before the next tick.
-    t.listener = require("ui/widget/widget"):new{invisible = true,
-        onSuspend = ReaderPort.onSystemSuspend, onResume = ReaderPort.onSystemResume}
+    -- ShowingReader removes both plugin hosts before the next tick. The temporary window has no host
+    -- of its own, so it forwards the device lifecycle to whatever the composition root injected.
+    local suspend = lifecycle.suspend or ReaderPort.onSystemSuspend
+    local resume = lifecycle.resume or ReaderPort.onSystemResume
+    t.listener = require("ui/widget/widget"):new{invisible = true, onSuspend = suspend, onResume = resume}
     ui_manager():show(t.listener)
     if current then
         current.tearing_down, current.dithered = true, nil
@@ -197,6 +200,12 @@ end
 
 function ReaderPort.onSystemResume()
     system_suspended = false
+end
+
+-- Injected by the composition root: the process-wide lifecycle that also pauses/wakes the shared
+-- Application and WorkerBus when a hand-over window is the only receiver of the broadcast.
+function ReaderPort.setLifecycle(hooks)
+    lifecycle = hooks or {}
 end
 
 -- fn() -> the current account's store: ReaderPort.open refuses a publication of another account.

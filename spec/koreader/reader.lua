@@ -1804,6 +1804,160 @@ local scenario = function()
     end
 
     do
+        -- Review r8 P1-2: the temporary hand-over window forwards the device lifecycle to the shared
+        -- Application and WorkerBus; Suspend/Resume reach it through the real UIManager broadcast.
+        local function p12_test()
+            local p12_real_b = UIManager.broadcastEvent
+            local p12_target = assert(call(function(cb) app.reading:openChapter(book, "4", {}, cb) end, "r8 lifecycle target"))
+            local function p12_on_stack(widget)
+                for _, entry in ipairs(UIManager._window_stack) do
+                    if entry.widget == widget then return true end
+                end
+                return false
+            end
+            local function p12_listener_in_stack()
+                for i = #UIManager._window_stack, 1, -1 do
+                    local w = UIManager._window_stack[i].widget
+                    if rawget(w, "invisible") == true and rawget(w, "onSuspend") ~= nil and rawget(w, "onResume") ~= nil then
+                        return w
+                    end
+                end
+            end
+            local function p12_chapter_5_requests()
+                return requests("/api/novel/hameln/100/chapter/5")
+            end
+            if ReaderUI.instance then ReaderUI.instance:onClose(); sleep(0.2) end
+            for _, p12_queued in ipairs({false, true}) do
+                app:account():deleteFragment(book.ref.key, "5", profile.key)
+                ctl{op = "delay", prefix = "/api/novel/hameln/100/chapter/5", seconds = 2.5, times = 1}
+                local p12_job = assert(app.download:enqueue(book, {kind = "range", title = "休眠转发",
+                    chapter_ids = {"5"}, family_key = "r8life" .. tostring(p12_queued)}))
+                wait_until(function() return app.download.running ~= nil and bus:inFlightCount() >= 1 end, 15, "slow download in flight")
+                assert(bus:hasActiveTimer(), "bus poll timer active while the job runs")
+                local p12_terminal = 0
+                local function p12_count_terminal(job)
+                    if job.job_id == p12_job.job_id and (job.state == "done" or job.state == "failed" or job.state == "partial") then
+                        p12_terminal = p12_terminal + 1
+                    end
+                end
+                app:onDownloadChange(p12_count_terminal)
+                local p12_opens = 0
+                local p12_real_do = ReaderUI.doShowReader
+                ReaderUI.doShowReader = function(rui, file, ...)
+                    if file == p12_target.path then p12_opens = p12_opens + 1 end
+                    return p12_real_do(rui, file, ...)
+                end
+                local p12_captured, p12_delivered = nil, false
+                local function p12_suspend()
+                    p12_delivered = true
+                    UIManager:broadcastEvent(Event:new("Suspend"))
+                end
+                UIManager.broadcastEvent = function(um, ev, ...)
+                    local r = p12_real_b(um, ev, ...)
+                    if ev.handler == "onShowingReader" and ReaderPort.isRequested(p12_target.path) then
+                        p12_captured = p12_captured or p12_listener_in_stack()
+                        if p12_queued then UIManager:nextTick(p12_suspend) else p12_suspend() end
+                    end
+                    return r
+                end
+                ReaderPort.open(p12_target, {chapter_id = "4", user = true, context = book})
+                wait_until(function() return p12_delivered end, 10, "suspend broadcast")
+                UIManager.broadcastEvent = p12_real_b
+                ReaderUI.doShowReader = p12_real_do
+                assert(p12_captured ~= nil, "temporary hand-over listener captured")
+                assert(p12_opens == 0, "queued open revoked: " .. p12_opens)
+                assert(bus:isPaused(), "shared bus paused by the hand-over suspend")
+                assert(not bus:hasActiveTimer(), "bus poll timer stopped while suspended")
+                assert(app.download.paused, "download queue paused")
+                wait_until(function() return app:account():getJob(p12_job.job_id).state == "queued" end, 10, "download requeued by suspend")
+                local p12_reqs, p12_mark = p12_chapter_5_requests(), #server_log()
+                sleep(1.0)
+                assert(#server_log() == p12_mark and p12_chapter_5_requests() == p12_reqs, "no download request during suspend")
+                local p12_held = app:account():getJob(p12_job.job_id)
+                assert(p12_held.state == "queued" and not p12_held.error and not next(p12_held.progress.failed or {}),
+                    "download not recorded as a normal failure: " .. tostring(p12_held.state))
+                assert(not p12_on_stack(p12_captured), "temporary listener removed after refusal")
+                UIManager:broadcastEvent(Event:new("Resume"))
+                wait_until(function() return app:account():getJob(p12_job.job_id).state == "done" end, 30, "download after resume")
+                wait_until(function() return not bus:hasActiveTimer() end, 10, "bus timer idle after resume")
+                local p12_after = app:account():getJob(p12_job.job_id)
+                assert(not p12_after.error and not next(p12_after.progress.failed or {}), "download resumed cleanly")
+                assert(p12_terminal == 1, "download settled once after resume: " .. p12_terminal)
+                assert(not bus:isPaused(), "bus resumed")
+                sleep(0.2)
+            end
+            -- Success path: the temporary listener is removed once the document opens.
+            local p12_ok_listener, p12_ok_opens = nil, 0
+            local p12_real_ok = ReaderUI.doShowReader
+            ReaderUI.doShowReader = function(rui, file, ...)
+                if file == p12_target.path then p12_ok_opens = p12_ok_opens + 1 end
+                return p12_real_ok(rui, file, ...)
+            end
+            UIManager.broadcastEvent = function(um, ev, ...)
+                local r = p12_real_b(um, ev, ...)
+                if ev.handler == "onShowingReader" and ReaderPort.isRequested(p12_target.path) then
+                    p12_ok_listener = p12_ok_listener or p12_listener_in_stack()
+                end
+                return r
+            end
+            ReaderPort.open(p12_target, {chapter_id = "4", user = true, context = book})
+            wait_until(function() return p.ready and p.publication and p.publication.path == p12_target.path end, 30, "successful hand-over open")
+            UIManager.broadcastEvent = p12_real_b
+            ReaderUI.doShowReader = p12_real_ok
+            assert(p12_ok_listener ~= nil and p12_ok_opens == 1 and not p12_on_stack(p12_ok_listener), "listener removed after success")
+            -- Exception path: a crash during the hand-over still removes the listener and drops the request.
+            ReaderUI.instance:onClose()
+            sleep(0.2)
+            local p12_bad_listener, p12_crash = nil, 0
+            local p12_real_repaint = UIManager.forceRePaint
+            UIManager.forceRePaint = function(um, ...)
+                if ReaderPort.isRequested(p12_target.path) then
+                    p12_crash = p12_crash + 1
+                    error("r8 lifecycle hand-over failure")
+                end
+                return p12_real_repaint(um, ...)
+            end
+            UIManager.broadcastEvent = function(um, ev, ...)
+                local r = p12_real_b(um, ev, ...)
+                if ev.handler == "onShowingReader" and ReaderPort.isRequested(p12_target.path) then
+                    p12_bad_listener = p12_bad_listener or p12_listener_in_stack()
+                end
+                return r
+            end
+            ReaderPort.open(p12_target, {chapter_id = "4", user = true, context = book})
+            sleep(0.8)
+            UIManager.broadcastEvent = p12_real_b
+            UIManager.forceRePaint = p12_real_repaint
+            assert(p12_bad_listener ~= nil and p12_crash == 1, "hand-over crashed once: " .. p12_crash)
+            assert(not p12_on_stack(p12_bad_listener) and not ReaderPort.isRequested(p12_target.path) and not ReaderPort.isPending(p12_target.path),
+                "listener removed and request dropped after a crash")
+            -- A normal suspend with a ReaderUI host pauses the shared queues and Bus once, also on a repeated delivery.
+            local p12_back = assert(call(function(cb) app.reading:openChapter(book, "1", {}, cb) end, "r8 lifecycle reader"))
+            reader_open(function() ReaderPort.open(p12_back, {chapter_id = "1", user = true, context = book}) end, "r8 lifecycle reader")
+            local p12_app_s, p12_app_r, p12_bus_s, p12_bus_r = 0, 0, 0, 0
+            local p12_real_as, p12_real_ar = app.onSuspend, app.onResume
+            local p12_real_bs, p12_real_br = bus.onSuspend, bus.onResume
+            app.onSuspend = function(a, ...) p12_app_s = p12_app_s + 1; return p12_real_as(a, ...) end
+            app.onResume = function(a, ...) p12_app_r = p12_app_r + 1; return p12_real_ar(a, ...) end
+            bus.onSuspend = function(b, ...) p12_bus_s = p12_bus_s + 1; return p12_real_bs(b, ...) end
+            bus.onResume = function(b, ...) p12_bus_r = p12_bus_r + 1; return p12_real_br(b, ...) end
+            UIManager:broadcastEvent(Event:new("Suspend"))
+            UIManager:broadcastEvent(Event:new("Suspend"))
+            assert(p12_app_s == 1 and p12_bus_s == 1 and app.download.paused and bus:isPaused() and not bus:hasActiveTimer(),
+                "shared services paused once per suspend: app=" .. p12_app_s .. " bus=" .. p12_bus_s)
+            UIManager:broadcastEvent(Event:new("Resume"))
+            UIManager:broadcastEvent(Event:new("Resume"))
+            assert(p12_app_r == 1 and p12_bus_r == 1 and not app.download.paused and not bus:isPaused(),
+                "shared services resumed once per resume: app=" .. p12_app_r .. " bus=" .. p12_bus_r)
+            app.onSuspend, app.onResume = p12_real_as, p12_real_ar
+            bus.onSuspend, bus.onResume = p12_real_bs, p12_real_br
+            sleep(0.2)
+        end
+        p12_test()
+        print("PASS reader: review r8 shared lifecycle (hand-over suspend/resume, listener removal, one pause per broadcast)")
+    end
+
+    do
         -- Review r5 P1-6: stale mirror before _checkLanguage; user changes only the reading mode via
         -- the reader menu while chapter download spans the delayed reconciliation. Both the opened
         -- publication and the saved preference must use GlobalDB's authoritative translator order.

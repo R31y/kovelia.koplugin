@@ -10,6 +10,25 @@ local Config = require("kovelia.core.config")
 
 -- A process-wide bus: plugin instances come and go with documents, the worker should not.
 local shared_bus, shared_app, shared_port, active_controller
+local process_suspended = false
+
+-- One device suspend/resume per process: a broadcast reaches every window (FileManager, ReaderUI, the
+-- hand-over listener), but the shared services pause and wake once.
+local function process_suspend()
+    if process_suspended then return end
+    process_suspended = true
+    require("kovelia.core.koreader.reader_port").onSystemSuspend()
+    if shared_app then shared_app:onSuspend() end
+    if shared_bus then shared_bus:onSuspend() end
+end
+
+local function process_resume()
+    if not process_suspended then return end
+    process_suspended = false
+    require("kovelia.core.koreader.reader_port").onSystemResume()
+    if shared_bus then shared_bus:onResume() end
+    if shared_app then shared_app:onResume() end
+end
 
 local Kovelia = WidgetContainer:extend{name = Config.namespace, is_doc_only = false}
 
@@ -227,16 +246,12 @@ end
 -- Pending/handed opens are voided unconditionally on suspend (even when no reader is attached yet).
 -- The reader position is written before the bus stops (ARCHITECTURE 7).
 function Kovelia:onSuspend()
-    require("kovelia.core.koreader.reader_port").onSystemSuspend()
     self:_reader("onSuspend")
-    if shared_app then shared_app:onSuspend() end
-    if shared_bus then shared_bus:onSuspend() end
+    process_suspend()
 end
 function Kovelia:onResume()
-    require("kovelia.core.koreader.reader_port").onSystemResume()
-    if shared_bus then shared_bus:onResume() end
+    process_resume()
     self:_reader("onResume")
-    if shared_app then shared_app:onResume() end
 end
 function Kovelia:onNetworkConnected()
     if shared_bus then shared_bus:onNetworkConnected() end
@@ -247,5 +262,6 @@ function Kovelia:onNetworkDisconnected() if shared_bus then shared_bus:onNetwork
 
 -- Direct cold opens may reach the host archive before plugins load; isolation starts here.
 require("kovelia.core.koreader.reader_port").install(Kovelia.ownsFile)
+require("kovelia.core.koreader.reader_port").setLifecycle{suspend = process_suspend, resume = process_resume}
 
 return Kovelia
