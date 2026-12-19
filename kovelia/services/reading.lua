@@ -193,7 +193,7 @@ function Reading:pack(ctx, book, profile, fragments, meta, done)
         for i, f in ipairs(fragments) do list[i] = {chapter_id = f.chapter_id, title = f.title} end
         local pub, ce = self.library:commitPublication(ctx.store, {book_key = book.ref.key, kind = meta.kind,
             family_key = meta.family_key, profile_key = profile.key, title = meta.title, chapters = list, pinned = meta.pinned,
-            format = "epub"}, res.path, res.sha256, res.bytes)
+            format = "epub", beyond = meta.beyond}, res.path, res.sha256, res.bytes)
         if not pub then return done(nil, ce) end
         done(pub)
     end, meta.foreground)

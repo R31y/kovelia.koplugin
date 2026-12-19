@@ -356,10 +356,9 @@ function Download:_run(run, book)
             local title = spec.title or ""
             if #slices > 1 then title = title .. string.format("（%d/%d）", n, #slices) end
             self.reading:pack(ctx, book, profile, list, {kind = spec.kind, family_key = spec.family_key .. "#" .. n,
-                pinned = true, title = self.reading.title(book) .. " — " .. title}, function(pub, err)
+                pinned = true, beyond = run.beyond, title = self.reading.title(book) .. " — " .. title}, function(pub, err)
                 if not self:_current(run) then return end
                 if not pub then return self:_stop(run, err) end
-                if run.beyond then self.library:committedSlice(run.beyond, n) end
                 job.progress.files = job.progress.files + 1
                 if not self:_save(ctx, job) then return end
                 next_slice()

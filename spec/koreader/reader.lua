@@ -499,6 +499,55 @@ local function signed_jumps(app, book, pub, p)
     print("PASS reader: review r9 signed jumps (one outbox and PUT, both revocations, logout during attach)")
 end
 
+local function slice_readback(app, book, profile)
+    local store, lib = app:account(), app.library
+    local function run(ids, limit, state)
+        app.download.limits.max_chapters = limit
+        local job = assert(app.download:enqueue(book, {kind = "range", family_key = "readback", profile = profile, chapter_ids = ids}))
+        wait_until(function() return store:getJob(job.job_id).state == state end, 30, "slice read-back: " .. state)
+        return store:getJob(job.job_id)
+    end
+    local function latest(n)
+        for _, pub in ipairs(assert(store:listPublications(book.ref.key, profile.key))) do
+            if pub.family_key == "readback#" .. n then return pub end
+        end
+    end
+    run({"1", "2", "3"}, 1, "done")
+    local x = assert(latest(2))
+    local scope = run({"1", "3", "2"}, 1, "done")
+    local a, higher = assert(latest(2)), assert(latest(3))
+    local conn = require("lua-ljsqlite3/init").open(store.root .. "/account.sqlite3")
+    local stmt = conn:prepare("CREATE TRIGGER keep_old BEFORE DELETE ON publications BEGIN SELECT RAISE(ABORT, 'keep'); END")
+    stmt:step(); stmt:close()
+    assert(lib:retireBeyond(store, scope, 1))
+    assert(#lib.retire_retry == 4, "two revisions of each higher slice await retirement")
+    conn:exec("DROP TRIGGER keep_old")
+    -- The third revision retires X after the transaction but before the new publication is read back.
+    local protect, hidden = lib.is_protected, false
+    lib.is_protected = function(path)
+        if path == x.path then
+            conn:exec("ALTER TABLE publications RENAME COLUMN title TO hidden")
+            hidden = true
+        end
+        return protect(path)
+    end
+    local failed = run({"1", "4", "2", "3"}, 2, "failed")
+    lib.is_protected = protect
+    assert(hidden and failed.error.code == "STORAGE_READ" and failed.progress.files == 1, "post-commit query failed")
+    conn:exec("ALTER TABLE publications RENAME COLUMN hidden TO title")
+    conn:close()
+    local b = assert(latest(2))
+    assert(b.pub_id ~= a.pub_id and not store:getPublication(x.pub_id) and not lib:exists(x.path), "oldest revision retired")
+    assert(#lib.retire_retry == 2 and lib:exists(higher.path), "uncommitted higher slice still pending")
+    for _, item in ipairs(lib.retire_retry) do assert(item.pub.family_key == "readback#3", "only higher slices retained") end
+    lib:_maintain(store)
+    for _, pub in ipairs({a, b}) do
+        assert(not assert(store:getPublication(pub.pub_id)).archived and lib:exists(pub.path), "committed slice keeps A and B")
+    end
+    assert(not store:getPublication(higher.pub_id) and not lib:exists(higher.path) and not next(lib.suspended))
+    print("PASS reader: review r9 committed slice survives SQLite read-back failure")
+end
+
 local scenario = function()
     local app = K.app()
     local bus = K.bus()
@@ -522,6 +571,12 @@ local scenario = function()
         isolated:close()
     end
 
+    do
+        local isolated = require("kovelia.services.application").new{data_dir = data_root .. "/slices",
+            source = app.source, bus = bus, cover_key = require("kovelia.core.infra.hash").sha256}
+        slice_readback(isolated, book, profile)
+        isolated:close()
+    end
     native_sidecars(app)
     sidecar_retirement(app)
     do

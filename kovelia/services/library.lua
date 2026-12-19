@@ -203,11 +203,7 @@ function Library:suspendBeyond(store, job)
     local key = beyondKey(account, scope)
     self.suspended[key] = (self.suspended[key] or 0) + 1
     self.stores[account] = store
-    return {store = store, scope = scope, key = key, slices = {}}
-end
-
-function Library:committedSlice(hold, n)
-    hold.slices[#hold.slices + 1] = n
+    return {store = store, scope = scope, key = key, max_slice = 0}
 end
 
 -- complete: the run already replaced the family's scope with retireBeyond. Otherwise the slices this
@@ -215,9 +211,8 @@ end
 function Library:releaseBeyond(hold, complete)
     local left = (self.suspended[hold.key] or 1) - 1
     self.suspended[hold.key] = left > 0 and left or nil
-    if complete or #hold.slices == 0 then return end
-    local max_slice = 0
-    for _, n in ipairs(hold.slices) do if n > max_slice then max_slice = n end end
+    local max_slice = hold.max_slice
+    if complete or max_slice == 0 then return end
     local pending = self.beyond_retry[hold.key]
     if pending then pending.count = math.max(pending.count, max_slice) end
     local account = acct_key(hold.store)
@@ -353,6 +348,11 @@ function Library:commitPublication(store, meta, staged, sha256, bytes)
         if created then os.remove(path) end
         self.budget_pending[acct_key(store)] = true
         return nil, e
+    end
+    -- The transaction is durable even if maintenance or the final read-back fails.
+    local hold = meta.beyond
+    if hold and hold.store == store then
+        hold.max_slice = math.max(hold.max_slice, slice_number(meta, hold.scope) or 0)
     end
     if self.sidecar then self.sidecar.prepare(path) end
     -- A re-committed publication is now current again: cancel any stale queued retirement for it.
