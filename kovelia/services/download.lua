@@ -342,7 +342,8 @@ function Download:_run(run, book)
             local slice = slices[n]
             if not slice then
                 if not next(job.progress.failed) then
-                    self.library:retireBeyond(ctx.store, job, #slices)
+                    local ok, e = self.library:retireBeyond(ctx.store, job, #slices)
+                    if not ok then io.stderr:write("kovelia: slice enumeration deferred: ", tostring(e and e.message), "\n") end
                     run.beyond_done = true
                     self:_release()
                     self.library:_maintain(ctx.store)

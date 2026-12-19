@@ -183,6 +183,34 @@ return function(t)
         t.ok(exists(single.path), "the publication just added stays")
     end)
 
+    t.test("Library: failed publication settles its orphan after release before evicting a valid publication", function()
+        for _, failure in ipairs({"placement", "transaction"}) do
+            local store, lib = account(), Library.new{prefetch_budget = 100}
+            local a = assert(lib:commitPublication(store, meta("A", "p1", false), staged("A", string.rep("a", 80)), "sha-A", 80))
+            local m = meta("B", "p1", false)
+            m.chapters = {{chapter_id = "3", title = "B"}}
+            local b = assert(lib:commitFragment(store, m.book_key, {xhtml_path = staged("B", string.rep("b", 40)),
+                xhtml_sha256 = string.rep("b", 64), chapter_id = "3", profile_key = "p1", content_revision = "r3",
+                bytes = 40, title = "B", complete = true, assets = {}}))
+            local pins = lib:pinFiles(Library.filesOf(b))
+            local path = tmp .. "/missing"
+            if failure == "transaction" then
+                path = staged("pubB")
+                local c = require("lua-ljsqlite3/init").open(store.root .. "/account.sqlite3")
+                local stmt = c:prepare("CREATE TRIGGER deny BEFORE INSERT ON publications BEGIN SELECT RAISE(ABORT, 'deny'); END")
+                stmt:step(); stmt:close(); c:close()
+            end
+            local pub, e = lib:commitPublication(store, m, path, "sha-B", 10)
+            t.ok(not pub and e and exists(b.path))
+            lib:unpinFiles(pins)
+            lib:evictPrefetch(store)
+            t.ok(exists(a.path) and store:getPublication(a.pub_id), failure .. ": A survives the failed commit")
+            t.ok(not exists(b.path) and not store:getFragment(m.book_key, "3", "p1"), "B's orphan went first")
+            t.eq(lib:prefetchUsage(store), 80)
+            t.eq(lib.budget_pending[store.root], nil)
+        end
+    end)
+
     t.test("Library: a fragment whose deletion fails keeps the content file it shares with a deleted one", function()
         local store = account()
         local lib = Library.new{}
@@ -251,6 +279,29 @@ return function(t)
         t.eq(#lib.retire_retry, 0)
         t.ok(exists(pub.path) and store:getPublication(pub.pub_id))
         c:close()
+    end)
+
+    t.test("Library: failed initial slice enumeration retries only the latest unheld family scope", function()
+        local store, lib = account(), Library.new{}
+        local job = {book_key = "web:hameln:1", spec = {kind = "volume", family_key = "vol", profile = {key = "p1"},
+            chapter_ids = {"1", "2"}}}
+        local a = assert(lib:commitPublication(store, meta("vol#2"), staged("enum2"), "sha-2", 10))
+        local b = assert(lib:commitPublication(store, meta("vol#3"), staged("enum3"), "sha-3", 10))
+        local c = require("lua-ljsqlite3/init").open(store.root .. "/account.sqlite3")
+        c:exec("ALTER TABLE publications RENAME COLUMN seq TO hidden")
+        local ok, e = lib:retireBeyond(store, job, 1)
+        t.ok(not ok and e and #lib.retire_retry == 0)
+        lib:_maintain(store)
+        c:exec("ALTER TABLE publications RENAME COLUMN hidden TO seq"); c:close()
+        local hold = lib:suspendBeyond(store, job)
+        lib:_maintain(store)
+        t.ok(exists(a.path) and exists(b.path), "enumeration waits for the run")
+        lib:committedSlice(hold, 2)
+        lib:releaseBeyond(hold, false)
+        lib:_maintain(store)
+        t.ok(not exists(b.path) and not store:getPublication(b.pub_id), "retry retires the third slice")
+        t.ok(exists(a.path) and store:getPublication(a.pub_id), "partial run restored the second slice")
+        t.ok(not next(lib.beyond_retry))
     end)
 
     t.test("Library: a second slice restored with different content retains both revisions", function()

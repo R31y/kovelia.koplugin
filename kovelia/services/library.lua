@@ -31,7 +31,8 @@ function Library.new(opts)
     opts = opts or {}
     return setmetatable({lfs = filesystem(), is_protected = opts.is_protected or Library.hasSidecar,
         prefetch_budget = opts.prefetch_budget or Library.PREFETCH_BUDGET, active = opts.active, pins = {},
-        orphans = {}, leftover = {}, retire_retry = {}, suspended = {}, stores = setmetatable({}, {__mode = "v"})}, Library)
+        orphans = {}, leftover = {}, retire_retry = {}, suspended = {},
+        budget_pending = {}, beyond_retry = {}, stores = setmetatable({}, {__mode = "v"})}, Library)
 end
 
 local function fkey(book_key, chapter_id, profile_key) return book_key .. "\0" .. chapter_id .. "\0" .. profile_key end
@@ -214,6 +215,8 @@ function Library:releaseBeyond(hold, complete)
     if complete or #hold.slices == 0 then return end
     local max_slice = 0
     for _, n in ipairs(hold.slices) do if n > max_slice then max_slice = n end end
+    local pending = self.beyond_retry[hold.key]
+    if pending then pending.count = math.max(pending.count, max_slice) end
     local account = acct_key(hold.store)
     local kept = {}
     for _, item in ipairs(self.retire_retry) do
@@ -234,8 +237,17 @@ function Library:retireBeyond(store, job, count)
             item.scope = scope
         end
     end
+    return self:_enumerateBeyond(store, scope)
+end
+
+function Library:_enumerateBeyond(store, scope)
+    local key = beyondKey(acct_key(store), scope)
     local pubs, e = store:listPublications(scope.book_key, scope.profile_key)
-    if not pubs then return nil, e end
+    if not pubs then
+        self.beyond_retry[key] = scope
+        return nil, e
+    end
+    self.beyond_retry[key] = nil
     for _, pub in ipairs(pubs) do
         if beyond(pub, scope) then
             self:_retire(store, pub, "beyond", scope)
@@ -285,6 +297,9 @@ function Library:_maintain(store)
             self.retire_retry[#self.retire_retry + 1] = item
         end
     end
+    for key, scope in pairs(self.beyond_retry) do
+        if key == beyondKey(akey, scope) and not self.suspended[key] then self:_enumerateBeyond(store, scope) end
+    end
     local files = {}
     for path, ak in pairs(self.leftover) do if ak == akey then files[path] = true end end
     for path, ak in pairs(self.orphans) do
@@ -324,7 +339,8 @@ function Library:commitPublication(store, meta, staged, sha256, bytes)
     local path = store.root .. "/files/" .. pub_id .. "." .. format
     local placed, created = self:_place(staged, path)
     if not placed then
-        self:evictPrefetch(store)
+        -- The caller releases its active chapter or download pins before running the budget pass.
+        self.budget_pending[acct_key(store)] = true
         return nil, Errors.new("DISK_FULL", "无法保存书籍文件")
     end
     local res, e = store:commitPublication({pub_id = pub_id, book_key = meta.book_key, kind = meta.kind,
@@ -332,8 +348,7 @@ function Library:commitPublication(store, meta, staged, sha256, bytes)
         bytes = bytes, title = meta.title, chapters = meta.chapters, pinned = meta.pinned}, Library.KEEP_REVISIONS)
     if not res then
         if created then os.remove(path) end
-        -- Fragments committed for it are orphans now: they count toward the budget like any.
-        self:evictPrefetch(store)
+        self.budget_pending[acct_key(store)] = true
         return nil, e
     end
     -- A re-committed publication is now current again: cancel any stale queued retirement for it.
@@ -341,7 +356,7 @@ function Library:commitPublication(store, meta, staged, sha256, bytes)
     self.leftover[path] = nil
     for _, old in ipairs(res.stale) do self:_retire(store, old, "revision") end
     self:_maintain(store)
-    if not meta.pinned then self:evictPrefetch(store, path) end
+    if not meta.pinned or self.budget_pending[acct_key(store)] then self:evictPrefetch(store, path) end
     return store:getPublication(pub_id)
 end
 
@@ -431,12 +446,14 @@ end
 function Library:evictPrefetch(store, keep)
     self:_maintain(store)
     local snap = self:_prefetchSnapshot(store)
-    if not snap or snap.total <= self.prefetch_budget then return end
-    if snap.orphans then
-        self:collectFragments(store)
+    if not snap then return end
+    if snap.total > self.prefetch_budget and snap.orphans then
+        if not self:collectFragments(store) then return end
         snap = self:_prefetchSnapshot(store)
-        if not snap or snap.total <= self.prefetch_budget then return end
+        if not snap then return end
     end
+    self.budget_pending[acct_key(store)] = nil
+    if snap.total <= self.prefetch_budget then return end
     local removed = false
     -- Archived publications are outside the budget (snapshot), so they are not candidates either.
     for _, p in ipairs(store:prefetchPublications() or {}) do
