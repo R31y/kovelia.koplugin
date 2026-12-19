@@ -549,20 +549,48 @@ local function sidecar_retirement(app)
         ReaderUI.instance:onClose()
         sleep(0.2)
         local other = app:_openAccount("other")
-        local a = epub("two-accounts", "chapter")
-        local b = epub("two-accounts", "chapter", other)
-        local settings = DocSettings:open(b.path)
-        settings:saveSetting("last_xpointer", "other position")
-        settings:saveSetting("partial_md5_checksum", util.partialMD5(b.path))
-        assert(settings:flush())
-        local shared = assert(DocSettings:findSidecarFile(b.path))
-        assert(a.path ~= b.path and DocSettings:findSidecarFile(a.path) == shared)
-        assert(app.library:_retire(store, a) and not lfs.attributes(a.path))
-        assert(DocSettings.openSettingsFile(shared).data.last_xpointer == "other position" and lfs.attributes(b.path))
-        assert(app.library:_retire(other, b) and not lfs.attributes(shared), "owned hash sidecar removed")
+        local function save_position(path, page, foreign)
+            reader_open(function() ReaderUI:showReader(path) end, "shared hash " .. path, foreign)
+            if page then
+                ReaderUI.instance.rolling:onGotoPage(page)
+            else
+                assert(ReaderUI.instance.document:getCurrentPage() == 3, "shared position restored")
+            end
+            ReaderUI.instance:onClose()
+            sleep(0.2)
+        end
+        for _, mode in ipairs({"external", "account", "mixed-backup"}) do
+            local name = "last-writer-" .. mode
+            local a = epub(name, "chapter")
+            local peer
+            if mode == "account" then
+                peer = epub(name, "chapter", other).path
+            else
+                peer = data_root .. "/" .. name .. ".epub"
+                assert(util.writeToFile(util.readFromFile(a.path), peer))
+            end
+            local shared = assert(DocSettings:findSidecarFile(a.path))
+            assert(a.path ~= peer and DocSettings:findSidecarFile(peer) == shared)
+            save_position(peer, 3, true)
+            assert(DocSettings.openSettingsFile(shared).data.doc_path == peer)
+            for _ = 1, mode == "mixed-backup" and 1 or 2 do
+                assert(os.execute("touch -d '2 minutes ago' '" .. shared .. "'") == 0)
+                save_position(a.path)
+            end
+            assert(DocSettings.openSettingsFile(shared).data.doc_path == a.path)
+            assert(DocSettings.openSettingsFile(shared .. ".old").data.doc_path == (mode == "mixed-backup" and peer or a.path))
+            local main, old = assert(util.readFromFile(shared)), assert(util.readFromFile(shared .. ".old"))
+            assert(not K.isProtected(a.path) and app.library:_retire(store, a) and not lfs.attributes(a.path))
+            assert(lfs.attributes(peer) and util.readFromFile(shared) == main and util.readFromFile(shared .. ".old") == old,
+                "retiring last writer keeps shared hash position and backup: " .. mode)
+            save_position(peer, nil, true)
+        end
+        local unused = epub("unused-hash", "chapter")
+        local placeholder = assert(DocSettings:findSidecarFile(unused.path))
+        assert(app.library:_retire(store, unused) and not lfs.attributes(placeholder), "unused hash placeholder removed")
         other:retire()
         G_reader_settings:saveSetting("document_metadata_folder", original_location)
-        print("PASS reader: review r10 shared hash positions across external copies and accounts")
+        print("PASS reader: review r11 shared hash positions survive last writer retirement")
     end
     do
         local dir = store.root .. "/files"
@@ -827,8 +855,12 @@ local function sidecar_retirement(app)
             local old = store:getPublication(x.pub_id)
             if field == "empty" or field == "state" then
                 assert(not old and not app.library:exists(x.path), "unannotated revision retired: " .. family)
-                assert(not lfs.attributes(file) and not lfs.attributes(file .. ".old"), "sidecar removed: " .. family)
-                assert(not BookList.hasBookBeenOpened(x.path))
+                if location == "hash" and field == "state" then
+                    assert(DocSettings.openSettingsFile(file).data.last_xpointer == "xp", "state overrides placeholder marker")
+                else
+                    assert(not lfs.attributes(file) and not lfs.attributes(file .. ".old"), "sidecar removed: " .. family)
+                    assert(not BookList.hasBookBeenOpened(x.path))
+                end
             else
                 assert(old and old.archived and app.library:exists(x.path) and lfs.attributes(file), "kept: " .. family)
             end

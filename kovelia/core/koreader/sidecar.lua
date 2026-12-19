@@ -83,12 +83,22 @@ function Sidecar.prepare(path, meta)
     if not ok then require("logger").warn("Kovelia: cannot prepare sidecar", path, err) end
 end
 
+-- doc_path is only the last writer. Even a marked placeholder can acquire state in FileManager.
+local function unused_hash(data)
+    for key in pairs(data) do
+        if key ~= "partial_md5_checksum" and key ~= "doc_path" and key ~= "doc_props" and key ~= "kovelia_placeholder" then
+            return false
+        end
+    end
+    return data.partial_md5_checksum ~= nil
+end
+
 function Sidecar.purge(path)
     local ok, err = pcall(function()
         visit_candidates(path, function(file, location)
             -- Hash metadata follows content, not the path being retired.
             local data = read_candidate(file)
-            if data and (location ~= "hash" or data.doc_path == path) then
+            if data and (location ~= "hash" or unused_hash(data)) then
                 assert(os.remove(file))
                 if location then DocSettings.removeSidecarDir(DocSettings:getSidecarDir(path, location)) end
             end
