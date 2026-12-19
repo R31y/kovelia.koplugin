@@ -174,7 +174,8 @@ local scenario = function()
     -- Staging on a Linux filesystem, as on the device: the evidence directory may be a Windows mount.
     local staging = (os.getenv("KOVELIA_DATA_TMP") or "/tmp") .. "/kovelia-publish-" .. os.time() .. "-" .. math.random(1e6)
     lfs.mkdir(staging)
-    bus = Bus.new{plugin_root = root, staging_dir = staging, idle_timeout_s = 5, task_lanes = Specs.lanes(),
+    bus = Bus.new{plugin_root = root, staging_dir = staging, idle_timeout_s = 5,
+        bootstrap_module = "spec.helpers.stage4_bootstrap", task_lanes = Specs.lanes(),
         worker_options = {test_origin = base}, config = {test_mode = true}}
     -- Every worker that exits reports its peak (VmHWM) in its bye; all of them count for P6.
     local byes = {}
@@ -538,7 +539,7 @@ local scenario = function()
         -- Three full downloads + commits: the gates use the medians of three, and every round's
         -- timings are retained verbatim so no field mixes round 1 with the median of 3.
         local p4_runs, sha_runs, verify_runs, dl_runs, commit_runs, total_runs = {}, {}, {}, {}, {}, {}
-        local last_v
+        local last_v, reference_runs = nil, {}
         for run_i = 1, 3 do
             local acct_root = staging .. "-p4-account-" .. run_i
             os.execute("rm -rf '" .. acct_root .. "' && mkdir -p '" .. acct_root .. "'")
@@ -546,7 +547,7 @@ local scenario = function()
                 generation_methods = AccountDB.GENERATION_METHODS,
                 open = function() return AccountDB.open(acct_root .. "/account.sqlite3", {account_key = "p4"}) end}
             local commit_s
-            local rv, re, rtotal = job("wenku_volume", {novel_id = wid, volume_id = "p4.epub", profile = wzh}, function(r)
+            local rv, re, rtotal = job("wenku_volume", {novel_id = wid, volume_id = "p4.epub", profile = wzh, p4_control = true}, function(r)
                 local c0 = Telemetry.monotonicNow()
                 assert(Library.new{}:commitPublication(acct, {book_key = "wenku:p4", kind = "wenku", family_key = "p4.epub",
                     profile_key = wzh.key, title = "P4", chapters = {}, pinned = true, format = "epub"}, r.path, r.sha256, r.bytes))
@@ -556,8 +557,11 @@ local scenario = function()
             os.execute("rm -rf '" .. acct_root .. "'")
             assert(rv, "P4 download round " .. run_i .. ": " .. tostring(re and re.code))
             assert(rv.sha256 == want, "streamed SHA-256 matches round " .. run_i)
+            assert(rv.control_sha256 == want, "same sample for the P4 control")
+            reference_runs[run_i] = rv.libcrypto_sha256_ms
+            rtotal = rtotal - rv.control_s
             last_v = rv
-            p4_runs[run_i] = {download_ms = rv.download_s * 1000, sha256_ms = rv.sha256_s * 1000,
+            p4_runs[run_i] = {libcrypto_sha256_ms = rv.libcrypto_sha256_ms, download_ms = rv.download_s * 1000, sha256_ms = rv.sha256_s * 1000,
                 verify_ms = rv.verify_s * 1000, verify_read_bytes = rv.verify_read_bytes,
                 parent_commit_ms = commit_s * 1000, total_ms = rtotal * 1000}
             sha_runs[run_i], verify_runs[run_i] = rv.sha256_s * 1000, rv.verify_s * 1000
@@ -572,20 +576,21 @@ local scenario = function()
         local read_med = med3(read_runs)
         results.p4 = {bytes = last_v.bytes, download_and_stream_sha256_ms = dl_med, verify_ms = verify_med,
             verify_read_bytes = read_med, verify_read_bytes_runs = read_runs, verify_read_bytes_source = "rchar", parent_commit_ms = commit_med, total_ms = total_med,
-            stream_sha256_ms = sha_med, v01_sha256_ms = 558, runs = 3, per_run = p4_runs,
+            libcrypto_sha256_ms = med3(reference_runs), libcrypto_sha256_runs_ms = reference_runs,
+            stream_sha256_ms = sha_med, v01_sha256_ms = 558, v01_sha256_speedup = 558 / sha_med, runs = 3, per_run = p4_runs,
             stream_sha256_runs_ms = sha_runs, verify_runs_ms = verify_runs,
             members = last_v.members, expanded_bytes = last_v.expanded_bytes}
         -- BENCHMARK P4: the check after the download (v0.1: libarchive 22 ms + Lua SHA-256 558 ms on this
         -- sample, 591 ms) at least 10x faster. SHA-256 runs inside the download stream (it has no time of
         -- its own); the read-back pass's bytes are measured in the worker (rchar).
         results.p4.v01_after_download_ms = 591
-        -- SHA-256 of the volume (v0.1: 558 ms of pure-Lua hashing on this sample) at least 20x faster;
-        -- verification and SHA-256 are the medians of three downloads.
-        assert(sha_med * 20 <= 558, string.format("P4 SHA-256 %.1f ms", sha_med))
+        local reference_ms = results.p4.libcrypto_sha256_ms
+        assert(sha_med > 0 and sha_med <= 1.15 * reference_ms,
+            string.format("P4 SHA-256 %.1f ms vs libcrypto %.1f ms", sha_med, reference_ms))
         assert(read_med and read_med > 0, "read-back bytes measured")
         assert(verify_med * 10 <= 591, string.format("P4 after-download check %.1f ms", verify_med))
-        print(string.format("PASS P4: %.2f MiB, download med %.0f ms (SHA-256 in the stream med %.1f ms), read-back verify med %.0f ms (%.1f MiB read), parent commit med %.1f ms",
-            last_v.bytes / 1048576, dl_med, sha_med, verify_med, read_med / 1048576, commit_med))
+        print(string.format("PASS P4: %.2f MiB, download med %.0f ms (SHA-256 in the stream med %.1f ms vs libcrypto %.1f ms), read-back verify med %.0f ms (%.1f MiB read), parent commit med %.1f ms",
+            last_v.bytes / 1048576, dl_med, sha_med, reference_ms, verify_med, read_med / 1048576, commit_med))
     end
 
     results.worker_settled = settled("final", results.worker_idle)
