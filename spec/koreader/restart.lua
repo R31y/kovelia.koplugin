@@ -174,7 +174,7 @@ function scenarios.resume()
         if not first_req_s then
             local log = server_log()
             for i = mark + 1, #log do
-                if chapter_of(log[i].path) then first_req_s = now() - t0; break end
+                if chapter_of(log[i].path) then first_req_s = (log[i].arrived or log[i].ts) - t0; break end
             end
         end
         local ja, jb = store:getJob(before.a), store:getJob(before.b)

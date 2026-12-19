@@ -142,16 +142,59 @@ UIManager._repaint = function(self, ...)
     if dirty and ready_at and not paint_at then paint_at = now() end
     return r
 end
-local calls = {}
-local function count_store(store, label)
-    if not store or rawget(store, "__counted") then return end
-    rawset(store, "__counted", true)
-    local inner = store._call
-    rawset(store, "_call", function(s, name, ...)
-        calls[#calls + 1] = label .. ":" .. name
-        return inner(s, name, ...)
-    end)
+-- Review r6 P1-11: every store instance is counted (the class's _call), also the ones an account switch
+-- opens later; label "account" unless registered otherwise. Statements actually executed against the
+-- test's databases are logged with the store call they belong to.
+local calls, sql_log = {}, {}
+local store_labels = setmetatable({}, {__mode = "k"})
+do
+    local function pack(...) return {n = select("#", ...), ...} end
+    local SqlStoreClass = require("kovelia.core.infra.sql_store")
+    local class_call = SqlStoreClass._call
+    local current_call
+    SqlStoreClass._call = function(s, name, ...)
+        calls[#calls + 1] = (store_labels[s] or "account") .. ":" .. name
+        local prev = current_call
+        current_call = name
+        local r = pack(pcall(class_call, s, name, ...))
+        current_call = prev
+        if not r[1] then error(r[2], 0) end
+        return unpack(r, 2, r.n)
+    end
+    local SQ3 = require("lua-ljsqlite3/init")
+    local real_open = SQ3.open
+    local function stmt_proxy(stmt, sql)
+        local fresh = true
+        return setmetatable({}, {__index = function(_, k)
+            local v = stmt[k]
+            if type(v) ~= "function" then return v end
+            return function(_, ...)
+                if k == "step" and fresh then
+                    fresh = false
+                    sql_log[#sql_log + 1] = {call = current_call, text = tostring(sql):gsub("%s+", " "):sub(1, 60)}
+                elseif k == "reset" then
+                    fresh = true
+                end
+                return v(stmt, ...)
+            end
+        end})
+    end
+    SQ3.open = function(path, ...)
+        local conn = real_open(path, ...)
+        if type(path) ~= "string" or path:sub(1, #data_root + 1) ~= data_root .. "/" then return conn end
+        if type(conn) ~= "table" and type(conn) ~= "cdata" and type(conn) ~= "userdata" then return conn end
+        return setmetatable({}, {__index = function(_, k)
+            local v = conn[k]
+            if type(v) ~= "function" then return v end
+            return function(_, ...)
+                local r = pack(v(conn, ...))
+                if k == "prepare" then return stmt_proxy(r[1], (...)) end
+                return unpack(r, 1, r.n)
+            end
+        end})
+    end
 end
+local function count_store(store, label) if store then store_labels[store] = label end end
 local function calls_since(mark)
     local out = {}
     for i = mark + 1, #calls do out[#out + 1] = calls[i] end
@@ -191,6 +234,32 @@ local function reader_open(start, what, foreign)
 end
 local function controller() return assert(ReaderUI.instance).kovelia.reader_controller end
 local function current_file() return ReaderUI.instance and ReaderUI.instance.document and ReaderUI.instance.document.file end
+-- Members of an EPUB (name -> content for OPF and XHTML, true for the rest), read with libarchive.
+local function epub_members(path)
+    require("ffi/libarchive_h")
+    local lib = ffi.loadlib("archive", "13")
+    local ar, en = lib.archive_read_new(), lib.archive_entry_new()
+    lib.archive_read_support_format_all(ar)
+    lib.archive_read_support_filter_all(ar)
+    assert(lib.archive_read_open_filename(ar, path, 262144) == 0, "open " .. path)
+    local out, buf = {}, ffi.new("char[65536]")
+    while lib.archive_read_next_header2(ar, en) == 0 do
+        local name = ffi.string(lib.archive_entry_pathname(en))
+        if name:match("%.opf$") or name:match("%.xhtml$") then
+            local chunks = {}
+            while true do
+                local n = tonumber(lib.archive_read_data(ar, buf, 65536))
+                if n <= 0 then break end
+                chunks[#chunks + 1] = ffi.string(buf, n)
+            end
+            out[name] = table.concat(chunks)
+        else
+            out[name] = true
+        end
+    end
+    lib.archive_read_close(ar); lib.archive_free(ar); lib.archive_entry_free(en)
+    return out
+end
 
 local scenario = function()
     local app = K.app()
@@ -253,6 +322,7 @@ local scenario = function()
     ui.rolling:onGotoPercent(100)
     sleep(0.3)
     mark, lookups = #calls, p.stats.lookups
+    local sql_mark = #sql_log
     results.e2_prefetch_hit = reader_open(function() ReaderUI.instance.rolling:onGotoViewRel(1) end, "E2 hit")
     assert(current_file() == prefetched.path, "opened the prefetched file")
     assert(p.stats.lookups - lookups <= 1, "opening looked the file up at most once")
@@ -260,6 +330,13 @@ local scenario = function()
     local open_calls = {}
     for _, c in ipairs(calls_since(mark)) do if not c:match("recordProgress$") then open_calls[#open_calls + 1] = c end end
     results.p10_open_calls = open_calls
+    -- The statements actually executed for it (the checkpoint written on leaving chapter 1 excluded).
+    local open_sql = {}
+    for i = sql_mark + 1, #sql_log do
+        if sql_log[i].call ~= "recordProgress" then open_sql[#open_sql + 1] = sql_log[i].text end
+    end
+    results.p10_open_sql = open_sql
+    assert(#open_sql <= 1, "opening the next chapter: at most one business query: " .. table.concat(open_sql, " | "))
     assert(#open_calls <= 1, "opening the next chapter: at most one store query: " .. table.concat(open_calls, ","))
 
     -- E2 prefetch miss: straight on, before chapter 2's checkpoint has prefetched chapter 3.
@@ -1084,6 +1161,33 @@ local scenario = function()
     assert(p:position().chapter_id == "partial" and p.publication.profile_key ~= Language.original("web").key, "zh text of partial")
     assert(app:setLanguageSettings({mode = "zh", translators = translators}))
 
+    do
+        -- Review r6 P1-7: the missing-translation dialog shown under an outdated mirror (before the delayed
+        -- comparison); after it ran, "改用 GPT" keeps GlobalDB's mode and the rest of its order.
+        local seen6 = {}
+        local show6 = UIManager.show
+        UIManager.show = function(um, w, ...) seen6[#seen6 + 1] = w; return show6(um, w, ...) end
+        assert(app:setLanguageSettings({mode = "zh_ja", translators = {"sakura", "youdao"}}))
+        -- Another chapter on screen, so whatever profile the retry picks opens a new file.
+        reader_open(function()
+            app.reading:openChapter(book, "2", {}, function(pub) ReaderPort.open(pub, {chapter_id = "2", user = true, context = book}) end)
+        end, "chapter 2 before the outdated mirror")
+        app._language, app._language_checked = Language.settings({mode = "zh", translators = {"sakura"}}), false
+        controller():openChapter(book, "partial", nil, nil)
+        local dlg6
+        wait_until(function()
+            for i = #seen6, 1, -1 do if seen6[i].buttons then dlg6 = seen6[i]; return true end end
+        end, 20, "missing translation under the outdated mirror")
+        assert(app:_checkLanguage())
+        reader_open(function() press(dlg6, "改用 GPT") end, "partial under GPT after the comparison")
+        UIManager.show = show6
+        local s6 = app:languageSettings()
+        assert(s6.mode == "zh_ja" and table.concat(s6.translators, ",") == "gpt,sakura,youdao",
+            "GlobalDB's mode and order kept: " .. s6.mode .. " " .. table.concat(s6.translators, ","))
+        assert(p:position().chapter_id == "partial", "the missing chapter opened")
+        assert(app:setLanguageSettings({mode = "zh", translators = translators}))
+    end
+
     -- P1-10: a downloaded book opened from history (no context) while offline and with no detail cached
     -- (a sync invalidated it): the next chapter's book is found from the saved chapter order.
     local first_book
@@ -1582,7 +1686,7 @@ local scenario = function()
         local img_sha = Hash.sha256(img_bytes)
         local img_rev = Epub.digest(img_bytes)
         for n = 1, 256 do
-            local text = "<p>第" .. n .. "话的正文。</p>"
+            local text = "<p>第" .. n .. "话的正文。</p>" .. (n <= 32 and '<img src="images/s.png" alt=""/>' or "")
             local staged = data_root .. "/big-" .. n .. ".xhtml"
             local f = assert(io.open(staged, "wb")); f:write(text); f:close()
             local assets = {}
@@ -1601,6 +1705,20 @@ local scenario = function()
         assert(#big_pub.chapters == 256 and lfs.attributes(big_pub.path, "mode") == "file", "a 256-chapter book")
         local verified_big = assert(Verify.epub(big_pub.path), "256-chapter EPUB passes Verify.epub")
         assert(verified_big.members >= 260, "256-chapter EPUB member count: " .. verified_big.members)
+        -- Review r6 P1-10: read back from the archive: 256 spine items, every image reference a member.
+        local big_members = epub_members(big_pub.path)
+        local spine_n, img_refs = 0, 0
+        for name, body in pairs(big_members) do
+            if name:match("%.opf$") then for _ in body:gmatch("<itemref ") do spine_n = spine_n + 1 end end
+            if name:match("%.xhtml$") then
+                local dir = name:match("^(.*)/[^/]*$") or ""
+                for src in body:gmatch('<img[^>]-src="([^"]+)"') do
+                    assert(big_members[(dir ~= "" and dir .. "/" or "") .. src] ~= nil, name .. " refers to a missing member: " .. src)
+                    img_refs = img_refs + 1
+                end
+            end
+        end
+        assert(spine_n == 256 and img_refs == 32, string.format("256 spine items (%d), 32 image references (%d)", spine_n, img_refs))
 
         -- (x5) Missing-translation dialog -> click "读日文原文" on `partial`, then Chinese volume download
         -- of `partial`: verify the downloaded EPUB actually contains the Chinese text ("第一段").
@@ -1624,8 +1742,17 @@ local scenario = function()
         local f_ja = app:account():getFragment(book.ref.key, "partial", orig_profile.key)
         local f_zh = app:account():getFragment(book.ref.key, "partial", zh_profile.key)
         assert(f_ja and f_zh and f_ja.path ~= f_zh.path and zh_profile.key ~= orig_profile.key, "separate original and Chinese fragments")
-        local zf = assert(io.open(f_zh.path, "rb")); local zh_html = zf:read("*a"); zf:close()
-        assert(zh_html:find("第一段", 1, true), "downloaded Chinese fragment contains GPT translation")
+        -- Review r6 P2-7: the book the download made, read back from its archive.
+        local zh_book
+        for _, pub in ipairs(app:account():listPublications(book.ref.key, zh_profile.key) or {}) do
+            if pub.family_key:sub(1, 12) == "zhpartialvol" then zh_book = pub end
+        end
+        assert(zh_book, "the Chinese volume")
+        local zh_text = false
+        for name, body in pairs(epub_members(zh_book.path)) do
+            if name:match("%.xhtml$") and body:find("第一段", 1, true) then zh_text = true end
+        end
+        assert(zh_text, "the downloaded Chinese book holds the GPT translation")
         assert(app:setLanguageSettings({mode = "zh", translators = translators}))
 
         -- (x6) The retried partial download is one book opened ONCE (no double-open warning) that reads
@@ -1640,6 +1767,10 @@ local scenario = function()
         reader_open(function() ReaderPort.open(retried, {chapter_id = "3", user = true, context = book}) end, "retried book")
         wait_until(function() return p:position() and p:position().chapter_id == "3" end, 10, "at 3")
         local retried_ui = ReaderUI.instance
+        -- The counter sees this account's current store instance (opened after several switches).
+        local probe_mark = #calls
+        app:account():getJob("no-such-job")
+        assert(#calls_since(probe_mark) == 1, "the current store is counted")
         local turn_mark, turn_lookups = #calls, p.stats.lookups
         local ch_order, total_turns = {"3"}, 0
         for _ = 1, 200 do
@@ -1656,7 +1787,7 @@ local scenario = function()
         local non_prog = 0
         for _, c in ipairs(calls_since(turn_mark)) do if not c:find("recordProgress", 1, true) then non_prog = non_prog + 1 end end
         assert(non_prog == 0 and p.stats.lookups == turn_lookups, "continuous page turns touch no store")
-        results.p10_page_turns = math.max(results.p10_page_turns or 0, total_turns)
+        results.p10_cross_turns, results.p10_cross_turn_calls = total_turns, non_prog
 
         -- (x7) A page turned on the first screen, then the book closed: verify XPointer actually changed
         -- and that the saved position carries this publication's pub_id and revision.

@@ -110,7 +110,29 @@ local function live_mem()
         assert(Telemetry.monotonicNow() < deadline, "ping")
         coroutine.yield()
     end
-    return worker_mem(v.pid)
+    local m = worker_mem(v.pid)
+    m.pid = v.pid
+    return m
+end
+
+-- Review r6 P1-12: the worker after one kind of heavy task, settled (2 s without work): which worker it
+-- is, RSS split into heap (Anonymous) and file-backed pages (shared libraries mapped by the first image
+-- or archive task), and its peak. The heap is back within 2 MiB of idle in place, or the worker was
+-- replaced; RSS beyond that is file-backed and reported as such.
+local p6_stages = {}
+local function settled(label, idle, idle_pid)
+    local t = Telemetry.monotonicNow() + 2
+    while Telemetry.monotonicNow() < t do coroutine.yield() end
+    local m = live_mem()
+    m.label, m.recycled = label, m.pid ~= idle_pid
+    m.rss_delta_kib = m.rss_kib - idle.rss_kib
+    m.anon_delta_kib = m.anon_kib - idle.anon_kib
+    m.file_delta_kib = m.file_rss_kib - idle.file_rss_kib
+    assert(m.recycled or m.anon_delta_kib <= 2048, string.format("%s: heap back within 2 MiB of idle in place: +%d KiB", label, m.anon_delta_kib))
+    assert(m.rss_delta_kib - math.max(0, m.file_delta_kib) <= 2048,
+        string.format("%s: RSS beyond file-backed pages within 2 MiB: +%d KiB (file +%d)", label, m.rss_delta_kib, m.file_delta_kib))
+    p6_stages[#p6_stages + 1] = m
+    return m
 end
 
 -- Kept chapter: the fragment and its illustrations copied out of staging, in pack's input shape.
@@ -204,7 +226,7 @@ local scenario = function()
     assert(big and big.width <= 600 and big.height <= 800 and big.media_type == "image/png", "large illustration scaled")
     assert(slurp(big.path):sub(1, 8) == "\137PNG\r\n\26\n")
     assert(slurp(ci.chapter.path):find("［插图未能下载］", 1, true))
-    results.worker_after_images = live_mem()
+    results.worker_after_images = settled("images", results.worker_idle, pong.pid)
     print(string.format("PASS chapter: 10 illustrations + 1 scaled to %dx%d + 1 placeholder in %.0f ms (E6)", big.width, big.height, e6 * 1000))
 
     -- 2b. Chapter near the 64 MiB total illustration budget (P1-10 / P1-11): 5 distinct valid PNGs of
@@ -242,7 +264,7 @@ local scenario = function()
         assert(slurp(cb.chapter.path):find("［插图未能下载］", 1, true), "5th image turned into placeholder")
         for _, p in ipairs(budget_paths) do os.remove(p) end
         results.chapter_image_budget = {kept_assets = #cb.assets, missing_images = cb.value.missing_images, kept_bytes = kept_bytes}
-        results.worker_after_imgbudget = live_mem()
+        results.worker_after_imgbudget = settled("imgbudget", results.worker_idle, pong.pid)
         print(string.format("PASS chapter budget: %d assets (%.1f MiB) kept under 64 MiB cap, 5th rejected to placeholder",
             #cb.assets, kept_bytes / 1048576))
     end
@@ -255,7 +277,7 @@ local scenario = function()
     assert(#mv.anchors == 3 and mv.anchors[3].chapter_key == "img10" and #mv.sha256 == 64)
     local ja = pack("ja", {co.chapter}, {}, "ja")
     results.pack_three_chapters_ms = pack_s * 1000
-    results.worker_after_pack = live_mem()
+    results.worker_after_pack = settled("pack", results.worker_idle, pong.pid)
     -- A fragment changed after it was staged is refused while copying.
     local tampered = {chapter_key = "x", title = "x", path = copy(c1.chapter.path, out_dir .. "/t.xhtml"),
         content_revision = c1.chapter.content_revision}
@@ -286,25 +308,40 @@ local scenario = function()
             lib.archive_read_support_format_all(ar)
             lib.archive_read_support_filter_all(ar)
             assert(lib.archive_read_open_filename(ar, epub_path, 262144) == 0)
-            local images, opf_xml = 0, nil
+            local images, opf_xml, members, pages = 0, nil, {}, {}
             local buf = ffi.new("char[65536]")
             while lib.archive_read_next_header2(ar, en) == 0 do
                 local name = ffi.string(lib.archive_entry_pathname(en))
+                members[name] = true
                 if name:match("^OEBPS/images/") then images = images + 1 end
-                if name:match("%.opf$") then
+                if name:match("%.opf$") or name:match("%.xhtml$") then
                     local chunks = {}
                     while true do
                         local n = tonumber(lib.archive_read_data(ar, buf, 65536))
                         if n <= 0 then break end
                         chunks[#chunks + 1] = ffi.string(buf, n)
                     end
-                    opf_xml = table.concat(chunks)
+                    if name:match("%.opf$") then opf_xml = table.concat(chunks) else pages[name] = table.concat(chunks) end
                 end
             end
             lib.archive_read_close(ar); lib.archive_free(ar); lib.archive_entry_free(en)
             local spine_count = 0
             Verify.walk(assert(opf_xml), function(e) if e.name == "itemref" then spine_count = spine_count + 1 end end)
-            return spine_count, images
+            -- Review r6 P1-10: every illustration a chapter refers to resolves to a member of the archive.
+            local refs = 0
+            for page, xhtml in pairs(pages) do
+                local dir = page:match("^(.*)/[^/]*$") or ""
+                for src in xhtml:gmatch('<img[^>]-src="([^"]+)"') do
+                    local parts = {}
+                    for part in (dir .. "/" .. src):gmatch("[^/]+") do
+                        if part == ".." then parts[#parts] = nil elseif part ~= "." then parts[#parts + 1] = part end
+                    end
+                    local member = table.concat(parts, "/")
+                    assert(members[member], page .. " refers to a missing member: " .. src)
+                    refs = refs + 1
+                end
+            end
+            return spine_count, images, refs
         end
         local base_png = slurp(ci.assets[1].path)
         local iend_pos = assert(base_png:find("IEND", 1, true)) - 4
@@ -340,11 +377,11 @@ local scenario = function()
             local chapters, asset_list, seen_asset = {}, {}, {}
             for i = 1, spec.n do
                 local sh = shared[((i - 1) % 16) + 1]
-                local img_tags = '<img src="../' .. sh.name .. '" alt=""/>'
+                local img_tags = '<img src="' .. sh.name .. '" alt=""/>'
                 if not seen_asset[sh.name] then seen_asset[sh.name] = true; asset_list[#asset_list + 1] = sh end
                 if i <= spec.uniq then
                     local un = unique[i]
-                    img_tags = img_tags .. '<img src="../' .. un.name .. '" alt=""/>'
+                    img_tags = img_tags .. '<img src="' .. un.name .. '" alt=""/>'
                     if not seen_asset[un.name] then seen_asset[un.name] = true; asset_list[#asset_list + 1] = un end
                 end
                 local xhtml = "<p>第" .. i .. "话正文。</p>" .. img_tags
@@ -363,13 +400,22 @@ local scenario = function()
             local pv, pe, dt = job("pack", {manifest = manifest_path}, function(r) copy(r.path, epub_path) end)
             assert(pv, "manifest pack " .. spec.n .. ": " .. tostring(pe and pe.code))
             assert(Verify.epub(epub_path), "Verify.epub passes on manifest " .. spec.n)
-            local spine_n, img_n = inspect_epub(epub_path)
+            local spine_n, img_n, refs = inspect_epub(epub_path)
             local want_imgs = 16 + spec.uniq
-            assert(spine_n == spec.n and img_n == want_imgs,
-                string.format("manifest %d: spine=%d images=%d (want %d, %d)", spec.n, spine_n, img_n, spec.n, want_imgs))
-            results.manifest_packs[tostring(spec.n)] = {chapters = spine_n, images = img_n, ms = dt * 1000, bytes = pv.bytes}
+            assert(spine_n == spec.n and img_n == want_imgs and refs == spec.n + spec.uniq,
+                string.format("manifest %d: spine=%d images=%d refs=%d (want %d, %d, %d)", spec.n, spine_n, img_n, refs, spec.n,
+                    want_imgs, spec.n + spec.uniq))
+            local checked = false
+            if spec.n == 128 then
+                local ok_check, report = check_epub(epub_path)
+                assert(ok_check, "EPUBCheck on the 128-chapter book: " .. tostring(report))
+                checks[#checks + 1] = epub_path:match("[^/]+$")
+                checked = true
+            end
+            results.manifest_packs[tostring(spec.n)] = {chapters = spine_n, images = img_n, image_refs = refs, ms = dt * 1000,
+                bytes = pv.bytes, epubcheck = checked}
         end
-        results.worker_after_pack_256 = live_mem()
+        results.worker_after_pack_256 = settled("pack_256", results.worker_idle, pong.pid)
         print(string.format("PASS manifest packs: 128 ch (80 imgs, %.0f ms) & 256 ch (144 imgs, %.0f ms) verified via libarchive",
             results.manifest_packs["128"].ms, results.manifest_packs["256"].ms))
     end
@@ -408,7 +454,7 @@ local scenario = function()
     local _, _, near_info = require("kovelia.core.infra.image_probe").dimensions(slurp(near), "image/jpeg")
     assert(near_info.progressive and near_info.coef_bytes <= 24 * 1024 * 1024, "the near-limit file is within the budget")
     assert(job("cover", {url = base .. "/img/near.jpg", max_w = 300, max_h = 450}), "a progressive JPEG near the budget")
-    results.worker_after_progressive = live_mem()
+    results.worker_after_progressive = settled("progressive", results.worker_idle, pong.pid)
     progressive("over.jpg", 3000, 3000, tj.TJSAMP_444)
     local _, oe = job("cover", {url = base .. "/img/over.jpg", max_w = 300, max_h = 450})
     assert(oe and oe.code == "COVER_TOO_LARGE", "a progressive JPEG over the budget is refused: " .. tostring(oe and oe.code))
@@ -436,7 +482,7 @@ local scenario = function()
     assert(jp and jp.code == "INVALID_REQUEST")
     local left_over = 0
     for name in lfs.dir(staging) do if name ~= "." and name ~= ".." then left_over = left_over + 1 end end
-    results.worker_after_volumes = live_mem()
+    results.worker_after_volumes = settled("volumes", results.worker_idle, pong.pid)
     print("PASS wenku_volume: EPUB and TXT verified, CRC damage and web pages refused, ja refused")
 
     -- 6. P4 on the 63 MiB sample.
@@ -478,8 +524,12 @@ local scenario = function()
         local function med3(t) local c = {t[1], t[2], t[3]}; table.sort(c); return c[2] end
         local sha_med, verify_med, dl_med, commit_med, total_med = med3(sha_runs), med3(verify_runs),
             med3(dl_runs), med3(commit_runs), med3(total_runs)
+        local read_runs = {}
+        for i, r in ipairs(p4_runs) do read_runs[i] = r.verify_read_bytes end
+        -- rchar of the worker during the read-back pass (the volume plus the worker's own small reads).
+        local read_med = med3(read_runs)
         results.p4 = {bytes = last_v.bytes, download_and_stream_sha256_ms = dl_med, verify_ms = verify_med,
-            verify_read_bytes = last_v.verify_read_bytes, parent_commit_ms = commit_med, total_ms = total_med,
+            verify_read_bytes = read_med, verify_read_bytes_runs = read_runs, verify_read_bytes_source = "rchar", parent_commit_ms = commit_med, total_ms = total_med,
             stream_sha256_ms = sha_med, v01_sha256_ms = 558, runs = 3, per_run = p4_runs,
             stream_sha256_runs_ms = sha_runs, verify_runs_ms = verify_runs,
             members = last_v.members, expanded_bytes = last_v.expanded_bytes}
@@ -490,10 +540,10 @@ local scenario = function()
         -- SHA-256 of the volume (v0.1: 558 ms of pure-Lua hashing on this sample) at least 20x faster;
         -- verification and SHA-256 are the medians of three downloads.
         assert(sha_med * 20 <= 558, string.format("P4 SHA-256 %.1f ms", sha_med))
-        assert(last_v.verify_read_bytes and last_v.verify_read_bytes > 0, "read-back bytes measured")
+        assert(read_med and read_med > 0, "read-back bytes measured")
         assert(verify_med * 10 <= 591, string.format("P4 after-download check %.1f ms", verify_med))
         print(string.format("PASS P4: %.2f MiB, download med %.0f ms (SHA-256 in the stream med %.1f ms), read-back verify med %.0f ms (%.1f MiB read), parent commit med %.1f ms",
-            last_v.bytes / 1048576, dl_med, sha_med, verify_med, last_v.verify_read_bytes / 1048576, commit_med))
+            last_v.bytes / 1048576, dl_med, sha_med, verify_med, read_med / 1048576, commit_med))
     end
 
     -- P6: the worker settles back after the heavy tasks; both RSS (frozen spec) and Anonymous heap
@@ -530,6 +580,7 @@ local scenario = function()
         results.worker_byes[i] = {reason = b.reason, hwm_kib = b.hwm_kb}
     end
     results.worker_peak_hwm_kib = peak
+    results.p6_stages = p6_stages
     assert(peak <= 64 * 1024, "task peak <= 64 MiB")
     print(string.format("PASS P6: idle RSS %d KiB (anon %d), task peak %d KiB, afterwards RSS +%d KiB / anon +%d KiB (%s)",
         results.worker_idle.rss_kib, results.worker_idle.anon_kib, peak, rss_back, heap_back, results.worker_settle_mode))

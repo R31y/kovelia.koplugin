@@ -212,6 +212,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length else b""
         if path.startswith("/__ctl"):
             return self.control(method, path, body)
+        # When the request arrived (CLOCK_MONOTONIC, the clock of Kovelia's Telemetry.monotonicNow); the
+        # entry itself is logged when the request is answered (after an injected delay).
+        arrived = time.monotonic()
         with lock:
             delay = None
             for f in state["faults"]:
@@ -226,7 +229,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             state["log"].append({"method": method, "path": path, "query": parsed.query, "user": name,
                                  "bearer": sent_bearer, "body": body.decode("utf-8", "replace"),
                                  "ctype": self.headers.get("Content-Type") or "",
-                                 "ts": time.monotonic()})
+                                 "ts": time.monotonic(), "arrived": arrived})
             f = self.fault(method, path)
             if f and f["kind"] == "status":
                 headers = {"Retry-After": str(f["retry_after"])} if f.get("retry_after") else None
