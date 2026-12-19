@@ -141,9 +141,9 @@ function Kovelia.port()
         shared_port = ReaderPort.new{
             store = function() return (Kovelia.app():account()) end,
             on_checkpoint = function(pub, position, kind, entered)
-                local ok, e = Kovelia.app():checkpoint(pub, position, kind, entered)
+                local ok, e, intent_id = Kovelia.app():checkpoint(pub, position, kind, entered)
                 if ok and active_controller then active_controller:afterCheckpoint(kind, position) end
-                return ok, e
+                return ok, e, intent_id
             end,
         }
     end

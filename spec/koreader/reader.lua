@@ -1074,6 +1074,28 @@ local scenario = function()
             end
             return n
         end
+        do
+            local settled = dwell_in("2", function()
+                on_db([[CREATE TRIGGER kvl_old BEFORE INSERT ON sync_outbox
+                    WHEN NEW.payload LIKE '%"chapter_id":"2"%' BEGIN SELECT RAISE(ABORT, 'old intent'); END]])
+            end)
+            ReaderUI.instance.rolling:onGotoViewRel(1)
+            ReaderUI.instance:onClose()
+            wait_until(function() return settled() ~= nil end, 20, "old chapter refused")
+            local deferred = p._deferred_map[book.ref.key]
+            assert(deferred and deferred.chapter.intent_only, "only X's intent is outstanding")
+            local puts = history_puts()
+            local z = assert(call(function(cb) app.reading:openChapter(book, failing_target, {}, cb) end, "new chapter"))
+            reader_open(function() ReaderPort.open(z, {chapter_id = failing_target, user = true, context = book}) end, "Z")
+            wait_until(function() return history_puts() > puts and not dwell_store:getIntent("progress", book.ref.key) end, 15, "Z synced")
+            assert(not p:hasDeferred(book.ref.key), "Z supersedes X's outstanding intent")
+            on_db("DROP TRIGGER kvl_old")
+            assert(call(function(cb) app.session:login("alice", "pw-a", cb) end, "no replay on login"))
+            sleep(0.5)
+            assert(dwell_store:getProgress(book.ref.key).chapter_id == failing_target and not dwell_store:getIntent("progress", book.ref.key))
+            assert(history_puts() == puts + 1 and dwell_store:getSyncState(book.ref.key).baseline_chapter == failing_target
+                and tostring(server_history("alice", "hameln/100")):find(failing_target, 1, true), "only Z reached the site")
+        end
         -- The switch is read once per network session: a reconnect starts a new one.
         ctl{op = "set_paused", user = "alice", value = true}
         app:onNetworkConnected()
@@ -1454,23 +1476,63 @@ local scenario = function()
         local xf = assert(io.open(arc_of(x.path), "w")); xf:write(x_body); xf:close()
         if ReaderUI.instance then ReaderUI.instance:onClose(); sleep(0.2) end
         forget_sidecar(x.path)
+        do
+            local arc = arc_of(x.path)
+            local old = assert(io.open(arc .. ".old", "w")); old:write("backup"); old:close()
+            for _, mode in ipairs({"nil", "throw"}) do
+                local fresh = x.path .. mode .. ".epub"
+                assert(os.execute("cp '" .. x.path .. "' '" .. fresh .. "'"))
+                local partial, reads = util.partialMD5, 0
+                util.partialMD5 = function(file, ...)
+                    if file == fresh then
+                        reads = reads + 1
+                        if reads == 1 then
+                            if mode == "throw" then error("first MD5 failed") end
+                            return nil
+                        end
+                    end
+                    return partial(file, ...)
+                end
+                ReaderUI:showReader(fresh)
+                assert(reads == 1, "no duplicate MD5 lookup or archive prompt: " .. mode)
+                wait_until(function() return current_file() == fresh end, 5, "MD5 failure: " .. mode)
+                util.partialMD5 = partial
+                ReaderUI.instance:onClose()
+                sleep(0.2)
+                assert(reads >= 2 and saved_md5(fresh) == partial(fresh), "reader retried the MD5")
+                assert(slurp(arc) == x_body and slurp(arc .. ".old") == "backup", "archive and backup untouched")
+                os.remove(fresh)
+                forget_sidecar(fresh)
+            end
+        end
         -- (a) W then X, both KOReader's own openings in one tick.
         local w = new_foreign("w6")
         local seq = ready_seq
-        ReaderUI:showReader(w)
-        ReaderUI:showReader(x.path)
+        local callbacks = {}
+        local function bookmark(ui)
+            callbacks[#callbacks + 1] = ui.document.file
+            ui.rolling:onGotoPercent(0.5)
+        end
+        ReaderUI:showReader(w, nil, nil, nil, bookmark)
+        require("apps/filemanager/filemanager"):openFile(x.path, nil, nil, nil, function(ui)
+            assert(ui.document.file == x.path, "X owns the bookmark callback")
+            bookmark(ui)
+        end)
         wait_until(function() return ready_seq >= seq + 2 and current_file() == x.path end, 20, "W then X")
         sleep(0.3)
         ReaderUI.instance:onClose()
         sleep(0.2)
+        assert(#callbacks == 2 and callbacks[1] == w and callbacks[2] == x.path, "both bookmark callbacks exactly once")
         assert(slurp(arc_of(x.path)) == x_body, "X's archive is untouched")
         assert(saved_md5(w) == util.partialMD5(w), "W records its own MD5")
         assert(lfs.attributes(arc_of(w), "mode") == "file", "W archived under its own MD5")
         -- (b) W open, then KOReader's own opening of X: W is archived as KOReader does.
+        ReaderUI:showReader(x.path .. ".absent.epub", nil, nil, nil, bookmark)
         local w2 = new_foreign("w6b")
         reader_open(function() ReaderUI:showReader(w2) end, "W2", true)
         reader_open(function() ReaderUI:showReader(x.path) end, "X over W2", true)
         assert(lfs.attributes(arc_of(w2), "mode") == "file", "W2 archived when X replaced it")
+        assert(#callbacks == 2 and not ReaderUI.after_open_callback, "failed open leaked no callback")
         assert(slurp(arc_of(x.path)) == x_body, "X's archive still untouched")
         ReaderUI.instance:onClose()
         sleep(0.2)
@@ -1504,23 +1566,28 @@ local scenario = function()
             return real_do(rui, file, ...)
         end
         local real_b = UIManager.broadcastEvent
-        local suspended = false
-        UIManager.broadcastEvent = function(um, ev, ...)
-            local r = real_b(um, ev, ...)
-            if ev and ev.handler == "onShowingReader" and not suspended and ReaderPort.isRequested(g4.path) then
+        for _, queued in ipairs({false, true}) do
+            local suspended = false
+            local function suspend()
                 suspended = true
-                K.onSuspend(K)
+                UIManager:broadcastEvent(Event:new("Suspend"))
             end
-            return r
+            UIManager.broadcastEvent = function(um, ev, ...)
+                local r = real_b(um, ev, ...)
+                if ev.handler == "onShowingReader" and ReaderPort.isRequested(g4.path) then
+                    if queued then UIManager:nextTick(suspend) else suspend() end
+                end
+                return r
+            end
+            ReaderPort.open(g4, {chapter_id = "4", user = true, context = book})
+            sleep(1)
+            UIManager.broadcastEvent = real_b
+            UIManager:broadcastEvent(Event:new("Resume"))
+            sleep(0.5)
+            assert(suspended and opened_g4 == 0, "broadcast suspend voids the hand-over: " .. opened_g4)
+            assert(not ReaderPort.isRequested(g4.path) and not ReaderPort.isPending(g4.path), "nothing left of it")
         end
-        ReaderPort.open(g4, {chapter_id = "4", user = true, context = book})
-        sleep(1)
-        UIManager.broadcastEvent = real_b
-        K.onResume(K)
-        sleep(0.5)
         ReaderUI.doShowReader = real_do
-        assert(suspended and opened_g4 == 0, "a suspend after the hand-over voids the request: " .. opened_g4)
-        assert(not ReaderPort.isRequested(g4.path) and not ReaderPort.isPending(g4.path), "nothing left of it")
         local back6 = assert(call(function(cb) app.reading:openChapter(book, "1", {}, cb) end, "guest chapter 1"))
         reader_open(function() ReaderPort.open(back6, {chapter_id = "1", user = true, context = book}) end, "reader again")
         print("PASS reader: review r6 openings (native W/X archives and MD5s, nothing left requested, native first, suspend in the hand-over)")
@@ -1771,6 +1838,21 @@ local scenario = function()
             if pub.kind == "range" and table.concat(ids, ",") == "3,4,5" and pub.title:find("部分", 1, true) then retried = pub end
         end
         assert(retried, "the retried book")
+        do
+            local attach, claimed = p.attach
+            p.attach = function(port, ...)
+                local result = attach(port, ...)
+                claimed = port._claimed_pending
+                ReaderPort.voidOpens()
+                return result
+            end
+            reader_open(function() ReaderPort.open(retried, {chapter_id = "5", user = true, context = book}) end, "void after attach")
+            p.attach = attach
+            assert(claimed and claimed.chapter_id == "5" and p:position().chapter_id ~= "5" and not p.chapter_timer,
+                "a revoked claim neither jumps nor arms an intent")
+            ReaderUI.instance:onClose()
+            sleep(0.2)
+        end
         reader_open(function() ReaderPort.open(retried, {chapter_id = "3", user = true, context = book}) end, "retried book")
         wait_until(function() return p:position() and p:position().chapter_id == "3" end, 10, "at 3")
         local retried_ui = ReaderUI.instance
@@ -1780,7 +1862,7 @@ local scenario = function()
         app:account():getJob("no-such-job")
         assert(#calls_since(probe_mark) == 2, "the current store is counted")
         assert(#sql_log - sql_probe == 2, "executed SQL is counted, also a reused statement: " .. (#sql_log - sql_probe))
-        local turn_mark, turn_lookups = #calls, p.stats.lookups
+        local turn_mark, turn_lookups, turn_sql, turn_start = #calls, p.stats.lookups, #sql_log, now()
         local ch_order, total_turns = {"3"}, 0
         for _ = 1, 200 do
             retried_ui.rolling:onGotoViewRel(1)
@@ -1789,14 +1871,17 @@ local scenario = function()
             if cur_id and cur_id ~= ch_order[#ch_order] then ch_order[#ch_order + 1] = cur_id end
             if ch_order[#ch_order] == "5" then break end
         end
+        assert(p.capture_timer, "turns scheduled a capture")
+        wait_until(function() return not p.capture_timer end, 1, "cross-chapter capture")
+        assert(p.current_index == 3 and p.chapter_timer and now() - turn_start < ReaderPort.CHAPTER_DWELL, "captured 5 before dwell")
         assert(ReaderUI.instance == retried_ui and current_file() == retried.path, "same ReaderUI instance and file")
         assert(table.concat(ch_order, ",") == "3,4,5" and total_turns >= 3,
             "natural page turns crossed 3->4->5 (" .. table.concat(ch_order, ",") .. ", turns=" .. total_turns .. ")")
         -- Continuous page turns inside one publication: 0 DB queries, 0 lookups (P10).
-        local non_prog = 0
-        for _, c in ipairs(calls_since(turn_mark)) do if not c:find("recordProgress", 1, true) then non_prog = non_prog + 1 end end
-        assert(non_prog == 0 and p.stats.lookups == turn_lookups, "continuous page turns touch no store")
-        results.p10_cross_turns, results.p10_cross_turn_calls = total_turns, non_prog
+        results.p10_cross_turn_calls, results.p10_cross_turn_sql = #calls_since(turn_mark), #sql_log - turn_sql
+        results.p10_cross_turn_lookups, results.p10_cross_turns = p.stats.lookups - turn_lookups, total_turns
+        assert(results.p10_cross_turn_calls == 0 and results.p10_cross_turn_sql == 0 and results.p10_cross_turn_lookups == 0,
+            "continuous page turns including capture touch no store")
 
         -- (x7) A page turned on the first screen, then the book closed: verify XPointer actually changed
         -- and that the saved position carries this publication's pub_id and revision.

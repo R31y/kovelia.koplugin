@@ -51,7 +51,12 @@ local function drop(t)
     if handed[t.path] == t then handed[t.path] = nil end
 end
 
+local function end_handover(t)
+    if t.listener then ui_manager():close(t.listener); t.listener = nil end
+end
+
 local function refuse(t)
+    end_handover(t)
     drop(t)
     if not require("apps/reader/readerui").instance then safe_browser() end
 end
@@ -71,30 +76,32 @@ function ReaderPort.install(owns)
         if path and owns(path) then return end
         return save(doc_settings, ...)
     end
-    -- Only suppress the restore-prompt lookup (does_exist == true) for the exact Kovelia file
-    -- currently inside ReaderUI.showReader; saveSettingsArcFile calls getSettingsArcFile(md5) with
-    -- does_exist == nil so closing a foreign book during ShowingReader still saves its archive.
-    local get = DocSettings.getSettingsArcFile
-    local suppress_md5 = nil
-    DocSettings.getSettingsArcFile = function(md5_checksum, does_exist, ...)
-        if does_exist and suppress_md5 ~= nil and md5_checksum == suppress_md5 then return nil end
-        return get(md5_checksum, does_exist, ...)
-    end
+    -- The host captures self in its deferred coroutine. Keep each native opening's callback
+    -- on that receiver, not on the prototype shared with other books opening in the same tick.
     local ReaderUI = require("apps/reader/readerui")
     local show = ReaderUI.showReader
+    local restoring
+    local get = DocSettings.getSettingsArcFile
+    DocSettings.getSettingsArcFile = function(md5_checksum, does_exist, ...)
+        if does_exist and restoring then return nil end
+        return get(md5_checksum, does_exist, ...)
+    end
     ReaderUI.showReader = function(ui, file, ...)
-        if not (type(file) == "string" and owns(file)) then return show(ui, file, ...) end
-        local prev_md5 = rawget(ui, "md5_checksum")
-        local prev_arc = rawget(ui, "arc_settings_data")
-        local prev_suppress = suppress_md5
-        local ok_md5, file_md5 = pcall(require("util").partialMD5, file)
-        suppress_md5 = ok_md5 and file_md5 or nil
+        local outer = restoring
+        restoring = type(file) == "string" and owns(file)
+        local util = require("util")
+        local partial = util.partialMD5
+        if restoring then
+            ui = setmetatable({}, {__index = ui})
+            util.partialMD5 = function(path, ...)
+                if path ~= file then return partial(path, ...) end
+                local ok, md5 = pcall(partial, path, ...)
+                if ok then return md5 end
+            end
+        end
         local ok, e = pcall(show, ui, file, ...)
-        suppress_md5 = prev_suppress
-        -- Restore prototype fields so a native showReader(KoveliaFile) never leaks its partial MD5
-        -- onto a concurrent native opening of a foreign book in the same tick.
-        rawset(ui, "md5_checksum", prev_md5)
-        rawset(ui, "arc_settings_data", prev_arc)
+        util.partialMD5 = partial
+        restoring = outer
         if not ok then error(e, 0) end
     end
     local do_show = ReaderUI.doShowReader
@@ -130,6 +137,7 @@ local function open_now(t)
     opening_token = t
     local co = coroutine.create(function() ReaderUI.doShowReader(ReaderUI, t.path, t.provider, t.seamless) end)
     local ok, err = coroutine.resume(co)
+    end_handover(t)
     opening_token = prev_opening
     for i, k in ipairs(PROTOTYPE_STATE) do if rawget(ReaderUI, k) == nil then rawset(ReaderUI, k, saved[i]) end end
     if not ok then
@@ -154,6 +162,10 @@ local function hand_over(t, current)
     if not provider then return refuse(t) end
     t.provider, t.seamless = ReaderUI:extendProvider(t.path, provider), current ~= nil
     local Event = require("ui/event")
+    -- ShowingReader removes both plugin hosts before the next tick.
+    t.listener = require("ui/widget/widget"):new{invisible = true,
+        onSuspend = ReaderPort.onSystemSuspend, onResume = ReaderPort.onSystemResume}
+    ui_manager():show(t.listener)
     if current then
         current.tearing_down, current.dithered = true, nil
         current:handleEvent(Event:new("CloseReaderMenu"))
@@ -390,7 +402,7 @@ end
 -- A pending open for this file: jump to the chapter start (or the end of the book when entering
 -- backwards). A requested open counts as entering the chapter.
 function ReaderPort:_applyPending(ui, pending)
-    if not pending then return end
+    if not pending or not wanted(pending) then return end
     if pending.at_end and ui.rolling then
         self:_gotoChapterEnd(pending.chapter_id, ui)
     elseif pending.chapter_id then
@@ -487,7 +499,7 @@ function ReaderPort:_write(kind, entered)
         end
     end
     local t0 = monotonic()
-    local ok, e = self.on_checkpoint(self.publication, position, kind, entered == true)
+    local ok, e, intent_id = self.on_checkpoint(self.publication, position, kind, entered == true)
     self.stats.checkpoints = self.stats.checkpoints + 1
     self.stats.last_ms = (monotonic() - t0) * 1000
     if ok then
@@ -497,7 +509,7 @@ function ReaderPort:_write(kind, entered)
         local d = map and map[bk]
         if d and d.store == self.attached_store then
             d.latest = nil
-            if d.chapter then d.chapter.intent_only = true else map[bk] = nil end
+            if d.chapter and not intent_id then d.chapter.intent_only = true else map[bk] = nil end
         end
     elseif e and e.code == "VERIFYING" then
         -- A sign-in is in progress. Kept per book (publication, account) so another book's

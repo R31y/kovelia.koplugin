@@ -306,7 +306,7 @@ function Application:checkpoint(pub, position, kind, entered)
         return res ~= nil, e
     end
     local res, e = self.sync:recordReading(ref, chapter, position, pub.title, {intent = entered and kind == "chapter"})
-    return res ~= nil, e
+    return res ~= nil, e, res and res.intent_id
 end
 
 -- Lifecycle triggers (ARCHITECTURE 6.1): network up, resume, plugin opened.
