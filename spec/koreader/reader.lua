@@ -165,7 +165,8 @@ do
     local real_open = SQ3.open
     local function stmt_proxy(stmt, sql)
         local fresh = true
-        return setmetatable({}, {__index = function(_, k)
+        local proxy
+        proxy = setmetatable({}, {__index = function(_, k)
             local v = stmt[k]
             if type(v) ~= "function" then return v end
             return function(_, ...)
@@ -175,13 +176,19 @@ do
                 elseif k == "reset" then
                     fresh = true
                 end
-                return v(stmt, ...)
+                -- Chained calls (s:clearbind():reset()) stay on the proxy, so a reused statement is counted.
+                local r = pack(v(stmt, ...))
+                if r[1] == stmt then r[1] = proxy end
+                return unpack(r, 1, r.n)
             end
         end})
+        return proxy
     end
     SQ3.open = function(path, ...)
         local conn = real_open(path, ...)
-        if type(path) ~= "string" or path:sub(1, #data_root + 1) ~= data_root .. "/" then return conn end
+        -- Kovelia's databases only (KOReader's own, e.g. the statistics plugin's, are not counted).
+        local own = data_root .. "/" .. require("kovelia.core.config").data_dir .. "/"
+        if type(path) ~= "string" or path:sub(1, #own) ~= own then return conn end
         if type(conn) ~= "table" and type(conn) ~= "cdata" and type(conn) ~= "userdata" then return conn end
         return setmetatable({}, {__index = function(_, k)
             local v = conn[k]
@@ -1768,9 +1775,11 @@ local scenario = function()
         wait_until(function() return p:position() and p:position().chapter_id == "3" end, 10, "at 3")
         local retried_ui = ReaderUI.instance
         -- The counter sees this account's current store instance (opened after several switches).
-        local probe_mark = #calls
+        local probe_mark, sql_probe = #calls, #sql_log
         app:account():getJob("no-such-job")
-        assert(#calls_since(probe_mark) == 1, "the current store is counted")
+        app:account():getJob("no-such-job")
+        assert(#calls_since(probe_mark) == 2, "the current store is counted")
+        assert(#sql_log - sql_probe == 2, "executed SQL is counted, also a reused statement: " .. (#sql_log - sql_probe))
         local turn_mark, turn_lookups = #calls, p.stats.lookups
         local ch_order, total_turns = {"3"}, 0
         for _ = 1, 200 do
