@@ -15,8 +15,8 @@ local Language = require("kovelia.domain.language")
 local Controller = {}
 Controller.__index = Controller
 
-local NAMES = {sakura = "Sakura", gpt = "GPT", youdao = "有道", baidu = "百度"}
-local MODES = {{"zh", "中文"}, {"zh_ja", "中文 + 日文对照"}, {"ja_zh", "日文 + 中文对照"}, {"ja", "日文原文"}}
+local Meta = require("kovelia.domain.novelia_meta")
+local NAMES, MODES = Meta.translators, Meta.modes
 
 local function ui_manager() return require("ui/uimanager") end
 

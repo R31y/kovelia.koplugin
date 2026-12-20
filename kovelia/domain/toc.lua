@@ -210,4 +210,22 @@ function Toc.normalize(raw, state)
     }
 end
 
+-- Both the normalized catalog and its compact persisted state have ordered volume lists.
+function Toc.ordinalOf(toc, chapter_id)
+    local ordinal = 0
+    for _, volume in ipairs(toc.volumes or {}) do
+        for _, id in ipairs(volume.chapter_ids) do
+            ordinal = ordinal + 1
+            if id == chapter_id then return ordinal end
+        end
+    end
+end
+
+function Toc.volumeChapters(toc, volume_key)
+    for _, volume in ipairs(toc.volumes or {}) do
+        if volume.key == volume_key then return volume.chapter_ids end
+    end
+    return {}
+end
+
 return Toc
