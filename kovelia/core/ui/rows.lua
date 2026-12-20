@@ -46,7 +46,9 @@ local function coverage(book)
     local marks = HorizontalGroup:new{align="center"}
     local border = K.px(1)
     local side = K.px(12) - 2 * border
-    for _, n in ipairs({counts.sakura, counts.gpt, counts.youdao}) do
+    local gap = K.px(3)
+    for i, n in ipairs({counts.sakura, counts.gpt, counts.youdao}) do
+        if i > 1 then marks[#marks+1] = K.hspace(gap) end
         local color = n == 0 and K.WHITE or book.total and book.total > 0 and n >= book.total and K.BLACK or K.SHADOW
         marks[#marks+1] = FrameContainer:new{padding=0, margin=0, bordersize=border, color=K.BLACK, background=color,
             CenterContainer:new{dimen=Geom:new{w=side, h=side}, K.vspace(0)}}

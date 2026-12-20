@@ -4,8 +4,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local view = h.page("发现")
     assert(view.tab == "web" and #view.filters == 5 and not view.dithered)
     local row = view.pages[1][1].widget
-    assert(row.mark.text == "ハ" and #row.coverage == 3 and row.coverage[1].background == K.BLACK
-        and row.coverage[2].background == K.SHADOW and row.coverage[3].background == K.SHADOW)
+    assert(row.mark.text == "ハ" and #row.coverage == 5 and row.coverage[1].background == K.BLACK
+        and row.coverage[3].background == K.SHADOW and row.coverage[5].background == K.SHADOW)
     assert(row.lines[3].text:find("连载 · 8 话 · k", 1, true))
     h.choose(view, "level", "R18")
     assert(h.top().text == Meta.filters.web.guest_note and view.filters[3].text == "一般向")

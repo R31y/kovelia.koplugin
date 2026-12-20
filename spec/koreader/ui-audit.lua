@@ -120,7 +120,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.pick("未登录"); h.login()
     local store = app:account()
     local view = tap(h.page("我的").nav_buttons[2], "发现", "web")
-    assert(#view.filters == 5 and #view.pages[1][1].widget.coverage == 3)
+    assert(#view.filters == 5 and #view.pages[1][1].widget.coverage == 5)
     inspect("discover-web", view)
     local books = view.books
     for i = 1, 9 do assert(app.history:markSeen(books[i].ref.key, math.max(0, books[i].total - i))) end

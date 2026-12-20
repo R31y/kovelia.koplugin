@@ -12,7 +12,7 @@ local Hash = require("kovelia.core.infra.hash")
 local ZstdBB = require("kovelia.core.infra.zstd_bb")
 
 local TitlePage = {}
-TitlePage.RENDERER = 3
+TitlePage.RENDERER = 4
 TitlePage.RATIO = 1.42
 TitlePage.MAX_LINES = 5
 TitlePage.stats = {layouts = 0, rasters = 0, hits = 0}
@@ -98,15 +98,17 @@ function TitlePage.key(book, w, h, opts)
     local s = serif_font()
     local style = style_of(book, opts)
     local ref = book.ref or book
+    local dpi = Device.screen:getDPI() or 167
     local parts = {style.name, style.bg, style.band, style.band_ink, style.ink, tostring(style.rule),
-        "r" .. TitlePage.RENDERER, tostring(w), tostring(h), ref.kind or "", ref.provider_id or "",
+        "r" .. TitlePage.RENDERER, tostring(w), tostring(h), tostring(dpi), ref.kind or "", ref.provider_id or "",
         TitlePage.displayTitle(book), TitlePage.footer(book) or "", s and s.digest or "cfont",
         tostring(Device.screen:scaleBySize(1000))}
     return "tp:" .. Hash.sha256(table.concat(parts, "\0")):sub(1, 32)
 end
 
 -- Narrowest width that keeps the line count: lines of even length instead of one short last line.
-local function balanced(text, f, bold, width, max_h, ink, bg)
+local function balanced(text, f, bold, width, max_h, ink, bg, max_lines)
+    local limit = max_lines or TitlePage.MAX_LINES
     local function box(wd)
         TitlePage.stats.layouts = TitlePage.stats.layouts + 1
         return TextBoxWidget:new{text = text, face = f, width = wd, height = max_h, height_adjust = true,
@@ -115,7 +117,7 @@ local function balanced(text, f, bold, width, max_h, ink, bg)
     end
     local full = box(width)
     local lines = #(full.vertical_string_list or {})
-    if lines <= 1 or lines >= TitlePage.MAX_LINES then return full end
+    if lines <= 1 or lines >= limit then return full end
     local lo, hi, best = math.floor(width / 2), width, nil
     while hi - lo > 4 do
         local mid = math.floor((lo + hi) / 2)
@@ -140,8 +142,25 @@ function TitlePage.draw(book, w, h, opts)
     local bb = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
     TitlePage.stats.rasters = TitlePage.stats.rasters + 1
     bb:fill(style.bg)
+    local dpi = Device.screen:getDPI() or 167
+    local min_px = math.max(12, math.floor(12 * dpi / 167 + 0.5))
+    -- Compact thumbnail variant for narrow slots (e.g. the 54-unit resume card).
+    if w < math.floor(min_px * 7) then
+        local border = 1
+        bb:paintBorder(0, 0, w, h, border, style.ink, 0)
+        local pad = math.max(4, math.floor(w * 0.08))
+        local title_px = math.max(10, math.floor(w * 0.16))
+        local tf, real_bold = face(title_px, "title")
+        local avail = math.max(title_px, h - 2 * pad)
+        local title = balanced(TitlePage.displayTitle(book), tf, not real_bold, math.max(1, w - 2 * pad),
+            math.max(title_px, math.min(avail, math.floor(4 * title_px * 1.3))), style.ink, style.bg, 4)
+        local ts = title:getSize()
+        title:paintTo(bb, math.floor((w - ts.w) / 2), math.max(pad, math.floor((h - ts.h) / 2)))
+        title:free()
+        return bb
+    end
     local pad = math.max(4, math.floor(w * 0.08))
-    local band_px = math.max(Device.screen:scaleBySize(12), math.floor(w * 0.075))
+    local band_px = math.max(min_px, math.floor(w * 0.075))
     local band_h = math.floor(band_px * 1.9)
     bb:paintRect(0, 0, w, band_h, style.band)
     local bf = face(band_px, "band")
@@ -151,12 +170,12 @@ function TitlePage.draw(book, w, h, opts)
     band:free()
     if style.rule then bb:paintRect(pad, band_h - 2, w - 2 * pad, 2, style.band_ink) end
     local footer_text = TitlePage.footer(book)
-    local foot_px = math.max(Device.screen:scaleBySize(12), math.floor(w * 0.07))
+    local foot_px = math.max(min_px, math.floor(w * 0.07))
     local foot = footer_text and TextWidget:new{text = footer_text, face = face(foot_px, "footer"), fgcolor = style.ink,
         max_width = w - 2 * pad}
     local foot_h = foot and foot:getSize().h or 0
     local rule_w, rule_h, gap = math.max(8, math.floor(w * 0.16)), math.max(1, math.floor(w / 100)), math.floor(w * 0.05)
-    local title_px = math.max(Device.screen:scaleBySize(12), math.floor(w * 0.12))
+    local title_px = math.max(min_px, math.floor(w * 0.12))
     local tf, real_bold = face(title_px, "title")
     local avail = h - band_h - 2 * pad - foot_h - rule_h - 2 * gap
     local title = balanced(TitlePage.displayTitle(book), tf, not real_bold, w - 2 * pad,

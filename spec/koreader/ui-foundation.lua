@@ -163,9 +163,9 @@ do
             {kind="web_book", rank_index=2, title_zh="", title_jp="原題", total=0}}}
     UIManager:show(sources); paint()
     local web, rank = sources.pages[1][1].widget, sources.pages[1][2].widget
-    assert(web:getSize().h >= K.px(44) and web.mark.text == "な" and #web.lines == 3 and #web.coverage == 3)
-    assert(web.coverage:getSize().w == 3 * K.px(12) and web.coverage:getSize().h == K.px(12))
-    assert(web.coverage[1].background == K.BLACK and web.coverage[2].background == K.SHADOW and web.coverage[3].background == K.WHITE)
+    assert(web:getSize().h >= K.px(44) and web.mark.text == "な" and #web.lines == 3 and #web.coverage == 5)
+    assert(web.coverage:getSize().w == 3 * K.px(12) + 2 * K.px(3) and web.coverage:getSize().h == K.px(12))
+    assert(web.coverage[1].background == K.BLACK and web.coverage[3].background == K.SHADOW and web.coverage[5].background == K.WHITE)
     assert(rank.lines[1][1].text == "原題" and K.bookTitle(sources.rows[2]) == Meta.workTitle(sources.rows[2]))
     assert(rank.mark.text == "2" and not rank.coverage and not rank.lines[3].text:find("话"))
     assert(sources.notice_widget.text == "离线 · 显示缓存内容")
@@ -192,6 +192,10 @@ do
     TitlePage.image(covers, sample, 100, 142, style):free()
     TitlePage.setSources(Meta.sources, Meta.wenku)
     assert(TitlePage.key(sample, 100, 142) == base_key)
+    -- Compact thumbnail title page (narrow width like the resume card) renders a framed title without band/footer.
+    local compact_bb = TitlePage.draw(sample, 54, math.floor(54 * TitlePage.RATIO))
+    assert(compact_bb:getWidth() == 54 and compact_bb:getHeight() == math.floor(54 * TitlePage.RATIO))
+    compact_bb:free()
     local books = {}
     for i = 1, 30 do books[i] = {key=tostring(i), title_zh="书 " .. i, cover=i == 1 and url or nil, ordinal=3, total=10} end
     local conflict = false
