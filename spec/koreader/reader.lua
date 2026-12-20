@@ -766,6 +766,61 @@ local function native_sidecars(app)
         end
         if root_case then return end
         do
+            local x = publish("cached-false-" .. location).path
+            local w = new_foreign("external-false-" .. location)
+            for _, path in ipairs({x, w}) do
+                BookList.setBookInfoCacheProperty(path, "been_opened", false)
+                local before = BookList.book_info_cache[path]
+                local get, lookups = DocSettings.getSettingsArcFile, 0
+                DocSettings.getSettingsArcFile = function(md5, check, ...)
+                    if check then lookups = lookups + 1 end
+                    return get(md5, check, ...)
+                end
+                reader_open(function()
+                    fm:openFile(path)
+                    DocSettings.getSettingsArcFile = get
+                    assert(lookups == (path == x and 0 or 1), "cached false: only external checks the archive")
+                    assert(BookList.book_info_cache[path] == before and before.been_opened == false,
+                        "cached false is unchanged before deferred open")
+                end, "native cached false", path == w)
+                assert(current_file() == path)
+                close()
+            end
+            print("PASS reader: r15 native cached false control: " .. location)
+        end
+        do
+            -- Enter the real inner showReader while the outer provider is being resolved. The outer
+            -- provider is deliberately invalid so only the inner book schedules a deferred opening.
+            local outer = publish("outer-" .. location).path
+            local inner = publish("inner-" .. location).path
+            local extend = ReaderUI.extendProvider
+            ReaderUI.extendProvider = function(receiver, file, ...)
+                if file == outer then
+                    assert(BookList.hasBookBeenOpened(outer) and not BookList.hasBookBeenOpened(inner))
+                    local ok, err = pcall(receiver.showReader, receiver, inner, true)
+                    assert(not ok and tostring(err):find("provider"))
+                    assert(BookList.hasBookBeenOpened(outer) and not BookList.hasBookBeenOpened(inner),
+                        "nested error restores the outer path")
+                    receiver:showReader(inner)
+                    assert(BookList.hasBookBeenOpened(outer) and not BookList.hasBookBeenOpened(inner),
+                        "nested return restores the outer path")
+                elseif file == inner then
+                    assert(BookList.hasBookBeenOpened(inner) and not BookList.hasBookBeenOpened(outer),
+                        "only the inner path is overridden")
+                end
+                return extend(receiver, file, ...)
+            end
+            reader_open(function()
+                local ok, err = pcall(ReaderUI.showReader, ReaderUI, outer, true)
+                ReaderUI.extendProvider = extend
+                assert(not ok and tostring(err):find("provider"), tostring(err))
+                assert(not BookList.hasBookBeenOpened(outer) and not BookList.hasBookBeenOpened(inner))
+            end, "nested native open")
+            assert(current_file() == inner)
+            close()
+            print("PASS reader: r15 nested showReader restoration: " .. location)
+        end
+        do
             local x = publish("exception-" .. location)
             local ok, err = pcall(ReaderUI.showReader, ReaderUI, x.path, true)
             assert(not ok and tostring(err):find("provider"), "invalid provider raises from showReader")
