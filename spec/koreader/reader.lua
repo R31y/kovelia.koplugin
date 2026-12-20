@@ -12,13 +12,34 @@
 require("setupkoenv")
 local source = assert(os.getenv("KOVELIA_SOURCE_DIR"))
 local evidence = assert(os.getenv("KOVELIA_EVIDENCE_DIR"))
-local result_file = os.getenv("KOVELIA_RESULT_FILE")
+local root_case = os.getenv("KOVELIA_READER_ROOT")
+local result_file = not root_case and os.getenv("KOVELIA_RESULT_FILE")
+if not root_case then
+    -- Both DataStorage and the plugin cache their roots for the lifetime of a process.
+    for _, name in ipairs({"dot", "slash", "link"}) do
+        local pipe = assert(io.popen("mktemp -d"))
+        local tmp = assert(pipe:read("*l"))
+        assert(pipe:close())
+        local home, cwd = tmp .. "/profile/", "."
+        if name == "dot" then
+            -- KOReader also resolves its libraries, plugins and fonts relative to the working directory.
+            assert(os.execute(string.format("cp -as %q/. %q", require("libs/libkoreader-lfs").currentdir(), tmp)) == 0)
+            home, cwd = ".", tmp
+        elseif name == "link" then
+            home = tmp .. "/alias"
+            assert(os.execute(string.format("mkdir %q && ln -s profile %q", tmp .. "/profile", home)) == 0)
+        end
+        local rc = os.execute(string.format("cd %q && KO_HOME=%q KOVELIA_READER_ROOT=%s ./luajit %q", cwd, home, name, arg[0]))
+        os.execute(string.format("rm -rf %q", tmp))
+        assert(rc == 0, "reader root failed: " .. name)
+    end
+end
 local esj_dir = os.getenv("ESJ_SOURCE_DIR")
 esj_dir = esj_dir ~= "" and esj_dir or nil
 local order = os.getenv("KVL_ORDER") or "kvl-first"
 package.path = source .. "/?.lua;" .. package.path
 G_defaults = require("luadefaults"):open()
-G_reader_settings = require("luasettings"):open(evidence .. "/settings.reader.lua")
+G_reader_settings = require("luasettings"):open(evidence .. "/settings." .. (root_case or "reader") .. ".lua")
 G_reader_settings:saveSetting("extra_plugin_paths", {evidence .. "/plugins"})
 G_reader_settings:saveSetting("reader_font_face", "Noto Serif CJK SC")
 local ffi = require("ffi")
@@ -30,19 +51,22 @@ local rapidjson = require("rapidjson")
 
 -- Loopback Novelia, then the plugin's test origin (read when the bus is created).
 local port_file, pid_file = evidence .. "/novelia.port", evidence .. "/novelia.pid"
-os.execute(string.format("python3 %q %q >%q 2>&1 & echo $! > %q", source .. "/spec/helpers/novelia_server.py",
-    port_file, evidence .. "/novelia.log", pid_file))
-local port
-for _ = 1, 100 do
-    local f = io.open(port_file, "rb")
-    if f then port = tonumber(f:read("*a")); f:close() end
-    if port then break end
-    socket.sleep(0.05)
+local base
+if not root_case then
+    os.execute(string.format("python3 %q %q >%q 2>&1 & echo $! > %q", source .. "/spec/helpers/novelia_server.py",
+        port_file, evidence .. "/novelia.log", pid_file))
+    local port
+    for _ = 1, 100 do
+        local f = io.open(port_file, "rb")
+        if f then port = tonumber(f:read("*a")); f:close() end
+        if port then break end
+        socket.sleep(0.05)
+    end
+    assert(port, "loopback Novelia did not start")
+    base = "http://127.0.0.1:" .. port
+    ffi.C.setenv("KOVELIA_TEST_MODE", "1", 1)
+    ffi.C.setenv("KOVELIA_TEST_ORIGIN", base, 1)
 end
-assert(port, "loopback Novelia did not start")
-local base = "http://127.0.0.1:" .. port
-ffi.C.setenv("KOVELIA_TEST_MODE", "1", 1)
-ffi.C.setenv("KOVELIA_TEST_ORIGIN", base, 1)
 local function kill_server()
     local f = io.open(pid_file, "rb")
     local pid = f and tonumber(f:read("*a"))
@@ -87,10 +111,20 @@ end
 -- Application data on a Linux filesystem (the profile may sit on a Windows mount).
 local DataStorage = require("datastorage")
 local lfs = require("libs/libkoreader-lfs")
-local data_root = (os.getenv("KOVELIA_DATA_TMP") or "/tmp") .. "/kovelia-reader-" .. os.time() .. "-" .. math.random(1e6)
--- KOReader keeps its own caches and sidecars under the data directory as well.
-os.execute("mkdir -p '" .. data_root .. "/cache' '" .. data_root .. "/history' '" .. data_root .. "/settings' '" .. data_root .. "/docsettings'")
-DataStorage.getDataDir = function() return data_root end
+local realpath = require("ffi/util").realpath
+local data_root
+if root_case then
+    local raw = DataStorage:getDataDir()
+    data_root = assert(realpath(raw))
+    assert((root_case == "dot" and raw == "." and lfs.currentdir() == data_root)
+        or (root_case == "slash" and raw == data_root .. "/")
+        or (root_case == "link" and lfs.symlinkattributes(raw, "mode") == "link"))
+else
+    data_root = (os.getenv("KOVELIA_DATA_TMP") or "/tmp") .. "/kovelia-reader-" .. os.time() .. "-" .. math.random(1e6)
+    -- KOReader keeps its own caches and sidecars under the data directory as well.
+    os.execute("mkdir -p '" .. data_root .. "/cache' '" .. data_root .. "/history' '" .. data_root .. "/settings' '" .. data_root .. "/docsettings'")
+    DataStorage.getDataDir = function() return data_root end
+end
 
 local Device = require("device")
 require("document/canvascontext"):init(Device)
@@ -301,7 +335,7 @@ local function native_sidecars(app)
         ReaderUI.instance:onClose()
         sleep(0.2)
     end
-    local function open_owned(path, inactive)
+    local function open_owned(path)
         local md5, arc = ReaderUI.md5_checksum, ReaderUI.arc_settings_data
         local get, lookups = DocSettings.getSettingsArcFile, 0
         DocSettings.getSettingsArcFile = function(digest, check, ...)
@@ -313,7 +347,7 @@ local function native_sidecars(app)
             assert(lookups == 0, "X skips native archive lookup and recovery prompt: " .. path)
             assert(not BookList.hasBookInfoCache(path) and not BookList.hasBookBeenOpened(path),
                 "opened override ends before deferred open without populating the cache")
-        end, "native X with external archive", inactive)
+        end, "native X with external archive", true)
         DocSettings.getSettingsArcFile = get
         assert(lookups == 0 and current_file() == path)
         assert(ReaderUI.md5_checksum == md5 and ReaderUI.arc_settings_data == arc, "X leaves class state intact")
@@ -332,19 +366,24 @@ local function native_sidecars(app)
     local saved_pagemap = G_reader_settings:readSetting("pagemap_chars_per_synthetic_page")
     G_reader_settings:saveSetting("pagemap_chars_per_synthetic_page", 1000)
     local other = app:_openAccount("other")
-    for _, location in ipairs({"doc", "dir", "hash"}) do
+    local function check_location(location)
         G_reader_settings:saveSetting("document_metadata_folder", location)
         ReaderUI.md5_checksum = nil
         do
-            local y = new_foreign("status-y-" .. location)
+            local outside = evidence .. "/" .. (root_case or "absolute") .. "/kovelia/accounts/guest/files"
+            assert(util.makePath(outside))
+            local y = assert(realpath(new_foreign("status-y-" .. location, outside)))
+            assert(not K.ownsFile(y), "an external accounts directory is not Kovelia's")
             require("apps/filemanager/filemanagerutil").saveSummary(y, {status = "reading"})
             assert(BookList.hasBookBeenOpened(y) and DocSettings:open(y).data.summary and not saved_md5(y))
             local x = publish("status-x-" .. location)
             local xm, ym = util.partialMD5(x.path), util.partialMD5(y)
             assert(xm ~= ym and not ReaderUI.md5_checksum)
-            open(x.path)
+            local native = assert(realpath(x.path))
+            assert(not DocSettings:hasSidecarFile(native))
+            open(native, true)
             close()
-            assert(saved_md5(x.path) == xm)
+            assert(saved_md5(native) == xm)
             local arc = arc_of(x.path)
             local kept = "return {doc_props = {title = 'previous'}, metadata_arc = {}}\n"
             assert(util.writeToFile(kept, arc))
@@ -390,10 +429,38 @@ local function native_sidecars(app)
                 local b = publish(family, copy_of(w), other)
                 assert(a.path ~= b.path and arc_of(a.path) == arc and arc_of(b.path) == arc)
                 assert(not DocSettings:hasSidecarFile(a.path) and not DocSettings:hasSidecarFile(b.path), "unread accounts have no sidecar")
-                local x = first == "A" and b or a
-                assert(app.library:_retire(first == "A" and app:account() or other, first == "A" and a or b))
-                BookList.resetBookInfoCache(x.path)
-                ui = open_owned(x.path, first == "A")
+                local removed, x = a, b
+                local retired, survivor = app:account(), other
+                if first == "B" then removed, x, retired, survivor = b, a, other, app:account() end
+                assert(app.library:_retire(retired, removed))
+                local row, err = retired:getPublication(removed.pub_id)
+                assert(not row and not err, "unread retirement removes the record: " .. first)
+                local mode, _, errno = lfs.attributes(removed.path, "mode")
+                assert(not mode and errno == 2, "unread retirement unlinks the file: " .. first)
+                local kept = assert(survivor:getPublication(x.pub_id))
+                assert(not kept.archived and kept.path == x.path and lfs.attributes(x.path, "mode") == "file", "surviving account keeps X")
+                local native = assert(realpath(x.path))
+                assert(not DocSettings:hasSidecarFile(native), "surviving X still has no sidecar")
+                BookList.resetBookInfoCache(native)
+                local mark = #sql_log
+                ui = open_owned(native)
+                assert(K.ownsFile(native) and native == x.path, "native and stored publication paths agree")
+                local attached = K.port().publication
+                if first == "A" then
+                    assert(not attached and not controller():attached(), "other account X is not attached")
+                else
+                    assert(attached and attached.pub_id == x.pub_id and attached.path == native
+                        and controller():attached() and K.port().ready, "current account X attached")
+                    local alias = native:gsub("/files/", "/./files//")
+                    assert(K.port():findPublication(alias) == attached, "dot spelling uses the same publication cache entry")
+                    if root_case == "dot" then
+                        assert(K.port():findPublication("." .. native:sub(#data_root + 1)) == attached, "relative Kindle path attaches to X")
+                    end
+                end
+                assert(#sql_log == mark + 1 and sql_log[mark + 1].call == "findPublicationByPath", "P10: one native publication query")
+                assert(app.library:_retire(survivor, x))
+                local protected = survivor:getPublication(x.pub_id)
+                assert(protected and protected.archived and lfs.attributes(native, "mode") == "file", "open X is protected")
                 assert(ui.document.is_new and #ui.annotation.annotations == 0, "X is a new document")
                 assert(ui.document:hasPageMap() and ui.doc_settings.data.pagemap_chars_per_synthetic_page == 1000
                     and ui.typeset.css == css and ui.document:getPageCount() == pages, "X matches W first-open pagination and style")
@@ -424,6 +491,8 @@ local function native_sidecars(app)
             check_bookmark(open(w, true), 3, original)
             close()
         end
+        print("PASS reader: review r13 realpath, ownership, archives, accounts, retirement and P10: " .. (root_case or "absolute") .. " " .. location)
+        if root_case then return end
         do
             local x = publish("exception-" .. location)
             local ok, err = pcall(ReaderUI.showReader, ReaderUI, x.path, true)
@@ -525,7 +594,9 @@ local function native_sidecars(app)
         end
         print("PASS reader: review r12 native archives, status, accounts, errors, metadata and shared state: " .. location)
     end
+    for _, location in ipairs({"doc", "dir", "hash"}) do check_location(location) end
     other:retire()
+    if root_case then return end
     G_reader_settings:saveSetting("pagemap_chars_per_synthetic_page", saved_pagemap)
     G_reader_settings:saveSetting("document_metadata_folder", original_location)
     local x = publish("published-x")
@@ -1136,6 +1207,13 @@ end
 local scenario = function()
     local app = K.app()
     local bus = K.bus()
+    if root_case then
+        sleep(app.START_DELAY + 0.2)
+        native_sidecars(app)
+        assert(#load_errors == 0, table.concat(load_errors, " | "))
+        bus:shutdown()
+        return
+    end
     count_store(app.global, "global")
     local book = assert(call(function(cb) app.catalog:webDetail({provider_id = "hameln", novel_id = "100"}, cb) end, "detail"))
     count_store(app:account(), "account")
@@ -3271,11 +3349,11 @@ end
 UIManager:show(require("ui/widget/container/widgetcontainer"):new{dimen = Device.screen:getSize():copy(), covers_fullscreen = true})
 UIManager:scheduleIn(0.05, tick)
 UIManager:run()
-kill_server()
+if not root_case then kill_server() end
 if result_file then
     local f = assert(io.open(result_file, "w")); f:write(rapidjson.encode(results)); f:close()
 end
-os.execute("rm -rf '" .. data_root .. "'")
+if not root_case then os.execute("rm -rf '" .. data_root .. "'") end
 assert(finished and not failure, failure or "scenario did not finish")
-print("PASS reader: E1, E2, E3, P10, suspend and foreign books (" .. results.order .. ")")
+if not root_case then print("PASS reader: E1, E2, E3, P10, suspend and foreign books (" .. results.order .. ")") end
 os.exit(0)
