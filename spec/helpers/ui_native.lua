@@ -53,6 +53,29 @@ function H.find(predicate)
         if predicate(widget) then return widget end
     end
 end
+function H.confirm(yes)
+    local dialog = H.top()
+    local function button(widget)
+        if widget.callback and widget.text == (yes and dialog.ok_text or dialog.cancel_text) then return widget end
+        for _, child in ipairs(widget) do
+            local found = button(child)
+            if found then return found end
+        end
+    end
+    H.tap((assert(button(dialog), "confirmation button not found")))
+end
+function H.reader()
+    local ReaderUI = require("apps/reader/readerui")
+    H.wait(function() return ReaderUI.instance and H.plugin.port().ready and not H.screens:hasOpenWindows() end, "ReaderReady")
+    return ReaderUI.instance
+end
+function H.login()
+    local login = H.input()
+    login.input_fields[1]:setText("alice")
+    login.input_fields[2]:setText("pw-a")
+    login.button_table:getButtonById("submit").callback()
+    H.wait(function() return H.app.session:isSignedIn() and H.top() == H.screens.root end, "sign-in")
+end
 function H.input() return assert(H.find(function(w) return w._input_widget and w.button_table end), "input not shown") end
 function H.tap(widget, gesture)
     local d = assert(widget and widget.dimen, "target missing")

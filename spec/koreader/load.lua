@@ -85,6 +85,8 @@ plugin:addToMainMenu(items)
 assert(items.kovelia and items.kovelia.text == "Kovelia", "menu entry missing")
 
 assert(registered_actions.kovelia_open and registered_actions.kovelia_open.event == "KoveliaOpen", "Dispatcher action missing")
+assert(registered_actions.kovelia_toc.reader and registered_actions.kovelia_toc.event == "KoveliaOpenToc")
+assert(registered_actions.kovelia_language.reader and registered_actions.kovelia_language.event == "KoveliaSwitchLanguage")
 if esj_dir then
     assert(registered_actions.esjzone_open and registered_actions.esjzone_open.event ~= registered_actions.kovelia_open.event,
         "ESJReader actions must coexist with distinct events")
@@ -146,7 +148,8 @@ end
 
 for _, module in ipairs({"core.ui.tokens", "core.ui.kit", "core.ui.rows", "core.ui.shell", "core.ui.grid",
     "core.ui.title_page", "core.ui.messages", "domain.novelia_meta", "services.history",
-    "ui.screens", "ui.screens.shelf", "ui.screens.discover", "ui.screens.search"}) do
+    "ui.screens", "ui.screens.shelf", "ui.screens.discover", "ui.screens.search", "ui.screens.detail",
+    "ui.screens.toc", "ui.screens.downloads", "ui.screens.comments", "ui.screens.settings"}) do
     assert(package.loaded["kovelia." .. module], "missing foundation module: " .. module)
 end
 

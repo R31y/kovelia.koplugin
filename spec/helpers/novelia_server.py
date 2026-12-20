@@ -321,11 +321,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             page, size = int(q["page"]), int(q["page_size"])
             if page < 1:
                 return 400, "页码无效", None
-            total = 3
+            replies = path.endswith("/reply")
+            total = (12 if replies else 13) if state.get("ui_catalog") else 3
             items = [{"id": i, "subjectKey": parts[5], "rootId": None, "content": "评论%d" % i, "authorId": "x",
                       "authorUsername": "读者%d" % i, "authorBlocked": i == 3, "status": 1 if i == 2 else 0,
                       "createdAt": "2026-01-01", "updatedAt": "2026-01-01", "replyCount": 0}
                      for i in range(1, total + 1)][(page - 1) * size: page * size]
+            if state.get("ui_catalog"):
+                for item in items:
+                    if replies:
+                        item.update(rootId=int(parts[-2]), content="回复%d" % item["id"])
+                    elif item["id"] == 1:
+                        item.update(content="长评论𠀀😀" * 100 + "末尾", replyCount=12)
             return 200, {"total": total, "items": items}, None
         # Novels.
         if path == "/api/novel":
@@ -369,6 +376,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 dto = {"titleJp": w["title"] + "JP", "titleZh": w["title"], "authors": [{"name": "作者"}],
                        "attentions": [], "keywords": [], "introductionJp": "简介", "glossary": {}, "toc": toc,
                        "visited": 1, "syncAt": 1700000000, "jp": 5, "baidu": 0, "youdao": 1, "gpt": 2, "sakura": 5}
+                if state.get("ui_catalog"):
+                    dto.update(type="连载", totalCharacters=12345, keywords=["冒险", "魔法"])
+                    if key == "syosetu/n200":
+                        dto.update(titleZh=w["title"] * 100, toc=toc[:1] + [
+                            {"titleZh": "话%d" % i, "chapterId": "a%d" % i} for i in range(1, 81)])
+                        dto["toc"].insert(41, {"titleZh": "第二章"})
                 if user:
                     if key in user["fav_web"]:
                         dto["favored"] = user["fav_web"][key]
@@ -405,6 +418,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                    "level": "一般向", "introduction": "x", "glossary": {}, "webIds": [], "volumes": [], "visited": 1,
                    "volumeZh": [], "volumeJp": [{"volumeId": v, "total": 10, "baidu": 0, "youdao": 10, "gpt": 0,
                                                  "sakura": 10} for v in w["volumes"]]}
+            if state.get("ui_catalog"):
+                dto["cover"] = "http://127.0.0.1:%d/img/i10.png" % self.server.server_port
             if user and nid in user["fav_wenku"]:
                 dto["favored"] = user["fav_wenku"][nid]
             return 200, dto, None
