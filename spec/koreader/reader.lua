@@ -3437,6 +3437,8 @@ local scenario = function()
         local f_ja = app:account():getFragment(book.ref.key, "partial", orig_profile.key)
         local f_zh = app:account():getFragment(book.ref.key, "partial", zh_profile.key)
         assert(f_ja and f_zh and f_ja.path ~= f_zh.path and zh_profile.key ~= orig_profile.key, "separate original and Chinese fragments")
+        assert(table.concat(f_ja.translators, ",") == "gpt,youdao" and table.concat(f_zh.translators, ",") == "gpt,youdao",
+            "both reading and download persist all available translators, independent of the selected profile")
         -- Review r6 P2-7: the book the download made, read back from its archive.
         local zh_book
         for _, pub in ipairs(app:account():listPublications(book.ref.key, zh_profile.key) or {}) do

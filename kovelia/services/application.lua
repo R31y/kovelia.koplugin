@@ -53,7 +53,7 @@ function Application.new(opts)
         on_web_detail = function(ref, detail) self.sync:observeDetail(ref, detail) end}
     self.decision_listeners = {}
     self.sync = Sync.new{source = self.source, session = self.session, catalog = self.catalog, account = recovered,
-        clock = self.clock, scheduler = opts.scheduler, is_offline = opts.is_offline,
+        clock = self.clock, scheduler = opts.scheduler, is_offline = function() return self:isOffline() end,
         on_decision = function(root, book_key)
             for _, fn in ipairs(self.decision_listeners) do fn(root, book_key) end
         end}

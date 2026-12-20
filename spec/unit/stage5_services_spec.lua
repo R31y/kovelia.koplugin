@@ -1,0 +1,237 @@
+-- Stage 5 projections against production stores, session, bus and data source. The bus stays offline
+-- for authenticated operations; all remote pages below are real per-account SQLite cache entries.
+local Application = require("kovelia.services.application")
+local Bus = require("kovelia.core.worker.bus")
+local Source = require("kovelia.adapters.novelia.data_source")
+local Store = require("kovelia.core.infra.store")
+local Identity = require("kovelia.domain.identity")
+local Toc = require("kovelia.domain.toc")
+local Meta = require("kovelia.domain.novelia_meta")
+local Catalog = require("kovelia.services.catalog")
+local Hash = require("kovelia.core.infra.hash")
+local Messages = require("kovelia.core.ui.messages")
+local lfs = require("lfs")
+local tmp = (os.getenv("KOVELIA_TEST_TMP") or "/tmp") .. "/stage5-" .. os.time() .. "-" .. math.floor(os.clock() * 1e6)
+local seq = 0
+local function application(signed_in)
+    seq = seq + 1
+    local path = tmp .. "/" .. seq
+    local bus = Bus.new{plugin_root = arg[1]}
+    bus:onNetworkDisconnected()
+    if signed_in then
+        local secrets = Store.new{root = path .. "/session"}
+        assert(secrets:put("session", {verified=true, uid="stage5", token="offline", username="local"}))
+    end
+    local app = Application.new{data_dir=path, bus=bus, source=Source.new{bus=bus},
+        is_offline=function() return bus:isNetworkDown() end}
+    return app, assert(app:account())
+end
+local ref = Identity.book("web", "syosetu", "a")
+local raw = {{chapterId="a", createAt=11}, {chapterId="b", createAt=12}, {titleJp="卷"}, {chapterId="c"}, {chapterId="d"}}
+local book = {ref=ref, detail={title_zh="中文～副题", title_jp="原題", toc=raw, favored="one"}, toc=Toc.normalize(raw)}
+local function checkpoint(store)
+    assert(store:recordProgress{book_key=ref.key, kind=ref.kind, provider_id=ref.provider_id, novel_id=ref.novel_id,
+        title="出版物", chapter_id="b", position={chapter_id="b"}})
+end
+local function cached(store, endpoint, params, value)
+    assert(store:putCache(Catalog.cacheKey(endpoint, params), endpoint, nil, value))
+end
+local function result(fn)
+    local called, answer, err
+    fn(function(value, e) called, answer, err = true, value, e end)
+    assert(called, "operation should have completed locally")
+    assert(not err, err and err.code)
+    return answer
+end
+local function file(path, bytes)
+    local f = assert(io.open(path, "wb")); assert(f:write(bytes)); f:close()
+    return path
+end
+local function publish(app, store, id, pinned)
+    local profile = assert(app.reading:profile(book))
+    local bytes = "publication " .. id
+    return assert(app.library:commitPublication(store, {book_key=ref.key, kind="chapter", family_key=id,
+        profile_key=profile.key, title="出版物 " .. id, chapters={{chapter_id=id}}, pinned=pinned},
+        file(tmp .. "/staged", bytes), Hash.sha256(bytes), #bytes))
+end
+local function fragment(app, store, id, profile_key, translators)
+    local bytes = "<p>" .. id .. "</p>"
+    return assert(app.library:commitFragment(store, ref.key, {chapter_id=id, profile_key=profile_key, translators=translators,
+        xhtml_sha256=Hash.sha256(bytes), content_revision=Hash.sha256(bytes), xhtml_path=file(tmp .. "/fragment", bytes),
+        bytes=#bytes, assets={}, complete=true}))
+end
+
+return function(t)
+    t.test("NoveliaMeta: source, level, ranking and title data are independent from publication metadata", function()
+        t.eq(#Meta.providers, 6)
+        for _, id in ipairs(Meta.providers) do t.eq(Meta.sources[id].id, id); t.ok(Meta.sources[id].mark) end
+        t.eq(Meta.filters.web.defaults.level, 1); t.eq(Meta.filters.web.search_sort, 2)
+        t.eq(Meta.filters.wenku.level[6], "R18女性向"); t.eq(Meta.ranks[1].page_base, 1); t.ok(Meta.ranks[2].single_page)
+        t.eq(Meta.workTitle(book), "中文～副题"); t.eq(Meta.workTitle{title_jp="原題", title="其他"}, "原題")
+        t.eq(Meta.publicationTitle{title="出版物", title_zh="中文"}, "出版物")
+        t.eq(Toc.ordinalOf(book.toc.state, "c"), 3); t.eq(Toc.ordinalOf(book.toc, "absent"), nil)
+        t.eq(Toc.volumeChapters(book.toc, book.toc.volumes[2].key)[2], "d")
+        t.eq(Messages.text{code="AUTH_REQUIRED"}, "需要登录 Novelia"); t.eq(Messages.text("NETWORK_OFFLINE"), "当前离线，已显示缓存内容")
+        t.ok(Messages.retryable{code="TIMEOUT"}); t.eq(Messages.age(0, 3600), "1 小时前"); t.eq(Messages.offline(), "离线 · 显示缓存内容")
+    end)
+
+    t.test("Application: typed UI preferences, atomic setPrefs, diagnostics, page and variant cache cleanup", function()
+        local app, store = application()
+        t.ok(app:isOffline() and not app:canWrite("progress_write")); t.eq(app:capabilities().favorite_write, "verified")
+        t.eq(app:uiPref("prefetch_count"), 1); t.eq(app:uiPref("grid_density"), "standard"); t.eq(next(app:uiPref("search_filters")), nil)
+        for _, pair in ipairs({{"grid_density", "huge"}, {"prefetch_count", 3}, {"prefetch_count", false}, {"other", 1},
+            {"search_filters", {web={level=3}}}, {"search_filters", {wenku={sort=1}}}, {"search_filters", {unknown={}}}}) do
+            local ok, e = app:setUiPref(unpack(pair)); t.ok(not ok); t.eq(e.code, "INVALID_REQUEST")
+        end
+        assert(app:setUiPref("search_filters", {web={providers={"hameln"}, type=2}, wenku={level=3}}))
+        t.eq(app:uiPref("search_filters").web.providers[1], "hameln")
+        assert(app.global:setPrefs{grid_density="comfortable", prefetch_count=2})
+        t.eq(app:uiPref("grid_density"), "comfortable"); t.eq(app:uiPref("prefetch_count"), 2)
+        t.ok(not app.global:setPrefs{grid_density="compact", bad=function() end}); t.eq(app:uiPref("grid_density"), "comfortable")
+        local snapshot = app:diagnostics()
+        t.ok(snapshot.version and snapshot.data_dir == app.data_dir and snapshot.offline and snapshot.paused and not snapshot.bus.running)
+        snapshot.capabilities.rank_providers[1] = "other"; t.eq(app:capabilities().rank_providers[1], "syosetu")
+        cached(store, "list", {}, {items={}})
+        local f = assert(io.open("resources/koreader.png", "rb"))
+        local packed = assert(require("kovelia.core.infra.cover_codec").encode(f:read("*a"), "image/png")); f:close()
+        for _, v in ipairs({"title", "grid"}) do assert(app.covers:put(v, v, packed)) end
+        local usage = assert(app:storageUsage()); t.eq(usage.cover_bytes, #packed.bytes * 2); t.ok(usage.page_cache_bytes > 0)
+        assert(app.covers:clear("grid")); t.eq(app.covers:image("grid", "grid"), nil); t.eq(app.global:getCoverBlob("grid", "grid"), nil)
+        assert(app.covers:image("title", "title")):free()
+        assert(app:clearStorage("page_cache")); assert(app:clearStorage("covers"))
+        t.eq(app.covers:image("title", "title"), nil); t.eq(app:storageUsage().page_cache_bytes, 0); t.eq(app:storageUsage().cover_bytes, 0)
+        app:close()
+    end)
+
+    t.test("Catalog/Search: decoration lookups never write grouping state and removal respects search scope", function()
+        local app, store = application()
+        local c = app.catalog
+        t.eq(c:cachedDetail(ref), nil); t.eq(c:commentCount(ref), nil); t.eq(c:folderName("web", "one"), nil)
+        cached(store, "web_detail", {provider_id="syosetu", novel_id="a"}, book.detail)
+        local d = c:cachedDetail(ref); t.eq(d.favored, "one"); t.eq(#d.toc.chapters, 4); t.eq(store:getTocState(ref.key), nil)
+        cached(store, "wenku_detail", {novel_id="w"}, {volumes={{volume_id="1"}}})
+        t.eq(c:cachedDetail(Identity.book("wenku", nil, "w")).volumes_count, 1)
+        cached(store, "comments", {kind="web", provider_id="syosetu", novel_id="a", page=0}, {total=19})
+        cached(store, "folders", {}, {web={{id="one", title="最爱"}}})
+        t.eq(c:commentCount(ref), 19); t.eq(c:folderName("web", "one"), "最爱"); t.eq(#c:rankSources(), 2)
+        for _, kind in ipairs({"wenku", "web"}) do
+            cached(store, kind .. "_list", {query="搜索"}, {items={kind}})
+            local page = result(function(cb) app.search:search(kind, " 搜索 ", {}, cb, {cache_only=true}) end)
+            t.eq(page.items[1], kind)
+        end
+        assert(app.search:removeHistory("web", "搜索")); t.eq(#app.search:history("web"), 0); t.eq(#app.search:history("wenku"), 1)
+        t.ok(not app.bus:isRunning()); app:close()
+    end)
+
+    t.test("History: merged/site/local, website-only entries, seen totals and update ordering are account scoped", function()
+        local app, store = application(true)
+        checkpoint(store); assert(store:putTocState(ref.key, book.toc.state))
+        cached(store, "web_detail", {provider_id="syosetu", novel_id="a"}, book.detail)
+        local other = Identity.book("web", "hameln", "b")
+        local site = {kind="web", provider_id="hameln", novel_id="b", title_jp="新作", total=8, updated_at=50, last_read_at=os.time()+60}
+        cached(store, "history", {page=0}, {items={site, {kind="web", provider_id="syosetu", novel_id="a"}}})
+        cached(store, "folders", {}, {web={{id="one"}}})
+        cached(store, "favorites", {page=0, kind="web", folder_id="one", sort="update"}, {items={site}})
+        local function listing(mode) return result(function(cb) app.history:readingList(mode, {cache_only=true}, cb) end) end
+        local merged = listing("merged"); t.eq(#merged, 2); t.ok(merged[1].site_only); t.eq(merged[2].ordinal, 2)
+        t.eq(listing("local")[1].title, "中文～副题"); t.eq(#listing("site"), 2)
+        t.eq(store:getSeen(ref.key), nil); assert(app.history:markSeen(ref.key, 1)); assert(app.history:markSeen(other.key, 5))
+        t.eq(store:getSeen(ref.key), 1); t.eq(store:listSeen()[other.key], 5)
+        local function updates() return result(function(cb) app.history:followUpdates({cache_only=true}, cb) end) end
+        local fresh = updates(); t.eq(#fresh, 2); t.eq(fresh[1].ref.key, other.key); t.eq(fresh[2].new_k, 3)
+        assert(app.history:markSeen(ref.key, 4)); t.eq(#updates(), 1)
+        assert(app.session:logout()); t.eq(#listing("site"), 0); t.eq(app:account():getSeen(ref.key), nil)
+        checkpoint(app:account()); t.eq(#listing("site"), 1); app:close()
+    end)
+
+    t.test("Reading: complete fragments, pinned coverage, gaps, cross-profile translators, ranges and prefetch count", function()
+        local app, store = application()
+        local profile = assert(app.reading:profile(book))
+        fragment(app, store, "a", profile.key, {"sakura", "gpt"})
+        fragment(app, store, "a", "ja", {"gpt", "youdao"})
+        fragment(app, store, "c", profile.key, {})
+        fragment(app, store, "d", "ja", nil)
+        t.eq(store:getFragment(ref.key, "a", profile.key).translators[1], "sakura")
+        t.eq(store:fragmentStats(ref.key, profile.key).a.translators[2], "gpt")
+        local summary = assert(app.reading:offlineSummary(store, book, profile))
+        t.eq(summary.readable, 2); t.eq(summary.contiguous_to, 1); t.eq(summary.total, 4)
+        t.eq(#summary.translators_by_chapter.a, 3); t.eq(#summary.translators_by_chapter.c, 0); t.eq(summary.translators_by_chapter.d, nil)
+        local b, c = publish(app, store, "b", true), publish(app, store, "c", false)
+        checkpoint(store)
+        t.eq(store:progressOfBooks({ref.key, "missing"})[ref.key].chapter_id, "b")
+        t.eq(app.reading:offlineSummary(store, book, profile).contiguous_to, 3)
+        local function selection(kind, opts) return app.reading:chapterSelection(store, book, profile, kind, opts) end
+        local ids, downloaded = selection("volume", {volume_key=book.toc.volumes[1].key})
+        t.eq(table.concat(ids), "ab"); t.ok(downloaded.b and not downloaded.c)
+        t.eq(table.concat((selection("next_n", {n=2}))), "bc"); t.eq(table.concat((selection("unread"))), "cd")
+        for n = 0, 2 do
+            assert(app:setUiPref("prefetch_count", n))
+            local pub = result(function(cb) app.reading:prefetchNext(book, "a", cb) end)
+            t.eq(pub and pub.path, n == 2 and c.path or n == 1 and b.path or nil)
+        end
+        local plan = app.download:planSummary(book, {"a", "b", "c"}, profile)
+        t.eq(plan.selected, 3); t.eq(plan.skipped_downloaded, 1); t.eq(plan.to_download, 2); t.eq(#plan.slices, 1); t.ok(plan.packaging_desc)
+        app:close()
+    end)
+
+    t.test("Library/Download: retire pinned files, preserve annotated archives and progress, reclaim prefetch and orphans", function()
+        local app, store = application()
+        local a, b, c = publish(app, store, "a", true), publish(app, store, "b", true), publish(app, store, "c", false)
+        local sidecar = a.path:gsub("%.epub$", ".sdr"); assert(lfs.mkdir(sidecar))
+        local notes = file(sidecar .. "/metadata.epub.lua", "return {annotations={{text='keep'}}}")
+        local status = app.history:bookStatus(store, ref.key)
+        t.ok(status.downloaded and status.unread and not status.has_progress and not status.file_missing)
+        checkpoint(store)
+        local preview = app.library:removalPreview(store, ref.key)
+        t.eq(preview.protected_count, 1); t.eq(preview.archive[1].path, a.path); t.eq(preview.delete[1].path, b.path)
+        t.eq(preview.total_bytes, a.bytes+b.bytes); t.eq(preview.keep_sidecar[1], a.path)
+        local summary = store:storageSummary(); t.eq(summary.by_book[ref.key].file_count, 3); t.eq(summary.by_book[ref.key].pinned_count, 2)
+        t.eq(summary.prefetch_bytes, c.bytes); t.eq(summary.downloaded_bytes, a.bytes+b.bytes)
+        local job = assert(app.download:enqueue(book, {kind="range", chapter_ids={"a", "b"}}))
+        t.eq(app.download:viewJobs()[1].display_state, "offline_paused")
+        local ok, e = app.download:removeJob(job.job_id, {account="other", remove_files=true}); t.ok(not ok); t.eq(e.code, "ACCOUNT_CHANGED")
+        local removed = assert(app.download:removeJob(job.job_id, {account=job.account, remove_files=true}))
+        t.eq(removed.deleted, 1); t.eq(removed.archived, 1); t.eq(#store:listJobs(), 0)
+        t.ok(lfs.attributes(notes) and lfs.attributes(a.path) and not lfs.attributes(b.path))
+        t.eq(#store:listPublications(ref.key), 1); t.eq(#store:listPublications(ref.key, nil, {include_archived=true}), 2)
+        t.eq(store:listArchivedPublications(ref.key)[1].path, a.path)
+        status = app.history:bookStatus(store, ref.key)
+        t.ok(not status.downloaded and status.has_progress and status.has_protected_archive and status.archived_count == 1)
+        t.eq(status.progress.chapter_id, "b"); t.eq(app:storageUsage().archived_bytes, a.bytes)
+        local orphan = fragment(app, store, "loose", "ja", {})
+        t.eq(app:clearStorage("prefetch"), 1); t.ok(not lfs.attributes(c.path) and not lfs.attributes(orphan.path))
+        publish(app, store, "d", true); t.eq(app:clearStorage("downloads").deleted, 1); t.ok(store:getProgress(ref.key))
+        assert(os.remove(a.path)); t.ok(app.history:bookStatus(store, ref.key).file_missing)
+        app:close()
+    end)
+
+    t.test("Download: queued, paused, retry delay, running and terminal display states", function()
+        local app, store = application()
+        local job = assert(app.download:enqueue(book, {kind="range", chapter_ids={"d"}}))
+        app.bus:onNetworkConnected()
+        local function state() return app.download:viewJobs()[1].display_state end
+        t.eq(state(), "queued"); app.download:pause(); t.eq(state(), "paused")
+        assert(app.download:removeJob(job.job_id)); app.download:resume()
+        job.progress.retry_at = os.time() + 300; assert(store:saveJob(job)); t.eq(state(), "retry_wait")
+        t.eq(app.download:viewJobs()[1].retry_at, job.progress.retry_at)
+        job.progress.retry_at = nil
+        for _, s in ipairs({"running", "partial", "done", "failed"}) do job.state = s; assert(store:saveJob(job)); t.eq(state(), s) end
+        app:close()
+    end)
+
+    t.test("Sync: outbox groups and detached conflicts, offline retry preserves readback and stale drops fail", function()
+        local app, store = application(true)
+        checkpoint(store); t.ok(app:canWrite("progress_write"))
+        local id = assert(store:enqueueIntent("favorite", ref.key, {folder_id="one"}))
+        assert(store:settleIntent("favorite", ref.key, id, {state="failed", error={code="FOLDER_MISSING"}}))
+        assert(store:setConflict(ref.key, "a", "b"))
+        local view = assert(app.sync:outboxView()); t.eq(#view.failed, 1); t.eq(#view.conflicts, 1)
+        t.eq(view.failed[1].error.code, "FOLDER_MISSING"); t.eq(view.conflicts[1].title, "出版物")
+        assert(app.sync:retryIntent("favorite", ref.key)); t.eq(app.sync:outboxView().pending[1].intent_id, id)
+        assert(store:settleIntent("favorite", ref.key, id, {state="retry_wait", retry_at=os.time()+500, readback=true}))
+        assert(app.sync:retryIntent("favorite", ref.key)); local row = store:getIntent("favorite", ref.key)
+        t.ok(row.readback and not row.retry_at and row.state == "pending" and not app.bus:isRunning())
+        t.ok(not app.sync:dropIntent("favorite", ref.key, id+1)); assert(app.sync:dropIntent("favorite", ref.key, id))
+        t.eq(#store:listOutbox(), 0); app:close()
+    end)
+end

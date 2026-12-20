@@ -110,12 +110,12 @@ end
 function Catalog:history(params, done, opts)
     if not self.session:isSignedIn() then return done(nil, Errors.new("AUTH_REQUIRED", "请先登录")) end
     self:_fetch({endpoint = "history", params = {page = params.page or 0}, kind = "history",
-        max_age = opts and opts.max_age, call = list_call(self, "progress", "history", params)}, done)
+        max_age = opts and opts.max_age, cache_only = opts and opts.cache_only, call = list_call(self, "progress", "history", params)}, done)
 end
 
 function Catalog:comments(params, done, opts)
     params = {kind = params.kind, provider_id = params.provider_id, novel_id = params.novel_id,
-        page = params.page or 0, root_id = params.root_id}
+        page = params.page or 0, root_id = params.root_id, page_size = params.page_size ~= 10 and params.page_size or nil}
     self:_fetch({endpoint = "comments", params = params, kind = "comments", max_age = opts and opts.max_age, cache_only = opts and opts.cache_only,
         call = list_call(self, "comments", "list", params)}, done)
 end
