@@ -526,6 +526,244 @@ local function native_sidecars(app)
             close()
         end
         print("PASS reader: review r13 realpath, ownership, archives, accounts, retirement and P10: " .. (root_case or "absolute") .. " " .. location)
+        if root_case == "link" then
+            do
+                local ffiUtil = require("ffi/util")
+                local FileChooser = require("ui/widget/filechooser")
+                local FileSearcher = require("apps/filemanager/filemanagerfilesearcher")
+                local raw = DataStorage:getDataDir()
+                local parent = assert(raw:match("^(.+)/[^/]+$"))
+                local alias2 = parent .. "/alias2"
+                if not lfs.symlinkattributes(alias2, "mode") then assert(lfs.link("profile", alias2, true)) end
+                local function basename(path) return assert(path:match("[^/]+$")) end
+                local function flat_find(scan_dir, prefix, name)
+                    local prev_flat, prev_unsup = FileChooser.show_flat_view, FileChooser.show_unsupported
+                    FileChooser.show_flat_view, FileChooser.show_unsupported = true, true
+                    local dirs, files = {}, {}
+                    FileChooser:getPathList(scan_dir, FileChooser:getCollate(), dirs, files)
+                    FileChooser.show_flat_view, FileChooser.show_unsupported = prev_flat, prev_unsup
+                    local found
+                    for _, item in ipairs(files) do
+                        if type(item) == "table" and type(item.path) == "string"
+                            and item.path:sub(1, #prefix + 1) == prefix .. "/"
+                            and item.path:sub(-#name - 1) == "/" .. name then
+                            found = item.path
+                            break
+                        end
+                    end
+                    return assert(found, "flat browse missing " .. prefix .. " / " .. name)
+                end
+                local function search_find(scan_dir, prefix, name)
+                    local prev_path, prev_str = FileSearcher.search_path, FileSearcher.search_string
+                    FileSearcher.search_path, FileSearcher.search_string = scan_dir, "*"
+                    local searcher = setmetatable({include_subfolders = true, case_sensitive = false, include_metadata = false},
+                        {__index = FileSearcher})
+                    local _, files = searcher:getList()
+                    FileSearcher.search_path, FileSearcher.search_string = prev_path, prev_str
+                    local found
+                    for _, entry in ipairs(files) do
+                        local f, fullpath = entry[1], entry[2]
+                        if f == name and fullpath:sub(1, #prefix + 1) == prefix .. "/" then
+                            found = fullpath
+                            break
+                        end
+                    end
+                    return assert(found, "recursive search missing " .. prefix .. " / " .. name)
+                end
+
+                local w_src = new_foreign("r14-alias-w-" .. location)
+                local ui = open(w_src, true)
+                ui.rolling:onGotoPage(3)
+                ui.bookmark:toggleBookmark(3)
+                close()
+                local arc = arc_of(w_src)
+                assert(os.execute("touch -d '2 minutes ago' '" .. arc .. "'") == 0)
+                DocSettings.saveSettingsArcFile(DocSettings:open(w_src), nil, true)
+                local arc_before, arc_old = assert(slurp(arc)), assert(slurp(arc .. ".old"))
+                DocSettings:open(w_src):purge()
+                BookList.resetBookInfoCache(w_src)
+
+                local x_cur = publish("r14-alias-cur-" .. location, copy_of(w_src))
+                local x_other = publish("r14-alias-other-" .. location, copy_of(w_src), other)
+                local alias_cur = flat_find(parent, raw, basename(x_cur.path))
+                assert(alias_cur:sub(1, #raw + 1) == raw .. "/" and alias_cur ~= x_cur.path and realpath(alias_cur) == x_cur.path,
+                    "flat browse preserves alias prefix and resolves to pub.path")
+                local search_cur = search_find(parent, raw, basename(x_cur.path))
+                assert(search_cur == alias_cur and realpath(search_cur) == x_cur.path,
+                    "recursive search preserves alias prefix and resolves to pub.path")
+                local alias_other = flat_find(parent, raw, basename(x_other.path))
+                assert(alias_other:sub(1, #raw + 1) == raw .. "/" and realpath(alias_other) == x_other.path)
+                local alias2_cur = flat_find(alias2, alias2, basename(x_cur.path))
+                assert(alias2_cur:sub(1, #alias2 + 1) == alias2 .. "/" and alias2_cur ~= x_cur.path and realpath(alias2_cur) == x_cur.path,
+                    "second symlink flat browse resolves to pub.path")
+
+                -- Known startup prefix maps without realpath; uncached second symlink falls back to dir realpath.
+                local orig_realpath, rp_calls = ffiUtil.realpath, 0
+                ffiUtil.realpath = function(p)
+                    rp_calls = rp_calls + 1
+                    return orig_realpath(p)
+                end
+                assert(K.canonicalOwned(x_cur.path) == x_cur.path and K.ownsFile(x_cur.path))
+                assert(K.canonicalOwned(alias_cur) == x_cur.path and K.ownsFile(alias_cur))
+                assert(rp_calls == 0, "known alias prefix resolves without realpath")
+                ffiUtil.realpath = orig_realpath
+                assert(K.canonicalOwned(alias2_cur) == x_cur.path and K.ownsFile(alias2_cur),
+                    "uncached second symlink resolves via directory realpath fallback")
+
+                -- Negative ownership controls: external same-name directory and prefix-similar sibling.
+                local outside_dir = evidence .. "/r14-outside-" .. location .. "/kovelia/accounts/guest/files"
+                assert(util.makePath(outside_dir))
+                local ext_same = new_foreign("r14-ext-same-" .. location, outside_dir)
+                assert(not K.canonicalOwned(ext_same) and not K.ownsFile(ext_same), "external accounts path is not owned")
+                local similar_dir = data_root .. "/kovelia/accounts_similar/guest/files"
+                assert(util.makePath(similar_dir))
+                local ext_similar = new_foreign("r14-ext-sim-" .. location, similar_dir)
+                local ext_similar_alias = raw .. ext_similar:sub(#data_root + 1)
+                assert(not K.canonicalOwned(ext_similar) and not K.ownsFile(ext_similar)
+                    and not K.canonicalOwned(ext_similar_alias) and not K.ownsFile(ext_similar_alias),
+                    "prefix-similar directory outside /accounts/ boundary is not owned")
+
+                -- Status-only external book Y for summary/archive isolation after alias X.
+                local y_status = new_foreign("r14-alias-y-" .. location, outside_dir)
+                require("apps/filemanager/filemanagerutil").saveSummary(y_status, {status = "reading"})
+                assert(BookList.hasBookBeenOpened(y_status) and not saved_md5(y_status))
+
+                ReaderUI.md5_checksum, ReaderUI.arc_settings_data = nil, nil
+                BookList.resetBookInfoCache(alias_other)
+                assert(not DocSettings:hasSidecarFile(alias_other))
+                open_owned(alias_other)
+                assert(not K.port().publication and not controller():attached(), "other account alias X is not attached")
+                close()
+                assert(slurp(arc) == arc_before and slurp(arc .. ".old") == arc_old, "other account alias X keeps archive intact")
+                DocSettings:open(alias_other):purge()
+                DocSettings:open(x_other.path):purge()
+
+                BookList.resetBookInfoCache(alias_cur)
+                assert(not DocSettings:hasSidecarFile(alias_cur))
+                local mark = #sql_log
+                ui = open_owned(alias_cur)
+                local attached = K.port().publication
+                assert(attached and attached.pub_id == x_cur.pub_id and attached.path == x_cur.path
+                    and controller():attached() and K.port().ready, "current account alias X attached")
+                assert(K.port():findPublication(x_cur.path) == attached
+                    and K.port():findPublication(alias_cur) == attached
+                    and K.port():findPublication(alias2_cur) == attached,
+                    "canonical and alias spellings hit the same publication cache entry")
+                assert(#sql_log == mark + 1 and sql_log[mark + 1].call == "findPublicationByPath",
+                    "P10: native alias open uses at most one business SQL")
+                assert(app.library:_retire(app:account(), x_cur))
+                local open_row = app:account():getPublication(x_cur.pub_id)
+                assert(open_row and open_row.archived and lfs.attributes(x_cur.path, "mode") == "file",
+                    "open alias X is protected when retired via canonical path")
+                ui.rolling:onGotoPage(2)
+                ui.bookmark:toggleBookmark(2)
+                close()
+                assert(slurp(arc) == arc_before and slurp(arc .. ".old") == arc_old, "alias X leaves archive and backup intact")
+                local own_alias = DocSettings:open(alias_cur).data
+
+                open(y_status, true)
+                close()
+                assert(saved_md5(y_status) == util.partialMD5(y_status), "status-only Y saves its own MD5 after alias X")
+                assert(DocSettings.openSettingsFile(arc_of(y_status)).data.partial_md5_checksum == util.partialMD5(y_status),
+                    "Y archives under its own key after alias X")
+                assert(slurp(arc) == arc_before and slurp(arc .. ".old") == arc_old, "Y archive does not touch X archive")
+
+                ui = open(alias_cur)
+                check_bookmark(ui, 2, own_alias)
+                close()
+
+                -- Second symlink native open also skips archive lookup and attaches.
+                local x_s2 = publish("r14-alias2-" .. location, copy_of(w_src))
+                local s2_path = flat_find(alias2, alias2, basename(x_s2.path))
+                DocSettings:open(x_cur.path):purge()
+                DocSettings:open(alias_cur):purge()
+                BookList.resetBookInfoCache(s2_path)
+                open_owned(s2_path)
+                assert(K.port().publication and K.port().publication.pub_id == x_s2.pub_id and controller():attached(),
+                    "second symlink attaches to current account publication")
+                close()
+                assert(slurp(arc) == arc_before and slurp(arc .. ".old") == arc_old)
+
+                if location == "dir" then
+                    -- Closed alias X with bookmark: canonical retire archives only, preserves file, alias sidecar & progress.
+                    local Identity = require("kovelia.domain.identity")
+                    local d1_book = Identity.book("web", "hameln", "901").key
+                    local d1_staged = new_foreign("r14-dir-bm")
+                    local d1_bytes = slurp(d1_staged)
+                    local d1 = assert(app.library:commitPublication(app:account(), {book_key = d1_book, kind = "chapter",
+                        family_key = "r14-dir-bm", profile_key = "zh", title = "r14-dir-bm",
+                        chapters = {{chapter_id = "1", title = "r14-dir-bm"}}, pinned = true},
+                        d1_staged, require("kovelia.core.infra.hash").sha256(d1_bytes), #d1_bytes))
+                    local d1_alias = flat_find(parent, raw, basename(d1.path))
+                    BookList.resetBookInfoCache(d1_alias)
+                    ui = open_owned(d1_alias)
+                    ui.rolling:onGotoPage(2)
+                    ui.bookmark:toggleBookmark(2)
+                    close()
+                    local d1_sidecar = assert(DocSettings:findSidecarFile(d1_alias), "dir bookmark sidecar exists at alias path")
+                    assert(d1_sidecar:find(raw, 1, true), "dir sidecar stored under alias path spelling")
+                    local d1_saved = DocSettings:open(d1_alias).data
+                    local prog_before_row = assert(app:account():getProgress(d1_book), "close checkpoint wrote progress row")
+                    assert(prog_before_row.position and prog_before_row.position.pub_id == d1.pub_id)
+                    local prog_before = rapidjson.encode(prog_before_row)
+                    assert(app.library:_retire(app:account(), d1))
+                    local d1_row = app:account():getPublication(d1.pub_id)
+                    assert(d1_row and d1_row.archived and lfs.attributes(d1.path, "mode") == "file"
+                        and lfs.attributes(d1_sidecar, "mode") == "file",
+                        "dir alias bookmark protects closed X from canonical retire")
+                    assert(rapidjson.encode(assert(app:account():getProgress(d1_book))) == prog_before,
+                        "account DB progress record untouched by canonical retire")
+                    ui = open(d1_alias)
+                    check_bookmark(ui, 2, d1_saved)
+                    close()
+
+                    -- Closed alias X without bookmark: canonical retire removes file and alias dir sidecar.
+                    local d2 = publish("r14-dir-plain", new_foreign("r14-dir-plain"))
+                    local d2_alias = flat_find(parent, raw, basename(d2.path))
+                    BookList.resetBookInfoCache(d2_alias)
+                    ui = open_owned(d2_alias)
+                    ui.rolling:onGotoPage(2)
+                    close()
+                    local d2_sidecar = assert(DocSettings:findSidecarFile(d2_alias), "dir plain sidecar exists at alias path")
+                    assert(app.library:_retire(app:account(), d2))
+                    assert(not app:account():getPublication(d2.pub_id) and not lfs.attributes(d2.path)
+                        and not lfs.attributes(d2_sidecar),
+                        "dir unbookmarked alias X deleted along with its alias sidecar")
+
+                    -- Second uncached symlink: dir bookmark protection and unbookmarked sidecar cleanup.
+                    local d3 = publish("r14-dir-s2-bm", new_foreign("r14-dir-s2-bm"))
+                    local d3_s2 = flat_find(alias2, alias2, basename(d3.path))
+                    BookList.resetBookInfoCache(d3_s2)
+                    ui = open_owned(d3_s2)
+                    ui.rolling:onGotoPage(2)
+                    ui.bookmark:toggleBookmark(2)
+                    close()
+                    local d3_sidecar = assert(DocSettings:findSidecarFile(d3_s2))
+                    local d3_saved = DocSettings:open(d3_s2).data
+                    assert(app.library:_retire(app:account(), d3))
+                    local d3_row = app:account():getPublication(d3.pub_id)
+                    assert(d3_row and d3_row.archived and lfs.attributes(d3.path, "mode") == "file"
+                        and lfs.attributes(d3_sidecar, "mode") == "file",
+                        "second symlink dir bookmark protects closed X")
+                    ui = open(d3_s2)
+                    check_bookmark(ui, 2, d3_saved)
+                    close()
+
+                    local d4 = publish("r14-dir-s2-plain", new_foreign("r14-dir-s2-plain"))
+                    local d4_s2 = flat_find(alias2, alias2, basename(d4.path))
+                    BookList.resetBookInfoCache(d4_s2)
+                    ui = open_owned(d4_s2)
+                    ui.rolling:onGotoPage(2)
+                    close()
+                    local d4_sidecar = assert(DocSettings:findSidecarFile(d4_s2))
+                    assert(app.library:_retire(app:account(), d4))
+                    assert(not app:account():getPublication(d4.pub_id) and not lfs.attributes(d4.path)
+                        and not lfs.attributes(d4_sidecar),
+                        "second symlink unbookmarked dir X deleted along with its sidecar")
+                end
+                print("PASS reader: review r14 alias identity, flat browse, search, archives and dir sidecars: " .. location)
+            end
+        end
         if root_case then return end
         do
             local x = publish("exception-" .. location)
