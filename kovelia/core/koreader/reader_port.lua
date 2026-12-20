@@ -22,7 +22,7 @@ local function ui_manager() return require("ui/uimanager") end
 local pending_open = {}
 local pending_seq = 0
 local lifecycle = {}
-local publication_path, browser_home
+local canonical_owned, browser_home
 -- Requests belong to the account they were made in and only the latest one may open: Kovelia opens
 -- its files itself (KOReader's showReader steps, without the metadata-archive restore) and the
 -- deferred opening is its own closure holding the request, checked when the document is about to
@@ -63,18 +63,18 @@ local function refuse(t)
     if not require("apps/reader/readerui").instance then safe_browser() end
 end
 
-function ReaderPort.install(owned_path, home)
+function ReaderPort.install(resolve, home)
     local DocSettings = require("docsettings")
     if rawget(DocSettings, "__kovelia_arc") then return end
     rawset(DocSettings, "__kovelia_arc", true)
-    publication_path, browser_home = owned_path, home
+    canonical_owned, browser_home = resolve, home
     local ReaderUI = require("apps/reader/readerui")
     local BookList = require("ui/widget/booklist")
     -- Only the synchronous new-book check should skip archive recovery, not first-open layout.
     local owned_show
     local base_show = ReaderUI.showReader
     ReaderUI.showReader = function(ui, file, ...)
-        if type(file) ~= "string" or not owned_path(file) then return base_show(ui, file, ...) end
+        if not canonical_owned(file) then return base_show(ui, file, ...) end
         local previous = owned_show
         owned_show = file
         local ok, result = pcall(base_show, ui, file, ...)
@@ -90,7 +90,7 @@ function ReaderPort.install(owned_path, home)
     -- ReaderUI:init consumes archive state from the shared prototype even for an existing sidecar.
     local base_new = ReaderUI.new
     ReaderUI.new = function(class, o)
-        if type(o) == "table" and o.document and owned_path(o.document.file) then
+        if type(o) == "table" and o.document and canonical_owned(o.document.file) then
             if o.arc_settings_data == nil then o.arc_settings_data = false end
             if o.after_open_callback == nil then o.after_open_callback = false end
             if o.md5_checksum == nil then o.md5_checksum = false end
@@ -100,7 +100,7 @@ function ReaderPort.install(owned_path, home)
     local save = DocSettings.saveSettingsArcFile
     DocSettings.saveSettingsArcFile = function(doc_settings, ...)
         local path = type(doc_settings) == "table" and doc_settings.data and doc_settings.data.doc_path
-        if path and owned_path(path) then return end
+        if path and canonical_owned(path) then return end
         return save(doc_settings, ...)
     end
 end
@@ -129,7 +129,7 @@ local function open_now(t)
     end
     -- KOReader returns normally when the document cannot be opened (it shows the file browser).
     local inst = ReaderUI.instance
-    if coroutine.status(co) == "dead" and not (inst and inst.document and inst.document.file == t.path) then drop(t) end
+    if coroutine.status(co) == "dead" and not (inst and inst.document and canonical_owned(inst.document.file) == t.path) then drop(t) end
 end
 
 -- KOReader's showReader steps for request t (switchDocument's tear-down first when a reader is
@@ -211,7 +211,7 @@ end
 -- Cached per store and publication generation: every account's store counts its own generations, so
 -- the store itself is part of the key.
 function ReaderPort:findPublication(file)
-    file = publication_path(file)
+    file = canonical_owned(file)
     if not file then return nil end
     local store = self.store()
     if not store then return nil end
@@ -260,10 +260,10 @@ function ReaderPort.open(pub, target)
     local current = ReaderUI.instance
     local function still_wanted() return wanted(t) and ReaderUI.instance == current end
     if current and current.document then
-        if publication_path(current.document.file) == pub.path then
+        if canonical_owned(current.document.file) == pub.path then
             -- Already open: the attach that consumes the pending target is the jump itself.
             ui_manager():nextTick(function()
-                if not still_wanted() or current.document == nil or publication_path(current.document.file) ~= pub.path then return drop(t) end
+                if not still_wanted() or current.document == nil or canonical_owned(current.document.file) ~= pub.path then return drop(t) end
                 current:handleEvent(require("ui/event"):new("KoveliaPendingTarget"))
             end)
             return id

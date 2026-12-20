@@ -58,7 +58,7 @@ function Application.new(opts)
     self.search = Search.new{catalog = self.catalog, account = current}
     -- Fragments running operations still need: chapters being opened or packed alone, and every
     -- chapter of a queued or running download under its fixed profile.
-    self.library = Library.new{is_protected = opts.is_protected, active = function(store)
+    self.library = Library.new{is_protected = opts.is_protected, purge_sidecar = opts.purge_sidecar, active = function(store)
         local set = {}
         for k in pairs(self.reading.inflight) do set[k] = true end
         local jobs = store:listJobs()

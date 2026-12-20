@@ -18,7 +18,7 @@ end
 
 local function protected(file)
     local data = read_candidate(file)
-    if not data then return false end
+    if not data then return end
     for _, field in ipairs({"annotations", "highlight", "bookmarks", "handmade_toc", "handmade_flow_points"}) do
         for _, suffix in ipairs({"", "_paging", "_rolling"}) do
             local entries = data[field .. suffix]
@@ -50,14 +50,14 @@ end
 
 function Sidecar.isProtected(path)
     local ok, result = pcall(has_user_data, path)
-    return not ok or result
+    return not ok or result == true
 end
 
 function Sidecar.purge(path)
     local ok, err = pcall(function()
         -- Hash metadata follows content, not the path being retired.
         visit_candidates(path, function(file, location)
-            if read_candidate(file) then
+            if protected(file) == false then
                 assert(os.remove(file))
                 if location then DocSettings.removeSidecarDir(DocSettings:getSidecarDir(path, location)) end
             end

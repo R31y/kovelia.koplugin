@@ -30,7 +30,7 @@ end
 function Library.new(opts)
     opts = opts or {}
     local sidecar = rawget(_G, "G_reader_settings") and require("kovelia.core.koreader.sidecar")
-    return setmetatable({lfs = filesystem(), sidecar = sidecar,
+    return setmetatable({lfs = filesystem(), purge_sidecar = opts.purge_sidecar or (sidecar and sidecar.purge),
         is_protected = opts.is_protected or (sidecar and sidecar.isProtected) or Library.hasSidecar,
         prefetch_budget = opts.prefetch_budget or Library.PREFETCH_BUDGET, active = opts.active, pins = {},
         orphans = {}, leftover = {}, retire_retry = {}, suspended = {},
@@ -136,7 +136,7 @@ function Library:_unlink(store, path, pub)
     local removed, _, errno = os.remove(path)
     if removed or errno == 2 then
         self.leftover[path] = nil
-        if self.sidecar and path:find(store.root .. "/files/", 1, true) == 1 then self.sidecar.purge(path) end
+        if self.purge_sidecar and path:find(store.root .. "/files/", 1, true) == 1 then self.purge_sidecar(path) end
         return true
     end
     self.leftover[path] = {account = acct_key(store), pub = pub}

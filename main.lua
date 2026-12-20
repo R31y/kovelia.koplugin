@@ -10,27 +10,73 @@ local Config = require("kovelia.core.config")
 local ffiUtil = require("ffi/util")
 local cwd = require("libs/libkoreader-lfs").currentdir()
 
--- FileChooser and history use absolute real paths even when Kindle reports ".".
+local Kovelia = WidgetContainer:extend{name = Config.namespace, is_doc_only = false}
+
+local function clean(path)
+    path = path:gsub("/+", "/")
+    while path:find("/./", 1, true) do path = path:gsub("/%./", "/") end
+    return path
+end
+
 local function data_dirs()
     local DataStorage = require("datastorage")
-    local raw = DataStorage:getDataDir()
+    local raw, full = DataStorage:getDataDir(), DataStorage:getFullDataDir()
     local plugin = raw .. "/" .. Config.data_dir
     local canonical = require("util").makePath(plugin) and ffiUtil.realpath(plugin)
-    local home = (canonical and ffiUtil.realpath(raw)) or DataStorage:getFullDataDir() or (cwd .. "/" .. raw)
-    home = home:gsub("/+", "/"):gsub("/+$", "")
-    return home, canonical or (home .. "/" .. Config.data_dir)
-end
-local host_dir, data_dir = data_dirs()
-local accounts = data_dir .. "/accounts/"
-
-local function owned_path(path)
-    if type(path) ~= "string" then return end
-    if path:sub(1, 2) == "./" then path = cwd .. path:sub(2) end
-    if path:find("//", 1, true) or path:find("/./", 1, true) then
-        path = path:gsub("/+", "/")
-        while path:find("/./", 1, true) do path = path:gsub("/%./", "/") end
+    local home = (canonical and ffiUtil.realpath(raw)) or full or (cwd .. "/" .. raw)
+    home = clean(home .. "/"):gsub("/+$", "")
+    local prefixes = {}
+    for _, root in ipairs({raw, full or home, home}) do
+        prefixes[clean(root .. "/" .. Config.data_dir .. "/accounts/")] = true
     end
-    if path:sub(1, #accounts) == accounts and not path:find("/../", 1, true) then return path end
+    return home, canonical or (home .. "/" .. Config.data_dir), prefixes
+end
+local host_dir, data_dir, prefixes = data_dirs()
+local accounts = data_dir .. "/accounts/"
+prefixes[accounts] = nil
+local aliases = {}
+local dir_cache = {}
+
+-- Flat browsing and recursive search preserve the spelling of the starting directory.
+function Kovelia.canonicalOwned(path)
+    if type(path) ~= "string" or path:find("%z") then return end
+    if path:sub(1, 2) == "./" then path = cwd .. path:sub(2) end
+    if path:find("//", 1, true) or path:find("/./", 1, true) then path = clean(path) end
+    if path == ".." or path:sub(1, 3) == "../" or path:find("/../", 1, true) or path:sub(-3) == "/.."
+        or path:sub(-2) == "/." or path:sub(-1) == "/" then return end
+    if path:sub(1, #accounts) == accounts then return path end
+    for prefix in pairs(prefixes) do
+        if path:sub(1, #prefix) == prefix then return accounts .. path:sub(#prefix + 1) end
+    end
+    local dir, name = path:match("^(.+)/([^/]+)$")
+    if not dir then return end
+    local resolved = dir_cache[dir]
+    if resolved == nil then
+        resolved = ffiUtil.realpath(dir)
+        if not resolved or (resolved .. "/"):sub(1, #accounts) ~= accounts then return end
+        dir_cache[dir] = resolved
+        aliases[resolved] = aliases[resolved] or {}
+        aliases[resolved][dir] = true
+    end
+    return resolved .. "/" .. name
+end
+
+-- Centralized sidecars include the document path, not its filesystem identity.
+local function sidecar_paths(path)
+    local paths = {path}
+    for prefix in pairs(prefixes) do paths[#paths + 1] = prefix .. path:sub(#accounts + 1) end
+    local dir, name = path:match("^(.+)(/[^/]+)$")
+    if aliases[dir] then
+        for alias in pairs(aliases[dir]) do paths[#paths + 1] = alias .. name end
+    end
+    return paths
+end
+
+local function purge_sidecar(path)
+    path = Kovelia.canonicalOwned(path)
+    if not path then return end
+    local Sidecar = require("kovelia.core.koreader.sidecar")
+    for _, file in ipairs(sidecar_paths(path)) do Sidecar.purge(file) end
 end
 
 -- A process-wide bus: plugin instances come and go with documents, the worker should not.
@@ -55,8 +101,6 @@ local function process_resume()
     if shared_bus then shared_bus:onResume() end
     if shared_app then shared_app:onResume() end
 end
-
-local Kovelia = WidgetContainer:extend{name = Config.namespace, is_doc_only = false}
 
 local function dispatcher_key(suffix) return Config.dispatcher_prefix .. suffix end
 
@@ -101,6 +145,7 @@ function Kovelia.app()
             cover_memory = budgets.cover_memory,
             cover_slots = budgets.cover_slots,
             is_protected = Kovelia.isProtected,
+            purge_sidecar = purge_sidecar,
             language_mirror = {
                 get = function() return G_reader_settings:readSetting("kovelia_language") end,
                 set = function(v)
@@ -140,18 +185,24 @@ function Kovelia.app()
 end
 
 function Kovelia.isProtected(path)
+    path = Kovelia.canonicalOwned(path)
+    if not path then return false end
     local ReaderUI = require("apps/reader/readerui")
     local current = ReaderUI.instance and ReaderUI.instance.document and ReaderUI.instance.document.file
-    if current == path or owned_path(current) == path then return true end
+    if Kovelia.canonicalOwned(current) == path then return true end
     local RP = require("kovelia.core.koreader.reader_port")
     if RP.isPending(path) or RP.isRequested(path) then return true end
-    return require("kovelia.core.koreader.sidecar").isProtected(path)
+    local Sidecar = require("kovelia.core.koreader.sidecar")
+    for _, file in ipairs(sidecar_paths(path)) do
+        if Sidecar.isProtected(file) then return true end
+    end
+    return false
 end
 
 -- Kovelia publications live under <data>/kovelia/accounts/; any other document is never looked up, so
 -- opening a foreign book costs no database query and does not start Kovelia's services.
 function Kovelia.ownsFile(path)
-    return owned_path(path) ~= nil
+    return Kovelia.canonicalOwned(path) ~= nil
 end
 
 function Kovelia.port()
@@ -258,7 +309,7 @@ function Kovelia:onNetworkDisconnecting() if shared_bus then shared_bus:onNetwor
 function Kovelia:onNetworkDisconnected() if shared_bus then shared_bus:onNetworkDisconnected() end end
 
 -- Direct cold opens may reach the host archive before plugins load; isolation starts here.
-require("kovelia.core.koreader.reader_port").install(owned_path, host_dir)
+require("kovelia.core.koreader.reader_port").install(Kovelia.canonicalOwned, host_dir)
 require("kovelia.core.koreader.reader_port").setLifecycle{suspend = process_suspend, resume = process_resume}
 
 return Kovelia
