@@ -103,7 +103,7 @@ function Rows:_row(item, inner, body_lines)
     if item.kind == "toc_chapter" then return self:_tocChapter(item, inner) end
     if item.section_toggle then return self:_sectionToggleRow(item, inner) end
     if item.section then
-        return LeftContainer:new{dimen=Geom:new{w=inner, h=K.px(T.HIT_MIN)},
+        return LeftContainer:new{dimen=Geom:new{w=inner, h=K.px(24)},
             K.text(item.text, {size=13, bold=true, color=K.MUTED, width=inner})}
     end
     if item.button then
