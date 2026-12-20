@@ -50,7 +50,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         Dispatcher:execute({["kovelia_" .. key] = true})
         h.manager:forceRePaint()
     end
-    h.tap(h.screens.root._entry_of[1].widget)
+    h.tap(h.screens.root.cells[1])
     h.tap(h.page("作品详情").primary)
     local reader = h.reader()
     memoryOnly(reader, "返回详情,目录,上一话,下一话,切换语言,切换译源,作品评论")

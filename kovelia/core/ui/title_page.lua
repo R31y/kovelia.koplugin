@@ -12,7 +12,7 @@ local Hash = require("kovelia.core.infra.hash")
 local ZstdBB = require("kovelia.core.infra.zstd_bb")
 
 local TitlePage = {}
-TitlePage.RENDERER = 4
+TitlePage.RENDERER = 5
 TitlePage.RATIO = 1.42
 TitlePage.MAX_LINES = 5
 TitlePage.stats = {layouts = 0, rasters = 0, hits = 0}
@@ -93,16 +93,23 @@ function TitlePage.footer(book)
     return #parts > 0 and table.concat(parts, " · ") or nil
 end
 
+-- Compact thumbnail title page (explicitly requested by the 54-unit resume card, or very narrow slots).
+local function is_compact(w, min_px, opts)
+    if opts and opts.compact then return true end
+    return w < math.floor(min_px * 6)
+end
+
 -- Cache key: every input that changes a pixel.
 function TitlePage.key(book, w, h, opts)
     local s = serif_font()
     local style = style_of(book, opts)
     local ref = book.ref or book
     local dpi = Device.screen:getDPI() or 167
+    local min_px = math.max(12, math.floor(12 * dpi / 167 + 0.5))
     local parts = {style.name, style.bg, style.band, style.band_ink, style.ink, tostring(style.rule),
-        "r" .. TitlePage.RENDERER, tostring(w), tostring(h), tostring(dpi), ref.kind or "", ref.provider_id or "",
-        TitlePage.displayTitle(book), TitlePage.footer(book) or "", s and s.digest or "cfont",
-        tostring(Device.screen:scaleBySize(1000))}
+        "r" .. TitlePage.RENDERER, is_compact(w, min_px, opts) and "c" or "f", tostring(w), tostring(h), tostring(dpi),
+        ref.kind or "", ref.provider_id or "", TitlePage.displayTitle(book), TitlePage.footer(book) or "",
+        s and s.digest or "cfont", tostring(Device.screen:scaleBySize(1000))}
     return "tp:" .. Hash.sha256(table.concat(parts, "\0")):sub(1, 32)
 end
 
@@ -144,8 +151,8 @@ function TitlePage.draw(book, w, h, opts)
     bb:fill(style.bg)
     local dpi = Device.screen:getDPI() or 167
     local min_px = math.max(12, math.floor(12 * dpi / 167 + 0.5))
-    -- Compact thumbnail variant for narrow slots (e.g. the 54-unit resume card).
-    if w < math.floor(min_px * 7) then
+    -- Compact thumbnail variant for narrow slots (the 54-unit resume card).
+    if is_compact(w, min_px, opts) then
         local border = 1
         bb:paintBorder(0, 0, w, h, border, style.ink, 0)
         local pad = math.max(4, math.floor(w * 0.08))
@@ -160,7 +167,7 @@ function TitlePage.draw(book, w, h, opts)
         return bb
     end
     local pad = math.max(4, math.floor(w * 0.08))
-    local band_px = math.max(min_px, math.floor(w * 0.075))
+    local band_px = math.max(10, math.min(math.floor(w * 0.115), math.max(min_px, math.floor(w * 0.075))))
     local band_h = math.floor(band_px * 1.9)
     bb:paintRect(0, 0, w, band_h, style.band)
     local bf = face(band_px, "band")
@@ -170,7 +177,7 @@ function TitlePage.draw(book, w, h, opts)
     band:free()
     if style.rule then bb:paintRect(pad, band_h - 2, w - 2 * pad, 2, style.band_ink) end
     local footer_text = TitlePage.footer(book)
-    local foot_px = math.max(min_px, math.floor(w * 0.07))
+    local foot_px = math.max(10, math.min(math.floor(w * 0.105), math.max(min_px, math.floor(w * 0.07))))
     local foot = footer_text and TextWidget:new{text = footer_text, face = face(foot_px, "footer"), fgcolor = style.ink,
         max_width = w - 2 * pad}
     local foot_h = foot and foot:getSize().h or 0

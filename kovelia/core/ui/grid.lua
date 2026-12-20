@@ -133,8 +133,8 @@ function Grid:_grid(height)
     return cols, rows
 end
 
-function Grid:_cover(book, w, h)
-    local slot = K.cover{book=book, covers=self.covers, width=w, height=h, source_style=book.source_style}
+function Grid:_cover(book, w, h, compact)
+    local slot = K.cover{book=book, covers=self.covers, width=w, height=h, source_style=book.source_style, compact=compact}
     self.cover_widgets[#self.cover_widgets+1] = {book=book, id=book_id(book), widget=slot}
     return slot
 end
@@ -160,7 +160,7 @@ function Grid:_lead(width)
     texts[#texts+1] = K.vspace(K.px(4))
     texts[#texts+1] = K.progressBar(text_w, ratio(book))
     local go = K.primaryButton{text="继续", width=button_w, show_parent=self, callback=resume}
-    local content = HorizontalGroup:new{align="center", self:_cover(book, cover_w, math.floor(cover_w * TitlePage.RATIO)),
+    local content = HorizontalGroup:new{align="center", self:_cover(book, cover_w, math.floor(cover_w * TitlePage.RATIO), true),
         K.hspace(gap), texts, K.hspace(gap), go}
     local tap = K.tap(content, resume)
     self.lead_widget, self.lead_button = tap, go
@@ -196,7 +196,8 @@ function Grid:renderBody(width, height)
     local inner_h = cell_h - 2 * border
     local text_w = cell_w - K.px(8) - 2 * border
     local title_sample, meta_sample = K.text("书", {size=T.FONT.book_title}), K.text("章", {size=T.FONT.meta})
-    local caption_h = title_sample:getSize().h + meta_sample:getSize().h + K.px(4) + 2 * K.px(5)
+    local progress_h = self.hide_progress and 0 or K.px(4)
+    local caption_h = title_sample:getSize().h + meta_sample:getSize().h + progress_h + 2 * K.px(5)
     title_sample:free(); meta_sample:free()
     local cover_w = math.max(1, math.min(text_w, math.floor((inner_h - caption_h) / TitlePage.RATIO)))
     local cover_h = math.floor(cover_w * TitlePage.RATIO)
@@ -210,8 +211,8 @@ function Grid:renderBody(width, height)
                 local cover = self:_cover(book, cover_w, cover_h)
                 local content = VerticalGroup:new{align="center", K.vspace(K.px(5)), cover, K.vspace(K.px(5)),
                     K.text(title(book), {width=text_w, size=T.FONT.book_title, bold=true}),
-                    K.text(meta_line(book), {width=text_w, size=T.FONT.meta, color=K.MUTED}),
-                    K.progressBar(text_w, ratio(book))}
+                    K.text(meta_line(book), {width=text_w, size=T.FONT.meta, color=K.MUTED})}
+                if not self.hide_progress then content[#content+1] = K.progressBar(text_w, ratio(book)) end
                 -- Top-align and center horizontally inside each cell so covers on the same row
                 -- share a horizontal baseline without clipping captions past cell_h.
                 local cell = K.tap(TopContainer:new{dimen=Geom:new{w=inner_w, h=inner_h}, align="top", content},

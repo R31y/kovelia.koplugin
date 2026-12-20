@@ -20,7 +20,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             end
         end
     end
-    h.tap(screens.root._entry_of[1].widget)
+    h.tap(screens.root.cells[1])
     local view = h.page("作品详情")
     geometry(view, view.height)
     assert(not view.dithered and not view.buttons.favorite.callback and not view.buttons.comments.subtitle)

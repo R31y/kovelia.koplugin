@@ -1,12 +1,14 @@
--- Native discovery filters, cover delivery and ranking pages.
+-- Native discovery filters, title-page web/rank grids and wenku cover delivery.
 dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(function(h)
     local K, Meta = require("kovelia.core.ui.kit"), require("kovelia.domain.novelia_meta")
+    local TitlePage = require("kovelia.core.ui.title_page")
     local view = h.page("发现")
-    assert(view.tab == "web" and #view.filters == 5 and not view.dithered)
-    local row = view.pages[1][1].widget
-    assert(row.mark.text == "ハ" and #row.coverage == 5 and row.coverage[1].background == K.BLACK
-        and row.coverage[3].background == K.SHADOW and row.coverage[5].background == K.SHADOW)
-    assert(row.lines[3].text:find("连载 · 8 话 · k", 1, true))
+    assert(view.tab == "web" and view.__kovelia_grid and view.hide_progress and #view.filters == 5 and not view.dithered)
+    assert(view.cols == 3 and view.rows == 3 and #view.cells >= 1 and not view.cover_widgets[1].widget.has_real_cover)
+    assert(view.books[1].meta == "哈梅尔 · Sakura 8/8", "expected source + primary coverage: " .. tostring(view.books[1].meta))
+    -- Confirm no progress bar is rendered inside grid cells when hide_progress is set.
+    local cell_content = view.cells[1].child[1]
+    assert(#cell_content == 5, "expected vspace + cover + vspace + title + meta without progress bar, got " .. #cell_content)
     h.choose(view, "level", "R18")
     assert(h.top().text == Meta.filters.web.guest_note and view.filters[3].text == "一般向")
     h.manager:close(h.top())
@@ -20,12 +22,13 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.choose(view, "level", "R18")
     view = h.page("发现")
     assert(view.filters[3].text == "R18" and view.filter_buttons.level.child.bordersize == K.px(3))
-    print("PASS discovery: five filters, guest restriction, source mark and three translation counts")
+    print("PASS discovery: web title-page grid, five filters, guest restriction and primary coverage")
 
     h.ctl{op = "clear_log"}
     h.tap(view.chip_buttons.wenku)
     view = h.page("发现")
-    assert(view.cols == 3 and view.rows == 3 and #view.cells == 9 and not view.books[1].volumes_count)
+    assert(view.cols == 3 and view.rows == 3 and view.hide_progress and #view.cells == 9 and not view.books[1].volumes_count)
+    assert(#view.cells[1].child[1] == 5, "wenku grid should hide progress bar")
     local dirty, previous = {}, h.manager.setDirty
     h.manager.setDirty = function(manager, widget, mode, region, dither)
         if widget == view then dirty[#dirty+1] = {region = region, dither = dither} end
@@ -46,12 +49,14 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.action_buttons.refresh)
     view = h.page("发现")
     assert(view.books[1].meta:find("2 卷", 1, true) and not view.books[2].volumes_count)
-    print("PASS discovery: 3x3 grid, nine real cover-only refreshes, cached volume counts only")
+    print("PASS discovery: 3x3 wenku grid without progress bar, nine real cover-only refreshes, cached volume counts only")
 
     h.tap(view.chip_buttons.rank)
     view = h.page("发现")
-    assert(view.rows[1].rank_index == 1 and view.pages[1][1].widget.mark.text == "1")
-    assert(not view.pages[1][1].widget.lines[3].text:find("0 话", 1, true))
+    assert(view.__kovelia_grid and view.hide_progress and not view.dithered)
+    assert(view.books[1].rank_index == 1 and view.books[1].meta == "#1 · 成为小说家")
+    assert(not (TitlePage.footer(view.books[1]) or ""):find("0 话", 1, true))
+    assert(not view.books[1].meta:find("0 话", 1, true))
     h.choose(view, "type", "异世界转生/转移")
     view = h.page("发现")
     assert(view.filters[3].text == "恋爱")
@@ -61,18 +66,24 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     while view.page < view:pageCount() do h.tap(view.next_button) end
     h.tap(view.next_button)
     view = h.page("发现")
-    assert(#view.rows == 20 and view.rows[11].rank_index == 11 and view.rows[11].book.novel_id == "n10" and not view.on_next)
-    assert(view._page_of[11] == view.page, "page turn skipped newly appended rows")
+    assert(#view.books == 20 and view.books[11].rank_index == 11 and view.books[11].novel_id == "n10" and not view.on_next)
+    assert(view.books[11].meta == "#11 · 成为小说家")
+    assert(view.page == 2, "explicit next page should advance to page 2 with newly appended books")
+    -- Turning back to page 1 must hit TitlePage cache with zero re-layout and zero re-raster.
+    local layouts_before, rasters_before = TitlePage.stats.layouts, TitlePage.stats.rasters
+    h.tap(view.prev_button)
+    assert(view.page == 1 and TitlePage.stats.layouts == layouts_before and TitlePage.stats.rasters == rasters_before)
+    h.tap(view.next_button)
     h.tap(view.action_buttons.refresh)
     view = h.page("发现")
-    assert(#view.rows == 20 and view._page_of[11] == view.page, "refresh discarded appended pages")
+    assert(#view.books == 20 and view.page == 2, "refresh discarded appended pages")
     h.choose(view, "provider_id", "角川读写")
     view = h.page("发现")
     assert(not view.filter_buttons.type and view.filters[2].text == "综合" and not view.on_next)
     view:onNextPage()
-    assert(view.page == 1 and #view.rows == 1)
+    assert(view.page == 1 and #view.books == 1 and view.books[1].meta == "#1 · 角川读写")
     local count = 0
     for _, request in ipairs(h.log()) do if request.path == "/api/novel/rank/kakuyomu" then count = count + 1 end end
     assert(count == 1)
-    print("PASS discovery: linked rank filters, continuous ranks, hidden zero totals and single-page source")
+    print("PASS discovery: rank title-page grid, linked filters, continuous ranks, cached turns and single-page source")
 end)

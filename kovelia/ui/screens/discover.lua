@@ -87,8 +87,63 @@ local function ranks(screens, state)
     return filters, copy(rank), source.single_page
 end
 
+-- Pick the translator with the highest count (Sakura > GPT > Youdao on ties) for grid subtitles.
+local function primary_coverage(book)
+    local counts = book.counts
+    if not counts or not (counts.sakura and counts.gpt and counts.youdao) then return nil end
+    local best_key, best_n
+    for _, key in ipairs({"sakura", "gpt", "youdao"}) do
+        local n = tonumber(counts[key]) or 0
+        if not best_n or n > best_n then best_key, best_n = key, n end
+    end
+    if not best_n or best_n == 0 then return "未译" end
+    local label = Meta.translators[best_key] or best_key
+    local total = tonumber(book.total)
+    if total and total > 0 then return string.format("%s %d/%d", label, best_n, total) end
+    return string.format("%s %d", label, best_n)
+end
+
+local function source_label(book)
+    local source = Meta.sources[book.provider_id]
+    return source and source.label or book.provider_id or ""
+end
+
 function Discover.results(screens, view, kind, params, query, hint, single_page)
     local app = screens.app
+    local prepare
+    if kind == "wenku" then
+        prepare = function(books, first)
+            for i = first, #books do
+                local book = books[i]
+                local cached = app.catalog:cachedDetail(book.ref)
+                book.volumes_count = cached and cached.volumes_count
+                book.meta = (book.volumes_count and (book.volumes_count .. " 卷 · ") or "") .. book.title_jp
+            end
+        end
+    elseif kind == "rank" then
+        prepare = function(books, first)
+            for i = first, #books do
+                local book = books[i]
+                book.rank_index = i
+                local parts = {"#" .. i}
+                local src = source_label(book)
+                if src ~= "" then parts[#parts+1] = src end
+                book.meta = table.concat(parts, " · ")
+            end
+        end
+    else
+        prepare = function(books, first)
+            for i = first, #books do
+                local book = books[i]
+                local parts = {}
+                local src = source_label(book)
+                if src ~= "" then parts[#parts+1] = src end
+                local cov = primary_coverage(book)
+                if cov then parts[#parts+1] = cov end
+                book.meta = table.concat(parts, " · ")
+            end
+        end
+    end
     return screens:bookList(view, function(page, done, opts)
         local p = copy(params)
         p.page = page
@@ -97,14 +152,7 @@ function Discover.results(screens, view, kind, params, query, hint, single_page)
         elseif kind == "wenku" then app.catalog:wenkuList(p, done, opts)
         else app.catalog:rank(p, done, opts) end
     end, {rank = kind == "rank", single_page = single_page, hint = hint, empty = query and "无匹配结果" or "暂无作品",
-        prepare = kind == "wenku" and function(books, first)
-            for i = first, #books do
-                local book = books[i]
-                local cached = app.catalog:cachedDetail(book.ref)
-                book.volumes_count = cached and cached.volumes_count
-                book.meta = (book.volumes_count and (book.volumes_count .. " 卷 · ") or "") .. book.title_jp
-            end
-        end or nil})
+        prepare = prepare})
 end
 
 function Discover.open(screens, tab, hint)
@@ -125,7 +173,7 @@ function Discover.open(screens, tab, hint)
         end)
     end
     local view
-    view = screens:bookView(tab == "wenku" and "grid" or "rows", {title = "发现", tab = tab,
+    view = screens:bookView("grid", {title = "发现", tab = tab, hide_progress = true,
         nav = screens:nav("discover"), actions = screens:rootActions(function() view.reload() end),
         search_kind = tab == "wenku" and "wenku" or "web", chip_rows = {chips}, filters = filters, grid_rows = 3,
         notice = hint and {text = hint} or screens:offlineNotice(), empty_title = "正在加载…", empty_text = "正在加载…"})

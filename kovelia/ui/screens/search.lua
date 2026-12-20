@@ -63,9 +63,9 @@ function Search.open(screens, kind)
                 view.title, view.filters, view.on_next, view.advance_pending = query, filters, nil, nil
                 view:refresh()
             else
-                options.filters, options.grid_rows = filters, 3
+                options.filters, options.grid_rows, options.hide_progress = filters, 3, true
                 options.empty_text, options.empty_title = "正在搜索…", "正在搜索…"
-                view = screens:showWindow(screens:bookView(kind == "wenku" and "grid" or "rows", options))
+                view = screens:showWindow(screens:bookView("grid", options))
             end
             view.query = query
             Discover.results(screens, view, kind, params, query)
