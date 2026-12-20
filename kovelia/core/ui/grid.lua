@@ -248,6 +248,7 @@ function Grid:updateBooks(books, anchor, reset_missing, changed)
     local shown = self:visibleBooks()
     local first = anchor or book_id(shown[1])
     self.books = books or {}
+    if self.defer_layout and not self._viewport then return true end
     -- Whether the screen being left was short (a refresh-anchored trailing screen): measured on
     -- the screen itself, so a repack since then cannot make a stale answer.
     local was_partial = #shown > 0 and #shown < self.page_size

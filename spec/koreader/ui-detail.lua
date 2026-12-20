@@ -107,7 +107,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local cover = view.cover_slot
     assert(not view.dithered and #view.preview == 2)
     h.wait(function() return cover.has_real_cover end, "wenku cover")
-    assert(view.cover_slot == cover and view.dithered and cover.dimen.h == K.px(148))
+    assert(view.cover_slot == cover and cover.has_real_cover and not view.dithered and cover.dimen.h == K.px(148))
     geometry(view, view.height)
     h.tap(view.preview[2], "hold"); h.confirm(true)
     h.wait(function() return view.downloaded[2] and h.top() == view end, "volume downloaded")

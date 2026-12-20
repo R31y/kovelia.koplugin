@@ -210,14 +210,15 @@ do
     assert(K.progressBar(100, 0.4):getSize().h == K.px(4))
     assert(covers:put(covers:coverKey(url), covers.COVER, packed))
     reset(); grid:refreshCovers({["1"]=true}); paint()
-    assert(#dirty == 2 and grid.dithered and slot.has_real_cover)
+    assert(#dirty == 2 and not grid.dithered and slot.has_real_cover)
     for _, d in ipairs(dirty) do assert(d.dither and d.region and d.region.w < W / 2 and d.region.h < H / 2) end
     assert(slot[1].image_disposable and slot[1].image ~= grid.cover_widgets[1].widget[1].image)
     reset(); grid:onNextPage(); paint()
     assert(grid.page == 2 and not grid.dithered)
     no_full_or_dither("title page grid", grid._top_h)
     reset(); grid:onPrevPage(); paint()
-    assert(grid.dithered and dirty[#dirty].dither and dirty[#dirty].region.y == grid._top_h)
+    assert(not grid.dithered and grid.cover_widgets[1].widget.has_real_cover)
+    no_full_or_dither("cached covers with text", grid._top_h)
     local anchor = books[grid.page_size+1]
     grid:onNextPage(); paint()
     local extended = {unpack(books)}

@@ -21,7 +21,7 @@ function Rows:init()
 end
 -- A full refresh re-measures (callers may have changed rows in place); page turns reuse the pages.
 function Rows:refresh()
-    self._page_key = nil
+    self._page_key, self._pager_key = nil, nil
     return Shell.refresh(self)
 end
 function Rows:invalidateRows()
@@ -300,8 +300,13 @@ end
 
 -- Lightweight check before Shell:rebuild reserves pager space (reuses _paginate cache).
 function Rows:needsPager(width, full_height)
-    self:_paginate(width - 2 * K.px(18), full_height)
-    return #(self.pages or {}) > 1
+    -- Do not replace the packed viewport with full-height pages and repack it on every turn.
+    local key = table.concat({#self.rows, width, full_height, geometry(), self._rows_rev or 0}, ":")
+    if self._pager_key ~= key or self._paged_rows ~= self.rows or self._paged_card ~= self.card then
+        self:_paginate(width - 2 * K.px(18), full_height)
+        self._pager_key, self._needs_pager = key, #self.pages > 1
+    end
+    return self._needs_pager
 end
 
 function Rows:renderBody(width, height)

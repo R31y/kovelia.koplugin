@@ -22,7 +22,7 @@ AccountDB.STATES = {pending = true, in_flight = true, uncertain = true, retry_wa
 AccountDB.STORE_METHODS = {
     integrityCheck = true, accountKey = true,
     getCache = true, putCache = true, invalidateCache = true, clearCache = true, cacheStats = true,
-    getSeen = true, putSeen = true, listSeen = true, progressOfBooks = true, deleteSearchHistory = true,
+    getSeen = true, putSeen = true, listSeen = true, shelfStatus = true, progressOfBooks = true, deleteSearchHistory = true,
     fragmentTranslators = true, listArchivedPublications = true, storageSummary = true,
     getTocState = true, putTocState = true,
     getProgress = true, recordProgress = true, listRecentProgress = true,
@@ -253,6 +253,16 @@ function AccountDB:putSeen(book_key, seen_total, now)
     return self.db:run([[INSERT INTO follow_seen(book_key, seen_total, updated_at) VALUES (?, ?, ?)
         ON CONFLICT(book_key) DO UPDATE SET seen_total = excluded.seen_total, updated_at = excluded.updated_at;]],
         book_key, seen_total, now or self.clock())
+end
+
+-- Browser badges use the index. Check file availability only when accessing a publication.
+function AccountDB:shelfStatus()
+    local rows, e = self.db:queryAll([[SELECT book_key, MAX(pinned AND NOT archived), MAX(archived)
+        FROM publications WHERE pinned = 1 OR archived = 1 GROUP BY book_key;]], {})
+    if not rows then return nil, e end
+    local out = {}
+    for _, row in ipairs(rows) do out[row[1]] = {downloaded = row[2] == 1, has_protected_archive = row[3] == 1} end
+    return out
 end
 
 function AccountDB:listSeen()

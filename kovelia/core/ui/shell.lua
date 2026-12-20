@@ -53,7 +53,7 @@ function Shell:init()
     self.page = self.page or 1
     self.closed = false
     if self.offline and not self.notice then self.notice = {text=Messages.offline()} end
-    self:rebuild()
+    if not self.defer_layout then self:rebuild() end
 end
 function Shell:pageCount() return 1 end
 function Shell:renderBody() return K.vspace(0) end
@@ -456,14 +456,6 @@ function Shell:_footer(width)
         CenterContainer:new{dimen=Geom:new{w=width, h=button:getSize().h + K.px(16)}, button}}
 end
 
--- Whether the current page shows at least one real cover image (only those pages dither).
-function Shell:_showsImages()
-    for _, entry in ipairs(self.cover_widgets or {}) do
-        if entry.widget and entry.widget.has_real_cover then return true end
-    end
-    return self.cover_slot ~= nil and self.cover_slot.has_real_cover == true
-end
-
 local function copy_list(list)
     local out = {}
     for i, v in ipairs(list or {}) do out[i] = v end
@@ -528,7 +520,6 @@ function Shell:rebuild()
     end
     self[1] = FrameContainer:new{width=width, height=height, padding=0, margin=0, bordersize=0,
         background=K.WHITE, page}
-    self.dithered = self:_showsImages()
     self.ges_events = {ShellSwipe={GestureRange:new{ges="swipe", range=self.dimen}}}
     if self.show_menu then self:_menuZones() end
     self.key_events.Close = {{Device.input.group.Back}}
@@ -569,7 +560,6 @@ function Shell:refreshBody()
         self.layout[#self.layout+1] = self:_pagerFocus()
     end
     if self._chrome_bottom then self.layout[#self.layout+1] = self._chrome_bottom end
-    self.dithered = self:_showsImages()
     self:_normalizeFocus()
     self:refocusWidget()
     UIManager:setDirty(self, "ui", Geom:new{x=0, y=self._top_h, w=self.width,
@@ -653,18 +643,15 @@ function Shell:refresh()
 end
 function Shell:refreshCovers(changed)
     if self.closed then return end
-    local any = false
     for _,entry in ipairs(self.cover_widgets or {}) do
         if changed[entry.id] then
             local widget=entry.widget
             if widget:refreshCover() then
-                any = true
                 -- Only the cover rectangle repaints; it dithers when it holds an image.
                 UIManager:setDirty(self,"ui",widget.dimen,widget.has_real_cover)
             end
         end
     end
-    if any then self.dithered = self:_showsImages() end
 end
 function Shell:onPageChanged() end
 function Shell:onNextPage()

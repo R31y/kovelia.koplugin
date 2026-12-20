@@ -260,7 +260,13 @@ function Screens:load(view, request, render, opts)
     end
     if not account then return deliver(nil, self.app.account_error) end
     if not opts.local_only and not opts.refresh and not self.app:isOffline() then
-        request(function(v, e, m) deliver(v, e, m, true) end, {cache_only = true, probe = true})
+        local fresh = false
+        request(function(v, e, m)
+            fresh = v and not e and opts.max_age and m and not m.error and m.fetched_at
+                and self.app.catalog.clock() - m.fetched_at <= opts.max_age
+            deliver(v, e, m, not fresh)
+        end, {cache_only = true, probe = true})
+        if fresh then return end
     end
     if live() then request(deliver, {cache_only = self.app:isOffline()}) end
 end
@@ -340,7 +346,7 @@ function Screens:bookList(view, request, options)
             advance = false
         end
         self:load(view, function(done, opts) request(page, done, opts) end, render,
-            {local_only = options.local_only, refresh = refresh, hint = options.hint,
+            {local_only = options.local_only, max_age = options.max_age, refresh = refresh, hint = options.hint,
                 retry = function() view.advance_pending = advance; fetch(page, advance, true) end})
     end
     view.reload = function() fetch(0, false, true) end

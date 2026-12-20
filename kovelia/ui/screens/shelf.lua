@@ -32,10 +32,7 @@ local function downloads(app, done)
     if not summary then return done(nil, err) end
     local pubs, e = store:allPublications()
     if not pubs then return done(nil, e) end
-    local books, seen, missing = {}, {}, {}
-    for _, pub in ipairs(pubs) do
-        if (pub.archived or pub.pinned) and not app.library:exists(pub.path) then missing[pub.book_key] = true end
-    end
+    local books, seen = {}, {}
     for _, pub in ipairs(pubs) do
         local key = pub.book_key
         if not seen[key] and (pub.archived or pub.pinned) then
@@ -44,7 +41,6 @@ local function downloads(app, done)
             local cached, progress = app.catalog:cachedDetail(ref), store:getProgress(key)
             local d = cached and cached.detail or {}
             local parts = {}
-            if missing[key] then parts[#parts+1] = "文件不可用" end
             if counts.archived_count > 0 then parts[#parts+1] = "受保护归档 " .. counts.archived_count end
             if counts.pinned_count > 0 then parts[#parts+1] = "已下载 " .. Downloads.size(counts.downloaded_bytes) end
             if not progress then parts[#parts+1] = "未读" end
@@ -59,14 +55,12 @@ local function downloads(app, done)
     done(books)
 end
 
-local function progress_line(screens, book, seen)
+local function progress_line(screens, book, seen, status)
     local app, ref = screens.app, book.ref
     local target = screens:resumeTarget(book.progress)
     local parts, subtitle = {}, nil
-    local status = app.history:bookStatus(app:account(), ref.key)
     if status then
-        if status.file_missing then parts[#parts+1] = "文件不可用"
-        elseif status.has_protected_archive then parts[#parts+1] = "受保护归档"
+        if status.has_protected_archive then parts[#parts+1] = "受保护归档"
         elseif status.downloaded then parts[#parts+1] = "已下载" end
     end
     if book.site_only then parts[#parts+1] = "网站记录"
@@ -112,11 +106,12 @@ local function reading(screens, view, mode)
             end)
         end
         local seen = app:account():listSeen() or {}
+        local badges = app:account():shelfStatus() or {}
         local language = app:languageSettings().mode
         for _, pair in ipairs(Meta.modes) do if pair[1] == language then language = pair[2] end end
         view.lead = nil
         for _, book in ipairs(books) do
-            local subtitle = progress_line(screens, book, seen)
+            local subtitle = progress_line(screens, book, seen, badges[book.ref.key])
             if not view.lead and subtitle then
                 local conflict = book.kind == "web" and not app:isOffline() and app.sync:conflict(book.ref)
                 local function resume() screens:resumeBook(book) end
@@ -136,7 +131,7 @@ local function reading(screens, view, mode)
                 done(extra, nil, meta)
             end)
         else app.history:readingList(mode, opts, done) end
-    end, {prepare = prepare, empty = "还没有阅读记录", local_only = mode == "local"})
+    end, {prepare = prepare, empty = "还没有阅读记录", max_age = app.catalog.MAX_AGE.history, local_only = mode == "local"})
 end
 
 function Shelf.open(screens, tab)
@@ -188,14 +183,18 @@ function Shelf.open(screens, tab)
     end
     local login = tab == "favorites" and not signed
     view = screens:bookView(tab == "follow" and "rows" or "grid", {title = "书架", tab = tab, nav = screens:nav("shelf"),
-        actions = screens:rootActions(function() if view.reload then view.reload() else screens:openShelf(tab) end end),
+        defer_layout = tab == "reading", actions = screens:rootActions(function() if view.reload then view.reload() else screens:openShelf(tab) end end),
         chip_rows = {chips}, filters = filters, on_hold = hold, notice = screens:offlineNotice(),
         search_kind = tab == "favorites" and kind or "web", empty_title = login and "登录 Novelia 后查看收藏" or "正在加载…",
         empty_action = login and {text = "登录", callback = function() screens:loginDialog() end} or nil,
         empty_text = login and "" or "正在加载…"})
+    if tab == "reading" then
+        -- A synchronous local or cached answer can populate the very first layout.
+        reading(screens, view, mode)
+        if not view._viewport then view:rebuild() end
+    end
     screens:showRoot(view)
-    if login then return view end
-    if tab == "reading" then return reading(screens, view, mode) end
+    if login or tab == "reading" then return view end
     if tab == "follow" then
         return screens:bookList(view, function(_, done, opts) app.history:followUpdates(opts, done) end,
             {local_only = not signed, empty = "暂无新章节"})

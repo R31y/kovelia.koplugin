@@ -141,6 +141,9 @@ function K.cover(o)
     local book, covers = o.book, o.covers or cover_loader
     local key = covers and covers:coverKey(book.cover)
     local image = key and covers:image(key)
+    -- A window-wide dither hint is viral in UIManager. Dither only the privately decoded
+    -- cached cover. Asynchronous arrivals instead request hardware dither on their slot.
+    if image and Screen.hw_dithering then image:ditherblitFrom(image) end
     local function widget(bb, real)
         return ImageWidget:new{image=bb, image_disposable=true, width=o.width, height=o.height,
             scale_factor=0, is_icon=not real, alpha=false}
