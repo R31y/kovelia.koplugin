@@ -484,8 +484,13 @@ end
 
 function Download:pause()
     self.paused = true
-    self:_release(self.running)
     self:_disarm()
+    local run = self.running
+    if run then
+        self:_release(run)
+        run.job.state = "queued"
+        self:_save(run)
+    end
 end
 
 -- Lifecycle: a paused or halted queue resumes on wake-up or reconnect.

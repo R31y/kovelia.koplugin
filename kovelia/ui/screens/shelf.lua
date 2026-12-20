@@ -10,27 +10,7 @@ local function selector(screens, key, title, choices, current, change, right)
         callback = function() screens:choose(title, choices, current, change) end}
 end
 
-local function size(n)
-    if n < 1024 then return n .. " B" end
-    if n < 1024 * 1024 then return string.format("%.1f KiB", n / 1024) end
-    return string.format("%.1f MiB", n / 1048576)
-end
-
-local function remove_download(screens, view, book)
-    local app, key = screens.app, book.ref.key
-    local store = app:account()
-    local preview, err = app.library:removalPreview(store, key)
-    if not preview then return screens:error(err) end
-    local bytes = 0
-    for _, pub in ipairs(preview.delete) do bytes = bytes + pub.bytes end
-    local text = string.format("移出《%s》的下载？\n删除 %d 个修订（%s）。\n受保护修订 %d 个（打开中或有标注、书签等），将归档保留。\n本机阅读进度和标注将保留。",
-        Meta.workTitle(book), #preview.delete, size(bytes), preview.protected_count)
-    screens:confirm(text, function()
-        local result, e = app.library:removeBookDownloads(store, key)
-        if not result then screens:error(e) end
-        view.reload()
-    end, {ok_text = "移出"})
-end
+local Downloads = require("kovelia.ui.screens.downloads")
 
 local function remove_favorite(screens, view, book)
     local sync = screens.app.sync
@@ -66,7 +46,7 @@ local function downloads(app, done)
             local parts = {}
             if missing[key] then parts[#parts+1] = "文件不可用" end
             if counts.archived_count > 0 then parts[#parts+1] = "受保护归档 " .. counts.archived_count end
-            if counts.pinned_count > 0 then parts[#parts+1] = "已下载 " .. size(counts.downloaded_bytes) end
+            if counts.pinned_count > 0 then parts[#parts+1] = "已下载 " .. Downloads.size(counts.downloaded_bytes) end
             if not progress then parts[#parts+1] = "未读" end
             local title = d.title_zh
             if not title and not d.title_jp then title = fallback(progress and progress.title or pub.title) end
@@ -201,7 +181,9 @@ function Shelf.open(screens, tab)
         local remove
         if tab == "favorites" and signed and app.sync:canWriteFavorites() then
             remove = function() remove_favorite(screens, view, book) end
-        elseif tab == "downloaded" and book.pinned then remove = function() remove_download(screens, view, book) end end
+        elseif tab == "downloaded" and book.pinned then
+            remove = function() Downloads.remove(screens, book.ref.key, Meta.workTitle(book), view.reload) end
+        end
         screens:bookMenu(book, remove)
     end
     local login = tab == "favorites" and not signed
