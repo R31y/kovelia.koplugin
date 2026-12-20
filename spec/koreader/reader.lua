@@ -1620,7 +1620,9 @@ local scenario = function()
     mark = #calls
     ui.menu:onShowMenu()
     local items = controller():menuItems()
-    for _, it in ipairs(items[3].sub_item_table) do it.checked_func() end
+    for _, item in ipairs(items) do
+        for _, it in ipairs(item.sub_item_table or {}) do it.checked_func() end
+    end
     for _, it in ipairs(items) do if it.enabled_func then it.enabled_func() end end
     ui.menu:onCloseReaderMenu()
     local menu_calls = calls_since(mark)
@@ -3236,7 +3238,7 @@ local scenario = function()
         ctl{op = "delay", prefix = "/api/novel/hameln/100/chapter/1", seconds = 0.8, times = 1}
         local mode_cb
         for _, item in ipairs(controller():menuItems()) do
-            if item.text == "阅读语言" then
+            if item.text == "切换语言" then
                 for _, sub in ipairs(item.sub_item_table or {}) do
                     if sub.text:find("日文 + 中文", 1, true) then mode_cb = sub.callback end
                 end

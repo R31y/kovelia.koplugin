@@ -225,7 +225,8 @@ end
 function Kovelia:controller()
     if not self.reader_controller then
         local Controller = require("kovelia.ui.reader_controller")
-        self.reader_controller = Controller.new{app = Kovelia.app(), port = Kovelia.port(), ui = self.ui}
+        self.reader_controller = Controller.new{app = Kovelia.app(), port = Kovelia.port(), ui = self.ui,
+            open_screens = function() return self:screens() end}
     end
     return self.reader_controller
 end
@@ -249,6 +250,8 @@ function Kovelia:onCloseDocument()
     if active_controller == self.reader_controller then active_controller = nil end
 end
 function Kovelia:onKoveliaPendingTarget() self:_reader("onPendingTarget"); return true end
+function Kovelia:onKoveliaOpenToc() self:_reader("openToc"); return true end
+function Kovelia:onKoveliaSwitchLanguage() self:_reader("chooseLanguage"); return true end
 function Kovelia:onKoveliaNextChapter() local c = self.reader_controller; if c and c:attached() then c:step(1) end; return true end
 function Kovelia:onKoveliaPrevChapter() local c = self.reader_controller; if c and c:attached() then c:step(-1) end; return true end
 
@@ -268,6 +271,10 @@ function Kovelia:onDispatcherRegisterActions()
     if not ok or not Dispatcher then return end
     Dispatcher:registerAction(dispatcher_key("open"), {category = "none", event = "KoveliaOpen",
         title = Config.display_name .. "：打开", general = true})
+    Dispatcher:registerAction(dispatcher_key("toc"), {category = "none", event = "KoveliaOpenToc",
+        title = Config.display_name .. "：目录", reader = true})
+    Dispatcher:registerAction(dispatcher_key("language"), {category = "none", event = "KoveliaSwitchLanguage",
+        title = Config.display_name .. "：切换语言", reader = true})
     Dispatcher:registerAction(dispatcher_key("next_chapter"), {category = "none", event = "KoveliaNextChapter",
         title = Config.display_name .. "：下一话", reader = true})
     Dispatcher:registerAction(dispatcher_key("prev_chapter"), {category = "none", event = "KoveliaPrevChapter",

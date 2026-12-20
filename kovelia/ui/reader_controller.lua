@@ -21,12 +21,14 @@ local NAMES, MODES = Meta.translators, Meta.modes
 local function ui_manager() return require("ui/uimanager") end
 
 local function notice(text)
+    local ok, Notification = pcall(require, "ui/widget/notification")
+    if ok and Notification.notify then return Notification:notify(text) end
     ui_manager():show(require("ui/widget/infomessage"):new{text = text, timeout = 4})
 end
 
 -- opts: app (Application), port (shared ReaderPort), ui (ReaderUI)
 function Controller.new(opts)
-    return setmetatable({app = opts.app, port = opts.port, ui = opts.ui, busy = false, op = nil, op_seq = 0}, Controller)
+    return setmetatable({app = opts.app, port = opts.port, ui = opts.ui, open_screens = opts.open_screens, busy = false, op = nil, op_seq = 0}, Controller)
 end
 
 function Controller:attached()
@@ -341,26 +343,76 @@ function Controller:switchLanguage(settings, patch)
     end)
 end
 
--- Reader menu (P10: built from memory — the attached publication and the settings snapshot).
-function Controller:menuItems()
-    local items = {
-        {text = "上一话", enabled_func = function() return self:attached() end, callback = function() self:step(-1) end},
-        {text = "下一话", enabled_func = function() return self:attached() end, callback = function() self:step(1) end},
-    }
-    local modes = {}
+function Controller:openPage(method)
+    if not self:attached() or not self.open_screens then return end
+    local pub = self.port.publication
+    if method == "openToc" and pub.kind == "wenku" then return notice("文库作品没有分话目录。") end
+    local ref = Identity.fromKey(pub.book_key)
+    if not ref then return end
+    local screens = self.open_screens()
+    screens[method](screens, ref, self.port.context)
+end
+
+function Controller:openToc() self:openPage("openToc") end
+
+-- Both the host radio menus and the Dispatcher use the attached volume's in-memory capabilities.
+function Controller:languageItems()
+    local pub, context = self.port.publication, self.port.context
+    local wenku = pub.kind == "wenku"
+    local available
+    if wenku and context and context.detail then
+        for _, volume in ipairs(context.detail.volumes or {}) do
+            if volume.volume_id == pub.family_key and next(volume.counts or {}) then
+                available = Language.availableFromCounts(volume.counts)
+                break
+            end
+        end
+    end
+    local modes, first = {}, {}
+    local function choice(text, patch, checked)
+        return {text = text, radio = true, checked_func = checked, callback = function()
+            if self:attached() and self.port.publication == pub then self:switchLanguage(patch, true) end
+        end}
+    end
     for _, m in ipairs(MODES) do
-        modes[#modes + 1] = {text = m[2], radio = true,
-            checked_func = function() return self.app:languageSettings().mode == m[1] end,
-            callback = function() self:switchLanguage({mode = m[1]}, true) end}
+        if not wenku or m[1] ~= "ja" then
+            modes[#modes + 1] = choice(m[2], {mode = m[1]}, function() return self.app:languageSettings().mode == m[1] end)
+        end
     end
-    items[#items + 1] = {text = "阅读语言", sub_item_table = modes}
-    local first = {}
     for _, name in ipairs(Language.TRANSLATORS) do
-        first[#first + 1] = {text = NAMES[name] or name, radio = true,
-            checked_func = function() return self.app:languageSettings().translators[1] == name end,
-            callback = function() self:switchLanguage({first_translator = name}, true) end}
+        if not wenku or name ~= "baidu" and (not available or available[name]) then
+            first[#first + 1] = choice(NAMES[name], {first_translator = name},
+                function() return self.app:languageSettings().translators[1] == name end)
+        end
     end
-    items[#items + 1] = {text = "优先译源", sub_item_table = first, separator = true}
+    return modes, first
+end
+
+function Controller:chooseLanguage()
+    if not self:attached() or not self.open_screens then return end
+    local rows = {}
+    for i, choices in ipairs({self:languageItems()}) do
+        rows[#rows + 1] = {section = true, text = i == 1 and "切换语言" or "切换译源"}
+        for _, item in ipairs(choices) do
+            rows[#rows + 1] = {text = item.text, check = item.checked_func(), callback = item.callback}
+        end
+    end
+    self.open_screens():menu("语言与译源", rows)
+end
+
+-- P10: no catalog lookups, screen construction or disk reads until a callback is invoked.
+function Controller:menuItems()
+    if not self:attached() then return {} end
+    local items = {{text = "返回详情", callback = function() self:openPage("openDetail") end}}
+    if self.port.publication.kind ~= "wenku" then
+        items[#items + 1] = {text = "目录", callback = function() self:openToc() end}
+        items[#items + 1] = {text = "上一话", callback = function() self:step(-1) end}
+        items[#items + 1] = {text = "下一话", callback = function() self:step(1) end}
+    end
+    local modes, first = self:languageItems()
+    items[#items + 1] = {text = "切换语言", sub_item_table = modes}
+    items[#items + 1] = {text = "切换译源", sub_item_table = first}
+    items[#items + 1] = {text = "作品评论", callback = function() self:openPage("openComments") end}
     return items
 end
 
