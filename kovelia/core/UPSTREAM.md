@@ -41,7 +41,7 @@ core 以复制加参数化的方式取自 ESJReader v2（`E:/aigent/esjzone.kopl
 - `esjzone/koreader/worker.lua`：每个任务 fork 一次，Kovelia 的后台任务一律走 WorkerBus（ARCHITECTURE 1）。
 - `esjzone/infra/global_db.lua`、`account_db.lua`：ESJ 专用 schema；Kovelia 在 Stage 3 建新 schema。
 - `esjzone/worker/cover_job.lua`、`chapter_job.lua`：ESJ 专用任务；Kovelia 的任务在 `kovelia/adapters/novelia/tasks/` 中注册。
-- `reader_port`：Stage 4；`ui/*`：Stage 5。
+- `reader_port`：Stage 4；`ui/*` 的移植范围见下方 Stage 5 M1。
 
 - Stage 3：`worker/posix_ipc.lua` 新增 `PosixIpc.restrictToOwner(path, is_directory)`（chmod 0600/0700），用于会话文件；ESJ 无对应函数。
 - Stage 4：`infra/epub_writer.lua` 新增 `options.on_entry`（每写完一个条目回调一次，Worker 在此让出，返回假值即取消）与样式 `p.kvl-note`、`p.kvl-img`；`infra/cover_codec.lua` 新增 `CoverCodec.illustration`（插图超出设备尺寸时缩放为灰度 PNG）；`infra/http.lua` 新增仅测试模式生效的 `asset_test_origin`（回环地址替代公开图片主机），图片应答判定抽出为 `Http._assetResult`。
@@ -54,3 +54,18 @@ core 以复制加参数化的方式取自 ESJReader v2（`E:/aigent/esjzone.kopl
 - Stage 4 审查修复：Worker 在 `bye`（idle、heap_recycle、rss_recycle）中报告收到的请求帧数 `requests_received`，入站缓冲还有半帧时不做退出判断；Bus 按本 epoch 的发送序号把 Worker 没收到的请求以原 job id 转交新 Worker（`_sendReq`、`_takeUnreceived`），不再结算为 `WORKER_RESTARTED`。
 - Stage 4 审查修复：`infra/image_probe.lua` 对 WebP 另设 8 Mi 像素上限（RGBA 与 BB8 同时驻留，32 + 8 MiB）；`worker/posix_ipc.lua` 新增 `readHwmKb`，Worker 的 `bye` 带 `hwm_kb`，供 P6 统计每个 Worker 的峰值。
 - `worker/posix_ipc.lua`（Stage 4 审查第 5 轮）：`PosixIpc.poll` 接受 `-1` 表示无时限等待；Worker 回收时等待 `bye` 写出改为只等管道事件，不再每 200 ms 轮询，等待中的唤醒计入 `poll_wakeups`；`worker/entry.lua` 增加仅测试模式生效的 `test_bye_pad_bytes`；`worker/bus.lua` 转交重发期间任务留在 `_handoff`，发送后再核对取消与关闭。
+
+## Stage 5 M1：界面底座
+
+下表的上游均为只读参考仓库 `esjzone.koplugin` 的 `e137fd4b3e5fd4ca3fc5971f94bff0b03fd9c3e8`，路径相对 `esjzone/ui/`。模块引用统一为 `kovelia.core.ui.*`。
+
+| 模块 | 来源 | 参数化与改动 |
+|---|---|---|
+| `ui/tokens.lua` | `tokens.lua` | 字号下限 12；按像素宽高、DPI、密度计算列数，校准 600×800 / PW7 / Scribe。 |
+| `ui/kit.lua` | `kit.lua` | 进度条、热区下限；注入 Covers，独占 BB8，缺图改用无角标书名页。 |
+| `ui/rows.lua` | `rows.lua` | 保留分页、行高缓存、局部替换与折叠标题；增加来源/排行、译源覆盖与章节标记。 |
+| `ui/shell.lua` | `shell.lua` | 使用 Config 标题、本插件图标及触摸区；筛选、离线提示、底栏热区和实图槽位刷新。 |
+| `ui/grid.lua` | `library.lua` | 改为作品键、1:1.42 封面、两行说明与进度、续读冲突卡、按可见页和下一页排队。 |
+| `ui/messages.lua` | `messages.lua` | 沿用相对时间和重试策略；改为本插件错误码与离线文案，不显示原始错误内容。 |
+| `ui/icons/close.svg`、`ui/icons/refresh.svg` | `icons/close.svg`、`icons/refresh.svg` | 原样复制。 |
+| `ui/title_page.lua` | Kovelia `690084c` 的 `kovelia/ui/title_page.lua`，非上游移植 | 来源样式移至领域层，由组合根或单次调用注入；样式进入缓存指纹。 |

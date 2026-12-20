@@ -144,6 +144,11 @@ for _, name in ipairs(modules) do
     end
 end
 
+for _, module in ipairs({"core.ui.tokens", "core.ui.kit", "core.ui.rows", "core.ui.shell", "core.ui.grid",
+    "core.ui.title_page", "core.ui.messages", "domain.novelia_meta", "services.history"}) do
+    assert(package.loaded["kovelia." .. module], "missing foundation module: " .. module)
+end
+
 -- Without ESJReader the native smoke test runs on the modules just loaded from the plugin path.
 if not native_checked then exercise("kovelia.core.", "Kovelia") end
 assert(not lfs.attributes(DataStorage:getDataDir() .. "/novelia"), "v0.1 data directory was created")

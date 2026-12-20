@@ -12,24 +12,24 @@ local Hash = require("kovelia.core.infra.hash")
 local ZstdBB = require("kovelia.core.infra.zstd_bb")
 
 local TitlePage = {}
-TitlePage.RENDERER = 2
+TitlePage.RENDERER = 3
 TitlePage.RATIO = 1.42
 TitlePage.MAX_LINES = 5
 TitlePage.stats = {layouts = 0, rasters = 0, hits = 0}
 
-local WHITE, BLACK = Blitbuffer.COLOR_WHITE, Blitbuffer.COLOR_BLACK
-local GRAY_E, GRAY_D, DARK = Blitbuffer.COLOR_GRAY_E, Blitbuffer.COLOR_GRAY_D, Blitbuffer.COLOR_DARK_GRAY
+local palette = {white = Blitbuffer.COLOR_WHITE, black = Blitbuffer.COLOR_BLACK, light = Blitbuffer.COLOR_GRAY_E,
+    gray = Blitbuffer.COLOR_GRAY_D, dark = Blitbuffer.COLOR_DARK_GRAY}
+local neutral = {name = "", bg = "light", band = "light", ink = "black", band_ink = "black", rule = true}
+local sources, fallback = {}, neutral
 
--- Background only says where the work comes from, never its state.
-local SOURCES = {
-    syosetu = {name = "小説家になろう", bg = WHITE, band = BLACK, band_ink = WHITE, ink = BLACK},
-    kakuyomu = {name = "カクヨム", bg = DARK, band = WHITE, band_ink = BLACK, ink = WHITE},
-    hameln = {name = "ハーメルン", bg = GRAY_D, band = GRAY_D, band_ink = BLACK, ink = BLACK, rule = true},
-    novelup = {name = "ノベルアップ+", bg = GRAY_E, band = GRAY_E, band_ink = BLACK, ink = BLACK, rule = true},
-    pixiv = {name = "pixiv", bg = GRAY_E, band = GRAY_E, band_ink = BLACK, ink = BLACK, rule = true},
-    alphapolis = {name = "アルファポリス", bg = GRAY_E, band = GRAY_E, band_ink = BLACK, ink = BLACK, rule = true},
-}
-local WENKU = {name = "文库", bg = GRAY_E, band = GRAY_E, band_ink = BLACK, ink = BLACK, rule = true}
+function TitlePage.setSources(sources_map, default)
+    sources, fallback = sources_map or {}, default or neutral
+end
+
+local function style_of(book, opts)
+    local ref = book.ref or book
+    return opts and opts.source_style or sources[ref.provider_id] or fallback
+end
 
 -- The serif face for titles, if the device has one; else KOReader's CJK sans in bold.
 local serif
@@ -94,9 +94,12 @@ function TitlePage.footer(book)
 end
 
 -- Cache key: every input that changes a pixel.
-function TitlePage.key(book, w, h)
+function TitlePage.key(book, w, h, opts)
     local s = serif_font()
-    local parts = {"r" .. TitlePage.RENDERER, tostring(w), tostring(h), book.kind or "web", book.provider_id or "",
+    local style = style_of(book, opts)
+    local ref = book.ref or book
+    local parts = {style.name, style.bg, style.band, style.band_ink, style.ink, tostring(style.rule),
+        "r" .. TitlePage.RENDERER, tostring(w), tostring(h), ref.kind or "", ref.provider_id or "",
         TitlePage.displayTitle(book), TitlePage.footer(book) or "", s and s.digest or "cfont",
         tostring(Device.screen:scaleBySize(1000))}
     return "tp:" .. Hash.sha256(table.concat(parts, "\0")):sub(1, 32)
@@ -130,13 +133,15 @@ local function balanced(text, f, bold, width, max_h, ink, bg)
 end
 
 -- Draws the page into a new BB8 of w x h.
-function TitlePage.draw(book, w, h)
-    local style = book.kind == "wenku" and WENKU or SOURCES[book.provider_id] or WENKU
+function TitlePage.draw(book, w, h, opts)
+    local spec = style_of(book, opts)
+    local style = {name = spec.name, bg = palette[spec.bg], ink = palette[spec.ink], band = palette[spec.band],
+        band_ink = palette[spec.band_ink], rule = spec.rule}
     local bb = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
     TitlePage.stats.rasters = TitlePage.stats.rasters + 1
     bb:fill(style.bg)
     local pad = math.max(4, math.floor(w * 0.08))
-    local band_px = math.max(12, math.floor(w * 0.075))
+    local band_px = math.max(Device.screen:scaleBySize(12), math.floor(w * 0.075))
     local band_h = math.floor(band_px * 1.9)
     bb:paintRect(0, 0, w, band_h, style.band)
     local bf = face(band_px, "band")
@@ -146,12 +151,12 @@ function TitlePage.draw(book, w, h)
     band:free()
     if style.rule then bb:paintRect(pad, band_h - 2, w - 2 * pad, 2, style.band_ink) end
     local footer_text = TitlePage.footer(book)
-    local foot_px = math.max(12, math.floor(w * 0.07))
+    local foot_px = math.max(Device.screen:scaleBySize(12), math.floor(w * 0.07))
     local foot = footer_text and TextWidget:new{text = footer_text, face = face(foot_px, "footer"), fgcolor = style.ink,
         max_width = w - 2 * pad}
     local foot_h = foot and foot:getSize().h or 0
     local rule_w, rule_h, gap = math.max(8, math.floor(w * 0.16)), math.max(1, math.floor(w / 100)), math.floor(w * 0.05)
-    local title_px = math.max(14, math.floor(w * 0.12))
+    local title_px = math.max(Device.screen:scaleBySize(12), math.floor(w * 0.12))
     local tf, real_bold = face(title_px, "title")
     local avail = h - band_h - 2 * pad - foot_h - rule_h - 2 * gap
     local title = balanced(TitlePage.displayTitle(book), tf, not real_bold, w - 2 * pad,
@@ -173,16 +178,17 @@ end
 -- A fresh BB8 (owned by the caller) of the title page of `book` at width w (height by the grid ratio
 -- unless given), from the cache when it has one. covers: the Covers service (shared memory LRU and
 -- GlobalDB store).
-function TitlePage.image(covers, book, w, h)
+function TitlePage.image(covers, book, w, h, opts)
     w = math.floor(w)
     h = math.floor(h or w * TitlePage.RATIO)
-    local key = TitlePage.key(book, w, h)
+    if not covers then return TitlePage.draw(book, w, h, opts) end
+    local key = TitlePage.key(book, w, h, opts)
     local cached = covers:image(key, covers.TITLE)
     if cached then
         TitlePage.stats.hits = TitlePage.stats.hits + 1
         return cached
     end
-    local bb = TitlePage.draw(book, w, h)
+    local bb = TitlePage.draw(book, w, h, opts)
     local packed = ZstdBB.compressToString(bb)
     if packed then covers:put(key, covers.TITLE, packed) end
     return bb

@@ -28,7 +28,8 @@ class InstalledPackageContract(unittest.TestCase):
                 self.assertFalse(path.is_absolute())
                 self.assertFalse(any(part in {".work", ".git", "scripts", "spec", "accounts", "staging"} for part in path.parts))
                 self.assertNotIn(path.suffix, {".epub", ".txt", ".py", ".png", ".part"})
-            for required in ("main.lua", "_meta.lua", "LICENSE", "README.md", "kovelia/core/config.lua"):
+            for required in ("main.lua", "_meta.lua", "LICENSE", "README.md", "kovelia/core/config.lua",
+                             "kovelia/core/ui/icons/close.svg", "kovelia/core/ui/icons/refresh.svg"):
                 self.assertIn("kovelia.koplugin/" + required, names)
 
     def test_install_contains_no_embedded_sessions_or_fake_production_data(self):

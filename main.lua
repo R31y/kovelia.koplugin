@@ -134,6 +134,8 @@ end
 
 function Kovelia.app()
     if not shared_app then
+        local Meta = require("kovelia.domain.novelia_meta")
+        require("kovelia.core.ui.title_page").setSources(Meta.sources, Meta.wenku)
         local Application = require("kovelia.services.application")
         local Source = require("kovelia.adapters.novelia.data_source")
         local bus = Kovelia.bus()

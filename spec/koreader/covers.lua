@@ -30,7 +30,9 @@ local Specs = require("kovelia.adapters.novelia.tasks.specs")
 local Source = require("kovelia.adapters.novelia.data_source")
 local Application = require("kovelia.services.application")
 local Covers = require("kovelia.services.covers")
-local TitlePage = require("kovelia.ui.title_page")
+local TitlePage = require("kovelia.core.ui.title_page")
+local Meta = require("kovelia.domain.novelia_meta")
+TitlePage.setSources(Meta.sources, Meta.wenku)
 
 local port_file, pid_file = evidence .. "/novelia.port", evidence .. "/novelia.pid"
 local cover_dir = os.getenv("KOVELIA_COVER_DIR")
