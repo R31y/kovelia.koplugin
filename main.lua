@@ -3,7 +3,7 @@
 -- FileManager and ReaderUI plugin instances), lifecycle events forwarded to them, and the Dispatcher
 -- actions. The Application (databases, session, sync) is built on first open, not at start-up.
 -- One ReaderPort per process follows the open document; a ReaderController per reader instance binds
--- it. Screens arrive in Stage 5.
+-- it. The window router is shared too, but is only created when the user opens the plugin.
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local UIManager = require("ui/uimanager")
 local Config = require("kovelia.core.config")
@@ -80,7 +80,7 @@ local function purge_sidecar(path)
 end
 
 -- A process-wide bus: plugin instances come and go with documents, the worker should not.
-local shared_bus, shared_app, shared_port, active_controller
+local shared_bus, shared_app, shared_port, shared_screens, active_controller
 local process_suspended = false
 
 -- One device suspend/resume per process: a broadcast reaches every window (FileManager, ReaderUI, the
@@ -286,9 +286,15 @@ function Kovelia:addToMainMenu(items)
     end
 end
 
+function Kovelia:screens()
+    if not shared_screens then shared_screens = require("kovelia.ui.screens").new(Kovelia.app(), {host = self}) end
+    shared_screens.host = self
+    return shared_screens
+end
+
 function Kovelia:onKoveliaOpen()
     Kovelia.app():onOpened()
-    UIManager:show(require("ui/widget/infomessage"):new{text = Config.display_name .. " 正在重构，界面将在后续阶段提供。"})
+    self:screens():open()
     return true
 end
 

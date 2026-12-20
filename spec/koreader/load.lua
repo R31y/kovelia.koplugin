@@ -145,7 +145,8 @@ for _, name in ipairs(modules) do
 end
 
 for _, module in ipairs({"core.ui.tokens", "core.ui.kit", "core.ui.rows", "core.ui.shell", "core.ui.grid",
-    "core.ui.title_page", "core.ui.messages", "domain.novelia_meta", "services.history"}) do
+    "core.ui.title_page", "core.ui.messages", "domain.novelia_meta", "services.history",
+    "ui.screens", "ui.screens.shelf", "ui.screens.discover", "ui.screens.search"}) do
     assert(package.loaded["kovelia." .. module], "missing foundation module: " .. module)
 end
 
