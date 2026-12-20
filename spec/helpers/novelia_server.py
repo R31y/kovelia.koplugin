@@ -134,6 +134,8 @@ def outline(key, user):
     item = {"providerId": provider, "novelId": novel, "titleJp": w["title"] + "JP", "titleZh": w["title"],
             "attentions": [], "keywords": ["k"], "total": len(w["chapters"]), "jp": len(w["chapters"]), "baidu": 0,
             "youdao": 1, "gpt": 2, "sakura": len(w["chapters"]), "updateAt": 1700000000}
+    if state.get("ui_catalog"):
+        item.update(type="连载", updateAt=1700000100 + list(WEB).index(key))
     if user and key in user["fav_web"]:
         item["favored"] = user["fav_web"][key]
     return item
@@ -259,7 +261,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             c = json.loads(body or b"{}")
             op = c["op"]
             if op == "reset":
-                state.update(users=fresh_users(), tokens={}, refresh={}, faults=[], log=[], ttl=7200)
+                state.update(users=fresh_users(), tokens={}, refresh={}, faults=[], log=[], ttl=7200, ui_catalog=False)
+            elif op == "ui_catalog":
+                state["ui_catalog"] = True
             elif op == "clear_log":
                 state["log"] = []
             elif op in ("status", "drop", "delay"):
@@ -343,6 +347,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if provider == "kakuyomu":
                 return 200, {"items": [dict(outline("kakuyomu/300", None), total=0)], "pageNumber": 1}, None
             page = int(q.get("page", "1"))
+            if state.get("ui_catalog"):
+                items = [dict(outline("syosetu/n200", None), total=0, novelId="n%d" % i)
+                         for i in range((page - 1) * 10, page * 10)]
+                return 200, {"items": items, "pageNumber": 2}, None
             return 200, {"items": [dict(outline("syosetu/n200", None), total=0, extra="page %d" % page)],
                          "pageNumber": 3}, None
         if len(parts) >= 4 and parts[:2] == ["api", "novel"]:
@@ -373,7 +381,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 dto = chapter_dto(parts[5], "http://127.0.0.1:%d" % self.server.server_address[1])
                 return 200, {k: v for k, v in dto.items() if v is not None}, None
         if path == "/api/wenku":
-            return 200, {"items": [wenku_outline(n, user) for n in WENKU], "pageNumber": 1}, None
+            items = [wenku_outline(n, user) for n in WENKU]
+            if state.get("ui_catalog"):
+                items.extend({"id": "volume%d" % i, "title": "テスト%d" % i, "titleZh": "测试文库%d" % i}
+                             for i in range(2, 10))
+                for i, item in enumerate(items, 1):
+                    item["cover"] = "http://127.0.0.1:%d/img/i%d.png" % (self.server.server_port, i)
+                items = [item for item in items if q.get("query", "") in item["titleZh"]]
+            return 200, {"items": items, "pageNumber": 1 if items else 0}, None
         if len(parts) >= 3 and parts[:2] == ["api", "wenku"]:
             nid = parts[2]
             if len(parts) == 4 and parts[3] == "exist":
