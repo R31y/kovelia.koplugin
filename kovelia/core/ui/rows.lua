@@ -29,7 +29,11 @@ function Rows:invalidateRows()
 end
 function Rows:pageCount() return math.max(1, #(self.pages or {})) end
 local function row_cell(view, item, inner, content, height)
-    local cell = VerticalGroup:new{align="left", LeftContainer:new{dimen=Geom:new{w=inner, h=height}, content}, K.rule(inner)}
+    local size = content:getSize()
+    if size.w ~= inner or size.h ~= height then
+        content = LeftContainer:new{dimen=Geom:new{w=inner, h=height}, content}
+    end
+    local cell = VerticalGroup:new{align="left", content, K.rule(inner)}
     if not item.callback then return cell end
     return K.tap(cell, function() if not view.closed then item.callback() end end,
         item.hold_callback and function() if not view.closed then item.hold_callback() end end)
