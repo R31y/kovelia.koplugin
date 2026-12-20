@@ -268,20 +268,13 @@ local function epub_members(path)
     return out
 end
 
-local function check_sidecar(path)
-    local settings = require("docsettings")
-    assert(settings:hasSidecarFile(path), "committed sidecar exists")
-    assert(settings:open(path):readSetting("partial_md5_checksum") == require("util").partialMD5(path), "committed checksum")
-    assert(require("ui/widget/booklist").hasBookBeenOpened(path), "committed publication is not a new book")
-end
-
 local function native_sidecars(app)
     local util = require("util")
     local DocSettings = require("docsettings")
-    local function new_foreign(name)
-        local path = evidence .. "/" .. name .. "-" .. os.time() .. ".epub"
+    local function new_foreign(name, dir)
+        local path = (dir or evidence) .. "/" .. name .. "-" .. os.time() .. ".epub"
         assert(Epub.build{path = path, title = name, language = "zh-CN", source_url = "https://example.com/", book_id = name,
-            revision = "1", chapters = {{chapter_key = "1", title = name, xhtml = string.rep("<p>" .. name .. "正文。</p>", 40)}}})
+            revision = "1", chapters = {{chapter_key = "1", title = name, xhtml = string.rep("<p>" .. name .. "正文。</p>", 100)}}})
         return path
     end
     local function saved_md5(path) return DocSettings:open(path):readSetting("partial_md5_checksum") end
@@ -290,32 +283,63 @@ local function native_sidecars(app)
     os.execute("mkdir -p '" .. data_root .. "/arc6'")
     G_reader_settings:saveSetting("document_metadata_arc_folder", data_root .. "/arc6")
     G_reader_settings:saveSetting("document_metadata_arc_on_closing", true)
-    local function publish(name, staged_path)
+    local function publish(name, staged_path, account)
         local staged = staged_path or new_foreign(name)
         local bytes = slurp(staged)
-        return assert(app.library:commitPublication(app:account(), {book_key = "web:hameln:900", kind = "chapter",
-            family_key = "1", profile_key = "zh", title = name, chapters = {{chapter_id = "1", title = name}}, pinned = true},
+        return assert(app.library:commitPublication(account or app:account(), {book_key = "web:hameln:900", kind = "chapter",
+            family_key = staged_path and name or "1", profile_key = "zh", title = name, chapters = {{chapter_id = "1", title = name}}, pinned = true},
             staged, require("kovelia.core.infra.hash").sha256(bytes), #bytes))
     end
-    do
-        local fm = require("apps/filemanager/filemanager")
-        local BookList = require("ui/widget/booklist")
-        local location = G_reader_settings:readSetting("document_metadata_folder")
-        G_reader_settings:saveSetting("document_metadata_folder", "hash")
-        local function open(path, foreign)
-            reader_open(function() fm:openFile(path) end, "native hash " .. path, foreign)
-            assert(current_file() == path)
-            return ReaderUI.instance
+    local fm = require("apps/filemanager/filemanager")
+    local BookList = require("ui/widget/booklist")
+    local function open(path, foreign)
+        reader_open(function() fm:openFile(path) end, "native " .. path, foreign)
+        assert(current_file() == path)
+        return ReaderUI.instance
+    end
+    local function close()
+        ReaderUI.instance:onClose()
+        sleep(0.2)
+    end
+    local function open_owned(path, inactive)
+        local md5, arc = ReaderUI.md5_checksum, ReaderUI.arc_settings_data
+        local get, lookups = DocSettings.getSettingsArcFile, 0
+        DocSettings.getSettingsArcFile = function(digest, check, ...)
+            if check then lookups = lookups + 1 end
+            return get(digest, check, ...)
         end
-        local function close()
-            ReaderUI.instance:onClose()
-            sleep(0.2)
-        end
+        reader_open(function()
+            fm:openFile(path)
+            assert(lookups == 0, "X skips native archive lookup and recovery prompt: " .. path)
+            assert(not BookList.hasBookInfoCache(path) and not BookList.hasBookBeenOpened(path),
+                "opened override ends before deferred open without populating the cache")
+        end, "native X with external archive", inactive)
+        DocSettings.getSettingsArcFile = get
+        assert(lookups == 0 and current_file() == path)
+        assert(ReaderUI.md5_checksum == md5 and ReaderUI.arc_settings_data == arc, "X leaves class state intact")
+        return ReaderUI.instance
+    end
+    local function copy_of(path)
+        local copy = data_root .. "/same-as-w.epub"
+        assert(util.writeToFile(assert(slurp(path)), copy))
+        return copy
+    end
+    local function check_bookmark(ui, page, original)
+        assert(ui.document:getCurrentPage() == page and ui.annotation.annotations[1]
+            and ui.annotation.annotations[1].page == original.annotations[1].page, "restored page and bookmark: " .. ui.document.file)
+    end
+    local original_location = G_reader_settings:readSetting("document_metadata_folder")
+    local saved_pagemap = G_reader_settings:readSetting("pagemap_chars_per_synthetic_page")
+    G_reader_settings:saveSetting("pagemap_chars_per_synthetic_page", 1000)
+    local other = app:_openAccount("other")
+    for _, location in ipairs({"doc", "dir", "hash"}) do
+        G_reader_settings:saveSetting("document_metadata_folder", location)
+        ReaderUI.md5_checksum = nil
         do
-            local y = new_foreign("status-y")
+            local y = new_foreign("status-y-" .. location)
             require("apps/filemanager/filemanagerutil").saveSummary(y, {status = "reading"})
             assert(BookList.hasBookBeenOpened(y) and DocSettings:open(y).data.summary and not saved_md5(y))
-            local x = publish("status-x")
+            local x = publish("status-x-" .. location)
             local xm, ym = util.partialMD5(x.path), util.partialMD5(y)
             assert(xm ~= ym and not ReaderUI.md5_checksum)
             open(x.path)
@@ -329,10 +353,10 @@ local function native_sidecars(app)
             assert(saved_md5(y) == ym, "status-only Y records its own MD5 after X")
             assert(DocSettings.openSettingsFile(arc_of(y)).data.partial_md5_checksum == ym and slurp(arc) == kept,
                 "Y archived under its own MD5 without overwriting X archive")
-            print("PASS reader: review r11 native hash X then status-only Y")
+            assert(os.remove(arc))
         end
         do
-            local y = new_foreign("owned-y")
+            local y = new_foreign("owned-y-" .. location)
             local ui = open(y, true)
             ui.rolling:onGotoPage(2)
             ui.bookmark:toggleBookmark(2)
@@ -341,8 +365,10 @@ local function native_sidecars(app)
             local custom = DocSettings.openSettingsFile()
             custom.data = {doc_props = own.doc_props, custom_props = {title = "Y only"}}
             assert(custom:flushCustomMetadata(y))
-            local w = new_foreign("archived-w")
+            local w = new_foreign("archived-w-" .. location)
             ui = open(w, true)
+            local css, pages = ui.typeset.css, ui.document:getPageCount()
+            assert(ui.document.is_new and ui.document:hasPageMap() and ui.doc_settings.data.pagemap_chars_per_synthetic_page == 1000)
             ui.rolling:onGotoPage(3)
             ui.bookmark:toggleBookmark(3)
             close()
@@ -350,38 +376,158 @@ local function native_sidecars(app)
             assert(os.execute("touch -d '2 minutes ago' '" .. arc .. "'") == 0)
             DocSettings.saveSettingsArcFile(DocSettings:open(w), nil, true)
             local before, backup = assert(slurp(arc)), assert(slurp(arc .. ".old"))
-            assert(DocSettings.openSettingsFile(arc).data.annotations[1])
+            local original = DocSettings.openSettingsFile(arc).data
+            assert(original.annotations[1] and original.last_xpointer)
             DocSettings:open(w):purge()
+            BookList.resetBookInfoCache(w)
             assert(not DocSettings:hasSidecarFile(w))
-            local copy = data_root .. "/same-as-w.epub"
-            assert(util.writeToFile(slurp(w), copy))
-            local x = publish("archived-w", copy)
-            assert(arc_of(x.path) == arc)
-            local get, lookups = DocSettings.getSettingsArcFile, 0
-            DocSettings.getSettingsArcFile = function(md5, check, ...)
-                if check then lookups = lookups + 1 end
-                return get(md5, check, ...)
+            local function intact()
+                assert(slurp(arc) == before and slurp(arc .. ".old") == backup, "W archive and backup untouched")
             end
-            reader_open(function()
-                fm:openFile(x.path)
-                assert(lookups == 0, "hash X skips native archive lookup and recovery prompt")
-            end, "native hash X with external archive")
-            DocSettings.getSettingsArcFile = get
-            assert(lookups == 0 and current_file() == x.path and #ReaderUI.instance.annotation.annotations == 0)
-            close()
-            assert(slurp(arc) == before and slurp(arc .. ".old") == backup)
+            for _, first in ipairs({"A", "B"}) do
+                local family = "unread-" .. location .. first
+                local a = publish(family, copy_of(w))
+                local b = publish(family, copy_of(w), other)
+                assert(a.path ~= b.path and arc_of(a.path) == arc and arc_of(b.path) == arc)
+                assert(not DocSettings:hasSidecarFile(a.path) and not DocSettings:hasSidecarFile(b.path), "unread accounts have no sidecar")
+                local x = first == "A" and b or a
+                assert(app.library:_retire(first == "A" and app:account() or other, first == "A" and a or b))
+                BookList.resetBookInfoCache(x.path)
+                ui = open_owned(x.path, first == "A")
+                assert(ui.document.is_new and #ui.annotation.annotations == 0, "X is a new document")
+                assert(ui.document:hasPageMap() and ui.doc_settings.data.pagemap_chars_per_synthetic_page == 1000
+                    and ui.typeset.css == css and ui.document:getPageCount() == pages, "X matches W first-open pagination and style")
+                close()
+                intact()
+                -- A real hash sidecar is shared by KOReader; test recovery with no active copy.
+                DocSettings:open(x.path):purge()
+            end
             ui = open(y, true)
-            assert(ui.document:getCurrentPage() == 2 and ui.annotation.annotations[1].page == own.annotations[1].page)
+            check_bookmark(ui, 2, own)
             close()
             local saved = DocSettings:open(y).data
-            assert(saved.partial_md5_checksum == util.partialMD5(y) and saved.last_xpointer == own.last_xpointer
-                and saved.annotations[1].page == own.annotations[1].page, "Y keeps its own data after hash X")
+            assert(saved.partial_md5_checksum == util.partialMD5(y) and saved.last_xpointer == own.last_xpointer)
             assert(DocSettings.openSettingsFile(DocSettings:findCustomMetadataFile(y)).data.custom_props.title == "Y only")
-            assert(slurp(arc) == before and slurp(arc .. ".old") == backup)
-            print("PASS reader: review r11 native hash X leaves external archive, backup and Y intact")
+            intact()
+            publish("still-unread-" .. location, copy_of(w))
+            reader_open(function()
+                fm:openFile(w)
+                local dialog = UIManager:getTopmostVisibleWidget()
+                assert(dialog.ok_callback and not ReaderUI.instance, "external W still offers archive recovery")
+                dialog.ok_callback()
+                UIManager:close(dialog)
+            end, "W restores its own archive", true)
+            check_bookmark(ReaderUI.instance, 3, original)
+            close()
+            assert(saved_md5(w) == util.partialMD5(w) and DocSettings:open(w).data.last_xpointer == original.last_xpointer)
+            ReaderUI.arc_settings_data = nil
+            check_bookmark(open(w, true), 3, original)
+            close()
         end
-        G_reader_settings:saveSetting("document_metadata_folder", location)
+        do
+            local x = publish("exception-" .. location)
+            local ok, err = pcall(ReaderUI.showReader, ReaderUI, x.path, true)
+            assert(not ok and tostring(err):find("provider"), "invalid provider raises from showReader")
+            assert(not BookList.hasBookBeenOpened(x.path), "showReader error releases the owned path")
+            local w = new_foreign("after-error-" .. location)
+            local get, lookups = DocSettings.getSettingsArcFile, 0
+            DocSettings.getSettingsArcFile = function(md5, check, ...)
+                if check and md5 == util.partialMD5(w) then lookups = lookups + 1 end
+                return get(md5, check, ...)
+            end
+            open(w, true)
+            DocSettings.getSettingsArcFile = get
+            assert(lookups == 1, "external new book checks its archive after error")
+            close()
+        end
+        do
+            local title = "embedded-" .. location
+            local x = publish("catalog-" .. location, new_foreign(title))
+            local info = require("apps/filemanager/filemanagerbookinfo"):new{ui = fm}
+            local props = info:getDocProps(x.path)
+            info:show(x.path, props)
+            info:setCustomMetadata(x.path, props, "title", "Custom")
+            info.kvp_widget:onClose()
+            local ui = open(x.path)
+            assert(ui.doc_props.title == "Custom")
+            info = ui.bookinfo
+            info:onShowBookInfo()
+            info:showCustomDialog(x.path, ui.doc_props, "title")
+            local function shown(module)
+                local class = require(module)
+                for i = #UIManager._window_stack, 1, -1 do
+                    local widget = UIManager._window_stack[i].widget
+                    if getmetatable(widget) == class then return widget end
+                end
+                error("missing " .. module)
+            end
+            local dialog = shown("ui/widget/buttondialog")
+            dialog.buttons[1][2].callback()
+            local viewer = shown("ui/widget/textviewer")
+            assert(viewer.text == title, "View original shows the embedded EPUB title")
+            UIManager:close(viewer)
+            UIManager:close(dialog)
+            info:setCustomMetadata(x.path, ui.doc_props, "title")
+            assert(ui.doc_props.title == title, "reset restores the embedded EPUB title")
+            info.kvp_widget:onClose()
+            close()
+        end
+        if location ~= "hash" then
+            local x = publish("copy-" .. location)
+            local w = data_root .. "/copy-" .. location .. ".epub"
+            assert(util.writeToFile(slurp(x.path), w))
+            local arc = arc_of(w)
+            G_reader_settings:saveSetting("document_metadata_arc_on_deletion", true)
+            DocSettings.updateLocation(x.path, w, true)
+            DocSettings.updateLocation(w)
+            assert(os.remove(w))
+            G_reader_settings:delSetting("document_metadata_arc_on_deletion")
+            assert(not lfs.attributes(arc), "deleting an unread external copy creates no archive")
+            assert(#require("ui/widget/bookmetadataarchive").getBookList() > 0, "host archive list still readable")
+            local peer = new_foreign("existing-" .. location, data_root)
+            local ui = open(peer, true)
+            ui.rolling:onGotoPage(3)
+            ui.bookmark:toggleBookmark(3)
+            close()
+            local original = DocSettings:open(peer).data
+            local file, where = DocSettings:findSidecarFile(peer)
+            -- DocSettings breaks same-second mtime ties in favor of doc/dir, hiding a newer hash candidate.
+            assert(where == location and os.execute("touch -d '2 minutes ago' '" .. file .. "'") == 0)
+            G_reader_settings:saveSetting("document_metadata_folder", "hash")
+            publish("later-hash-" .. location, copy_of(peer))
+            BookList.resetBookInfoCache(peer)
+            for _ = 1, 2 do
+                check_bookmark(open(peer, true), 3, original)
+                close()
+                assert(DocSettings:open(peer).data.last_xpointer == original.last_xpointer)
+            end
+        else
+            local w = new_foreign("real-peer")
+            local x = publish("shared-first", copy_of(w))
+            local ui = open(w, true)
+            ui.rolling:onGotoPage(3)
+            ui.bookmark:toggleBookmark(3)
+            close()
+            local original = DocSettings:open(w).data
+            local home = G_reader_settings:readSetting("home_dir")
+            G_reader_settings:saveSetting("home_dir", data_root)
+            local defaults = require("luasettings"):open(DataStorage:getSettingsDir() .. "/directory_defaults.lua")
+            defaults:saveSetting(app:account().root .. "/files", {font_size = 23}):flush()
+            local control = publish("directory-control")
+            assert(open(control.path).doc_settings.data.font_size == 23, "new book applies directory defaults")
+            close()
+            ui = open(x.path)
+            assert(not ui.document.is_new, "X respects W's real shared properties")
+            check_bookmark(ui, 3, original)
+            close()
+            assert(os.remove(DataStorage:getSettingsDir() .. "/directory_defaults.lua"))
+            G_reader_settings:saveSetting("home_dir", home)
+        end
+        print("PASS reader: review r12 native archives, status, accounts, errors, metadata and shared state: " .. location)
     end
+    other:retire()
+    G_reader_settings:saveSetting("pagemap_chars_per_synthetic_page", saved_pagemap)
+    G_reader_settings:saveSetting("document_metadata_folder", original_location)
     local x = publish("published-x")
     local arc = arc_of(x.path)
     local x_body = "return {doc_props = {title = 'kept'}, metadata_arc = {}, annotations = {{text = 'x'}}}\n"
@@ -399,11 +545,11 @@ local function native_sidecars(app)
     reader_open(function()
         ReaderUI:showReader(x.path)
         assert(restores == 0, "no native archive lookup for a committed publication")
-        check_sidecar(x.path)
+        assert(not DocSettings:hasSidecarFile(x.path), "no sidecar before first reader initialization")
     end, "native X without restore prompt")
     DocSettings.getSettingsArcFile = get
     assert(restores == 0 and current_file() == x.path)
-    intact()
+    assert(ReaderUI.instance.doc_settings.data.partial_md5_checksum == util.partialMD5(x.path))
     ReaderUI.instance:onClose()
     sleep(0.2)
     intact()
@@ -429,10 +575,6 @@ local function native_sidecars(app)
             dialog.ok_callback()
             UIManager:close(dialog)
             assert(not lfs.attributes(arc_of(path)) and ReaderUI.arc_settings_data, "restore accepted")
-        end
-        local function close()
-            ReaderUI.instance:onClose()
-            sleep(0.2)
         end
         local function native() FileManager:openFile(x.path) end
         reader_open(native, "seed X")
@@ -507,14 +649,13 @@ local function sidecar_retirement(app)
     local Hash = require("kovelia.core.infra.hash")
     local store = app:account()
     local original_location = G_reader_settings:readSetting("document_metadata_folder")
-    local function commit(family, revision, unreadable, prefetch)
+    local function commit(family, revision, prefetch)
         local text = family .. " #" .. revision
         local path = data_root .. "/staged.txt"
         local f = assert(io.open(path, "wb")); f:write(text); f:close()
         local pub = assert(app.library:commitPublication(store, {book_key = "wenku:sidecar", kind = "wenku",
             family_key = family, profile_key = "zh", title = family, format = "txt", pinned = not prefetch, chapters = {}},
             path, Hash.sha256(text), #text))
-        if not unreadable then check_sidecar(pub.path) end
         return pub
     end
     local function epub(name, kind, account)
@@ -523,7 +664,7 @@ local function sidecar_retirement(app)
             revision = "1", chapters = {{chapter_key = "1", title = name, xhtml = string.rep("<p>" .. name .. "正文。</p>", 90)}}})
         local bytes = assert(require("util").readFromFile(path))
         return assert(app.library:commitPublication(account or store, {book_key = "web:hameln:901", kind = kind,
-            family_key = name, profile_key = "zh", title = name, author = "Writer", language = "zh-CN",
+            family_key = name, profile_key = "zh", title = name,
             chapters = {{chapter_id = "1", title = name}}},
             path, Hash.sha256(bytes), #bytes))
     end
@@ -569,9 +710,9 @@ local function sidecar_retirement(app)
                 peer = data_root .. "/" .. name .. ".epub"
                 assert(util.writeToFile(util.readFromFile(a.path), peer))
             end
+            save_position(peer, 3, true)
             local shared = assert(DocSettings:findSidecarFile(a.path))
             assert(a.path ~= peer and DocSettings:findSidecarFile(peer) == shared)
-            save_position(peer, 3, true)
             assert(DocSettings.openSettingsFile(shared).data.doc_path == peer)
             for _ = 1, mode == "mixed-backup" and 1 or 2 do
                 assert(os.execute("touch -d '2 minutes ago' '" .. shared .. "'") == 0)
@@ -585,9 +726,6 @@ local function sidecar_retirement(app)
                 "retiring last writer keeps shared hash position and backup: " .. mode)
             save_position(peer, nil, true)
         end
-        local unused = epub("unused-hash", "chapter")
-        local placeholder = assert(DocSettings:findSidecarFile(unused.path))
-        assert(app.library:_retire(store, unused) and not lfs.attributes(placeholder), "unused hash placeholder removed")
         other:retire()
         G_reader_settings:saveSetting("document_metadata_folder", original_location)
         print("PASS reader: review r11 shared hash positions survive last writer retirement")
@@ -596,6 +734,7 @@ local function sidecar_retirement(app)
         local dir = store.root .. "/files"
         for _, mode in ipairs({"annotation", "open", "broken", "plain", "recommit", "moved", "restore-moved", "unknown"}) do
             local x = epub("retry-" .. mode, "chapter")
+            require("apps/filemanager/filemanagerutil").saveSummary(x.path, {status = "reading"})
             local file = assert(DocSettings:findSidecarFile(x.path))
             assert(os.execute("chmod 555 '" .. dir .. "'") == 0)
             assert(app.library:_retire(store, x))
@@ -662,9 +801,6 @@ local function sidecar_retirement(app)
             ReaderUI.instance:onClose()
             sleep(0.2)
             local file = assert(DocSettings:findSidecarFile(x.path))
-            local settings = DocSettings:open(x.path)
-            settings:delSetting("partial_md5_checksum")
-            assert(settings:flush())
             local candidates = {old = file .. ".old", history = DocSettings:getHistoryPath(x.path) .. ".old",
                 legacy = DocSettings:getSidecarDir(x.path) .. "/" .. x.path:match("[^/]+$") .. ".lua",
                 kpdfview = x.path .. ".kpdfview.lua"}
@@ -674,26 +810,24 @@ local function sidecar_retirement(app)
             assert(os.rename(file, backup))
             local bytes = assert(util.readFromFile(backup))
             assert(os.execute("chmod 000 '" .. backup .. "'") == 0 and not io.open(backup, "r"))
-            assert(epub(name, "chapter").path == x.path)
-            assert(lfs.attributes(backup), "recommit must preserve unreadable " .. kind)
+            assert(K.isProtected(x.path), "unreadable candidate protected: " .. kind)
             assert(os.execute("chmod 600 '" .. backup .. "'") == 0)
-            assert(epub(name, "chapter").path == x.path)
-            assert(not lfs.attributes(file) and util.readFromFile(backup) == bytes, "only backup unchanged: " .. kind)
+            assert(K.isProtected(x.path) and not lfs.attributes(file) and util.readFromFile(backup) == bytes,
+                "only backup protected unchanged: " .. kind)
             reader_open(open, "recover " .. kind)
             assert(#ReaderUI.instance.annotation.annotations == 1, "recovered bookmark: " .. kind)
             ReaderUI.instance:onClose()
             sleep(0.2)
-            check_sidecar(x.path)
         end
         G_reader_settings:saveSetting("document_metadata_folder", original_location)
-        print("PASS reader: review r10 recommit preserves unreadable and sole backup candidates")
+        print("PASS reader: review r10 retirement protects unreadable and sole backup candidates")
     end
     do
         local budget = app.library.prefetch_budget
         app.library.prefetch_budget = 0
         for _, field in ipairs({"handmade_toc", "handmade_toc_paging", "handmade_toc_rolling", "handmade_flow_points",
                 "handmade_flow_points_paging", "handmade_flow_points_rolling", "book_style_tweak", "summary", "state"}) do
-            local x = commit(field, 1, false, true)
+            local x = commit(field, 1, true)
             local settings = DocSettings:open(x.path)
             if field == "state" then
                 settings:saveSetting("last_xpointer", "xp")
@@ -724,12 +858,8 @@ local function sidecar_retirement(app)
         print("PASS reader: review r10 handmade data, CSS and book reviews survive eviction and retirement")
     end
     do
-        local BookInfo = require("apps/filemanager/filemanagerbookinfo")
         local util = require("util")
-        local saved_pagemap = G_reader_settings:readSetting("pagemap_chars_per_synthetic_page")
         G_reader_settings:saveSetting("document_metadata_folder", "hash")
-        G_reader_settings:saveSetting("pagemap_chars_per_synthetic_page", 1000)
-        local ch = epub("hash-chapter", "chapter")
         local vol_path = data_root .. "/hash-vol.epub"
         assert(Epub.build{path = vol_path, title = "hash-volume", language = "zh-CN", source_url = "https://example.com/",
             book_id = "hash-volume", revision = "1", chapters = {
@@ -741,121 +871,32 @@ local function sidecar_retirement(app)
             family_key = "hash-volume", profile_key = "zh", title = "hash-volume",
             chapters = {{chapter_id = "1", title = "V1"}, {chapter_id = "2", title = "V2"}}},
             vol_path, Hash.sha256(vol_bytes), #vol_bytes))
-        local wk = commit("hash-wenku", 1, true)
-        local function check_hash_menu(expect_items)
-            local before_n = #UIManager._window_stack
-            local existing = {}
-            for _, entry in ipairs(UIManager._window_stack) do existing[entry.widget] = true end
-            BookInfo.showBooksWithHashBasedMetadata()
-            assert(#UIManager._window_stack == before_n + 1, "hash metadata viewer shown")
-            local viewer
-            for _, entry in ipairs(UIManager._window_stack) do
-                if not existing[entry.widget] then viewer = entry.widget end
-            end
-            for _, item in ipairs(expect_items) do
-                assert(viewer.text:find(item, 1, true), "hash metadata viewer lists " .. item)
-            end
-            UIManager:close(viewer)
-        end
-        check_hash_menu({ch.path, vol.path, wk.path})
-        local migrated = {}
-        for _, location in ipairs({"doc", "dir", "hash"}) do
-            G_reader_settings:saveSetting("document_metadata_folder", location)
-            local pub = location == "hash" and ch or epub("from-" .. location, "chapter")
-            check_sidecar(pub.path)
-            local file, where = DocSettings:findSidecarFile(pub.path)
-            local data = DocSettings.openSettingsFile(file).data
-            assert(where == location and data.kovelia_placeholder and data.doc_props.title == pub.title
-                and data.doc_props.authors == "Writer" and data.doc_props.language == "zh-CN", "placeholder in " .. location)
-            assert(not K.isProtected(pub.path))
-            if location ~= "hash" then
-                G_reader_settings:saveSetting("document_metadata_folder", "hash")
-                DocSettings.updateLocation(pub.path, pub.path)
-                assert(select(2, DocSettings:findSidecarFile(pub.path)) == "hash")
-                check_hash_menu({pub.path})
-                migrated[#migrated + 1] = pub
-            end
-        end
-        local legacy = epub("old-hash", "chapter")
-        local settings = DocSettings:open(legacy.path)
-        settings:delSetting("doc_props")
-        settings:delSetting("kovelia_placeholder")
-        assert(settings:flush())
-        assert(epub("old-hash", "chapter").path == legacy.path)
-        check_hash_menu({legacy.path})
-        assert(DocSettings:open(legacy.path).data.kovelia_placeholder)
-        local annotated = epub("annotated-hash", "chapter")
-        settings = DocSettings:open(annotated.path)
-        settings:delSetting("doc_props")
-        settings:delSetting("kovelia_placeholder")
-        settings:saveSetting("annotations", {{page = 2, text = "keep"}})
-        assert(settings:flush())
-        local custom = DocSettings.openSettingsFile()
-        custom.data = {custom_props = {title = "custom hash"}}
-        assert(custom:flushCustomMetadata(annotated.path))
-        assert(epub("annotated-hash", "chapter").path == annotated.path)
-        assert(DocSettings:open(annotated.path).data.annotations[1].text == "keep")
-        check_hash_menu({"custom hash", annotated.path})
-        local ext = data_root .. "/external-new-hash.epub"
-        assert(Epub.build{path = ext, title = "ext-new", language = "zh-CN", source_url = "https://example.com/",
-            book_id = "ext-new", revision = "1", chapters = {{chapter_key = "1", title = "ext-new",
-                xhtml = string.rep("<p>hash-chapter正文。</p>", 90)}}})
-        reader_open(function() ReaderUI:showReader(ext) end, "external new hash book", true)
-        local ext_ui = ReaderUI.instance
-        local ext_is_new = ext_ui.document.is_new
-        local ext_pagemap = ext_ui.doc_settings:readSetting("pagemap_chars_per_synthetic_page")
-        local ext_has_pagemap = ext_ui.document:hasPageMap()
-        local ext_css = ext_ui.typeset.css
-        local ext_pages = ext_ui.document:getPageCount()
-        assert(ext_is_new and ext_pagemap == 1000 and ext_has_pagemap, "external new book initializes synthetic pagemap")
-        ext_ui:onClose()
-        sleep(0.2)
-        reader_open(function() ReaderUI:showReader(ch.path) end, "first open hash chapter")
-        local ch_ui = ReaderUI.instance
-        assert(ch_ui.document.is_new == ext_is_new, "hash chapter first open keeps is_new")
-        assert(ch_ui.doc_settings:readSetting("pagemap_chars_per_synthetic_page") == ext_pagemap,
-            "hash chapter first open matches external synthetic pagemap")
-        assert(ch_ui.document:hasPageMap() == ext_has_pagemap and ch_ui.typeset.css == ext_css
-            and ch_ui.document:getPageCount() == ext_pages, "hash chapter pagination and stylesheet match external new book")
-        assert(ch_ui.doc_props.title == "hash-chapter", "hash chapter uses real doc_props")
-        ch_ui:onClose()
-        sleep(0.2)
-        for _, pub in ipairs({migrated[1], migrated[2], legacy, vol, wk}) do
+        local wk = commit("hash-wenku", 1)
+        for _, pub in ipairs({vol, wk}) do
+            assert(not DocSettings:hasSidecarFile(pub.path), "unread " .. pub.kind .. " has no sidecar")
             reader_open(function() ReaderUI:showReader(pub.path) end, "first open " .. pub.title)
-            local ui = ReaderUI.instance
-            assert(ui.document.is_new, "first open keeps is_new: " .. pub.title)
-            if pub.kind == "chapter" then
-                assert(ui.document:hasPageMap() and ui.typeset.css == ext_css
-                    and ui.doc_settings:readSetting("pagemap_chars_per_synthetic_page") == ext_pagemap)
-            end
+            assert(ReaderUI.instance.document.is_new, "first open keeps is_new: " .. pub.title)
             ReaderUI.instance:onClose()
             sleep(0.2)
+            assert(DocSettings:open(pub.path).data.doc_props, "real properties after close: " .. pub.title)
         end
-        for _, pub in ipairs({ch, migrated[1], migrated[2], legacy, vol, wk}) do
-            local data = DocSettings:open(pub.path).data
-            assert(data.doc_props and not data.kovelia_placeholder, "real properties after close: " .. pub.title)
-            if pub.kind == "chapter" then assert(data.doc_props.title == pub.title and data.doc_props.authors ~= "Writer") end
-        end
-        check_hash_menu({"hash-chapter", "hash-volume", ch.path, vol.path, wk.path})
-        for _, p in ipairs({ext, ch.path, vol.path, wk.path}) do DocSettings:open(p):purge() end
-        if saved_pagemap ~= nil then G_reader_settings:saveSetting("pagemap_chars_per_synthetic_page", saved_pagemap)
-        else G_reader_settings:delSetting("pagemap_chars_per_synthetic_page") end
         G_reader_settings:saveSetting("document_metadata_folder", original_location)
-        print("PASS reader: review r11 hash menu, migration, placeholders and first-open semantics")
     end
     for _, location in ipairs({"doc", "dir", "hash"}) do
         G_reader_settings:saveSetting("document_metadata_folder", location)
         for _, field in ipairs({"empty", "state", "annotations", "highlight", "bookmarks", "annotations_rolling", "backup", "broken"}) do
             local family = location .. field
             local x = commit(family, 1)
-            local file, where = DocSettings:findSidecarFile(x.path)
-            assert(where == location, "configured sidecar location")
+            assert(not DocSettings:hasSidecarFile(x.path), "unread publication has no sidecar: " .. location)
             local settings = DocSettings:open(x.path)
+            if field ~= "empty" then assert(settings:flush()) end
+            local file = DocSettings:getSidecarDir(x.path) .. "/" .. DocSettings.getSidecarFilename(x.path)
+
             if field == "broken" or field == "backup" then
                 local f = assert(io.open(field == "backup" and file .. ".old" or file, "wb"))
                 f:write(field == "backup" and "return {bookmarks={{page=2}}}" or "not valid Lua"); f:close()
                 if field == "broken" then
-                    assert(commit(family, 1, true).path == x.path, "unreadable sidecar does not block recommit")
+                    assert(commit(family, 1).path == x.path, "unreadable sidecar does not block recommit")
                     assert(require("util").readFromFile(file) == "not valid Lua", "damaged sidecar not overwritten")
                 end
             elseif field == "state" then
@@ -866,7 +907,6 @@ local function sidecar_retirement(app)
             elseif field ~= "empty" then
                 settings:saveSetting(field, {{text = "keep"}})
                 assert(settings:flush())
-                BookList.setBookInfoCacheProperty(x.path, "been_opened", false)
                 assert(commit(family, 1).path == x.path)
                 assert(DocSettings:open(x.path):readSetting(field)[1].text == "keep", "recommit preserves user data")
             end
@@ -876,7 +916,7 @@ local function sidecar_retirement(app)
             if field == "empty" or field == "state" then
                 assert(not old and not app.library:exists(x.path), "unannotated revision retired: " .. family)
                 if location == "hash" and field == "state" then
-                    assert(DocSettings.openSettingsFile(file).data.last_xpointer == "xp", "state overrides placeholder marker")
+                    assert(DocSettings.openSettingsFile(file).data.last_xpointer == "xp", "shared reading state survives retirement")
                 else
                     assert(not lfs.attributes(file) and not lfs.attributes(file .. ".old"), "sidecar removed: " .. family)
                     assert(not BookList.hasBookBeenOpened(x.path))
@@ -886,16 +926,6 @@ local function sidecar_retirement(app)
             end
         end
     end
-    G_reader_settings:saveSetting("document_metadata_folder", "dir")
-    local blocked = commit("blocked", 1)
-    local dir = DocSettings:getSidecarDir(blocked.path)
-    DocSettings:open(blocked.path):purge()
-    require("util").makePath(dir:match("^(.+)/"))
-    assert(io.open(dir, "wb")):close()
-    assert(commit("blocked", 1, true).path == blocked.path and not DocSettings:hasSidecarFile(blocked.path),
-        "sidecar write failure does not roll back a publication")
-    assert(os.remove(dir))
-    commit("blocked", 1)
     G_reader_settings:saveSetting("document_metadata_folder", original_location)
     print("PASS reader: review r9 sidecar retirement (doc, dir, hash, annotations, unreadable, recommit)")
 end
@@ -1135,14 +1165,6 @@ local scenario = function()
     end
     native_sidecars(app)
     sidecar_retirement(app)
-    do
-        local commit = app.library.commitPublication
-        app.library.commitPublication = function(lib, ...)
-            local pub, err = commit(lib, ...)
-            if pub then check_sidecar(pub.path) end
-            return pub, err
-        end
-    end
 
     -- E1 miss: nothing local; fetch, pack, open.
     local e1_miss = reader_open(function()
