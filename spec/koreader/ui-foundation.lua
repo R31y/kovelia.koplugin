@@ -160,12 +160,13 @@ do
         filters={{text="一般向", non_default=true}, {text="更新"}}, rows={
             {kind="web_book", provider_id="syosetu", title_zh="中文名", title_jp="原題", type="连载", total=30,
                 counts={sakura=30, gpt=5, youdao=0}, keywords={"冒险"}},
-            {kind="web_book", rank_index=2, title_jp="原題", total=0}}}
+            {kind="web_book", rank_index=2, title_zh="", title_jp="原題", total=0}}}
     UIManager:show(sources); paint()
     local web, rank = sources.pages[1][1].widget, sources.pages[1][2].widget
     assert(web:getSize().h >= K.px(44) and web.mark.text == "な" and #web.lines == 3 and #web.coverage == 3)
     assert(web.coverage:getSize().w == 3 * K.px(12) and web.coverage:getSize().h == K.px(12))
     assert(web.coverage[1].background == K.BLACK and web.coverage[2].background == K.SHADOW and web.coverage[3].background == K.WHITE)
+    assert(rank.lines[1][1].text == "原題" and K.bookTitle(sources.rows[2]) == Meta.workTitle(sources.rows[2]))
     assert(rank.mark.text == "2" and not rank.coverage and not rank.lines[3].text:find("话"))
     assert(sources.notice_widget.text == "离线 · 显示缓存内容")
     sources:close(); paint()

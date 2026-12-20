@@ -336,6 +336,7 @@ function ReaderPort:position(ui)
     local index = xp and self:_chapterIndex(ui, xp)
     local chapter = index and self.publication.chapters[index]
     return {pub_id = self.publication.pub_id, revision = self.publication.revision, kind = self.publication.kind,
+        volume_id = self.publication.kind == "wenku" and self.publication.family_key or nil,
         chapter_id = chapter and chapter.chapter_id or nil, spine_index = index, xpointer = xp}
 end
 

@@ -121,7 +121,14 @@ function Shell:_header(width)
     self._caption_width = title_width
     local left = HorizontalGroup:new{align="center"}
     if back then left[#left+1] = back end
-    left[#left+1] = titles
+    if self.edit_title then
+        self.title_button = K.tap(LeftContainer:new{dimen=Geom:new{w=title_width, h=hit}, titles},
+            function() if not self.closed then self.edit_title() end end)
+        left[#left+1] = self.title_button
+        focus[#focus+1] = self.title_button
+    else
+        left[#left+1] = titles
+    end
     -- A single chip row sits beside the title instead of on its own line.
     if self.inline_chips and self.chip_rows and self.chip_rows[1] then
         left[#left+1] = K.hspace(K.px(14))
@@ -146,13 +153,14 @@ function Shell:_filterBar(width)
     local margin, gap = K.px(T.MARGIN), K.px(T.SPACE.s)
     local inner = width - 2 * margin
     local h = K.px(T.HIT_MIN)
-    local line, focus = HorizontalGroup:new{align="center"}, {}
+    local left, right, focus = HorizontalGroup:new{align="center"}, HorizontalGroup:new{align="center"}, {}
     self.filter_buttons = {}
-    for n, item in ipairs(self.filters) do
-        if n > 1 then line[#line+1] = K.hspace(gap) end
+    for _, item in ipairs(self.filters) do
+        local line = item.right and right or left
+        if #line > 0 then line[#line+1] = K.hspace(gap) end
         local border = K.px(item.non_default and 3 or 1)
         local max_w = math.floor((inner - (#self.filters - 1) * gap) / #self.filters) - 2 * (border + K.px(10))
-        local label = K.text(item.text .. " ▾", {size=T.FONT.body, bold=true, width=max_w})
+        local label = K.text(item.text .. (item.action and "" or " ▾"), {size=T.FONT.body, bold=true, width=max_w})
         local frame = FrameContainer:new{padding=0, padding_left=K.px(10), padding_right=K.px(10), margin=0,
             bordersize=border, color=K.BLACK, radius=K.px(4),
             CenterContainer:new{dimen=Geom:new{w=math.max(K.px(24), label:getSize().w), h=h - 2 * border}, label}}
@@ -161,13 +169,13 @@ function Shell:_filterBar(width)
         if item.key then self.filter_buttons[item.key] = button end
         line[#line+1] = button; focus[#focus+1] = button
     end
-    self.filter_note_widget = K.text(self.filter_note or "", {size=T.FONT.meta, color=K.MUTED,
-        width=math.max(K.px(40), inner - line:getSize().w - gap)})
+    self.filter_note_widget = #right == 0 and K.text(self.filter_note or "", {size=T.FONT.meta, color=K.MUTED,
+        width=math.max(K.px(40), inner - left:getSize().w - gap)}) or nil
     self.layout[#self.layout+1] = focus
     return FrameContainer:new{padding=0, padding_left=margin, padding_bottom=K.px(T.SPACE.xs), margin=0, bordersize=0,
         OverlapGroup:new{dimen=Geom:new{w=inner, h=h}, allow_mirroring=false,
-            LeftContainer:new{dimen=Geom:new{w=inner, h=h}, line},
-            RightContainer:new{dimen=Geom:new{w=inner, h=h}, self.filter_note_widget}}}
+            LeftContainer:new{dimen=Geom:new{w=inner, h=h}, left},
+            RightContainer:new{dimen=Geom:new{w=inner, h=h}, #right > 0 and right or self.filter_note_widget}}}
 end
 function Shell:setFilterNote(text)
     self.filter_note = text
@@ -199,9 +207,11 @@ end
 -- nil removes the strip. Appearing or disappearing changes the header height: rebuild.
 function Shell:setNotice(notice)
     local had = self.notice ~= nil
+    local changed_action = had and notice and (self.notice.action ~= notice.action
+        or (not self.notice.callback) ~= (not notice.callback))
     self.notice = notice
     if self.closed or not self._viewport then return end
-    if had ~= (notice ~= nil) or (notice and not self.notice_widget) then return self:refresh() end
+    if changed_action or had ~= (notice ~= nil) or (notice and not self.notice_widget) then return self:refresh() end
     if not notice then return end
     self.notice_widget:setText(notice.text or "")
     UIManager:setDirty(self, "ui", Geom:new{x=0, y=0, w=self.width, h=self._top_h})
@@ -290,7 +300,6 @@ end
 function Shell:_chips(width)
     local margin, gap = K.px(T.MARGIN), K.px(6)
     if self.toolbar and #self.toolbar > 0 then return self:_toolbar(width) end
-    if self.filters then return self:_filterBar(width) end
     if self.inline_chips then return nil end
     local group = VerticalGroup:new{align="left"}
     for _, row in ipairs(self.chip_rows or {}) do
@@ -315,6 +324,10 @@ function Shell:_chips(width)
         for _, item in ipairs(row) do
             local chip = K.chip(item.text, item.active, item.callback and function()
                 if not self.closed then item.callback() end end, 14)
+            if item.key then
+                self.chip_buttons = self.chip_buttons or {}
+                self.chip_buttons[item.key] = chip
+            end
             local w = chip:getSize().w
             if used > 0 and used + w > width - 2 * margin then flush() end
             if used > 0 then line[#line+1] = K.hspace(gap); used = used + gap end
@@ -433,9 +446,10 @@ function Shell:_footer(width)
     local footer = self.footer
     if not footer then return nil end
     local margin = K.px(T.MARGIN)
-    local button = K.primaryButton{text=footer.text, width=width - 2 * margin, height=K.px(T.HIT_PRIMARY),
-        enabled=footer.enabled ~= false, show_parent=self,
-        callback=function() if not self.closed and self.footer and self.footer.callback then self.footer.callback() end end}
+    local function run() if not self.closed and self.footer and self.footer.callback then self.footer.callback() end end
+    local button = footer.secondary and self:_button(footer.text, width - 2 * margin, K.px(T.HIT_PRIMARY), run, footer)
+        or K.primaryButton{text=footer.text, width=width - 2 * margin, height=K.px(T.HIT_PRIMARY),
+            enabled=footer.enabled ~= false, show_parent=self, callback=run}
     self.footer_button = button
     self.nav_buttons = {button}
     return VerticalGroup:new{align="center", K.rule(width),
@@ -466,6 +480,7 @@ function Shell:rebuild()
     local top = VerticalGroup:new{align="left", self:_header(width)}
     local chips = self:_chips(width)
     if chips then top[#top+1] = chips end
+    if self.filters then top[#top+1] = self:_filterBar(width) end
     top[#top+1] = K.rule(width)
     self.notice_widget = nil
     if self.notice then top[#top+1] = self:_notice(width) end

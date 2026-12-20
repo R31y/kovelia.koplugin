@@ -20,7 +20,7 @@ local function book_id(book)
     return book.key or ((book.provider_id or book.kind or "") .. "\0" .. book.novel_id)
 end
 
-local function title(book) return book.title_zh or book.title or book.title_jp or "未命名作品" end
+local title = K.bookTitle
 local function ratio(book)
     return book.ratio or (book.ordinal and book.total and book.total > 0 and book.ordinal / book.total) or 0
 end
@@ -112,7 +112,7 @@ function Grid:_empty(width, height)
         K.vspace(K.px(26)),
     }
     if self.empty_action then
-        local action = Button:new{text=self.empty_action.text, width=K.px(210), height=K.px(46), radius=K.px(23),
+        local action = Button:new{text=self.empty_action.text, width=K.px(210), height=K.px(T.HIT_PRIMARY), radius=K.px(23),
             bordersize=K.px(2), text_font_size=17, show_parent=self,
             callback=function() if not self.closed then self.empty_action.callback() end end}
         group[#group+1] = action; self.layout[#self.layout+1] = {action}
@@ -305,6 +305,7 @@ function Grid:queueCovers()
         end
         -- A previous page's prefetch can finish between mounting the slots and this delayed call.
         self:refreshCovers(tiers)
+        if self.schedule_covers then return self.schedule_covers(self, images, tiers) end
         self.covers:schedule{id=self, books=images, priorities=tiers, depth=self.depth,
             alive=function() return not self.closed and page == self.page and books == self.books end,
             on_update=function(ids) self:refreshCovers(ids) end}

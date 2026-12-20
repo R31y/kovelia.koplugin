@@ -60,7 +60,7 @@ function Rows:_webBook(item, inner)
         CenterContainer:new{dimen=Geom:new{w=side - 2 * border, h=side - 2 * border}, mark}}
     local width = inner - side - gap
     local marks = coverage(book)
-    local title = K.text(book.title_zh or book.title or book.title_jp,
+    local title = K.text(K.bookTitle(book),
         {size=T.FONT.book_title, bold=true, width=width - (marks and marks:getSize().w + gap or 0)})
     local first = OverlapGroup:new{dimen=Geom:new{w=width, h=title:getSize().h}, allow_mirroring=false, title}
     if marks then first[2] = RightContainer:new{dimen=first.dimen:copy(), marks} end

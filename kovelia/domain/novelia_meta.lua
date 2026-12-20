@@ -28,7 +28,7 @@ Meta.filters = {
     },
     wenku = {
         level = {[0] = "全部", "轻小说", "轻文学", "文学", "非小说", "R18男性向", "R18女性向"},
-        defaults = {level = 0}, guest_note = "游客无法查看成人向作品",
+        defaults = {level = 0}, guest_max_level = 4, guest_note = "游客无法查看成人向作品",
     },
 }
 

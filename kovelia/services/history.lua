@@ -110,7 +110,13 @@ function History:followUpdates(opts, done)
     local app = self.app
     local store, e = app:account()
     if not store then return done(nil, e) end
-    local candidates = {}
+    local candidates, snapshot = {}, {}
+    -- The projection is only as fresh as the oldest folder or page it used.
+    local function observe(meta)
+        if not meta then return end
+        if meta.fetched_at then snapshot.fetched_at = math.min(snapshot.fetched_at or math.huge, meta.fetched_at) end
+        if meta.stale then snapshot.stale, snapshot.error = true, meta.error end
+    end
     local function add(item)
         if item.kind ~= "web" then return end
         item.ref = item.ref or ref_of(item)
@@ -135,19 +141,22 @@ function History:followUpdates(opts, done)
             end
         end
         table.sort(out, newest("updated_at"))
-        done(out, nil, {error = err, stale = err ~= nil})
+        if err then snapshot.error, snapshot.stale = err, true end
+        done(out, nil, snapshot)
     end
     self:readingList("local", opts, function(items, err)
         if not items then return done(nil, err) end
         for _, item in ipairs(items) do add(item) end
         if not app.session:isSignedIn() then return finish() end
-        app.catalog:folders(function(folders, fe)
+        app.catalog:folders(function(folders, fe, meta)
             if not folders then return finish(fe) end
+            observe(meta)
             local function fetch(i, page)
                 local folder = folders.web[i]
                 if not folder then return finish() end
-                app.catalog:favorites({kind = "web", folder_id = folder.id, sort = "update", page = page}, function(result, re)
+                app.catalog:favorites({kind = "web", folder_id = folder.id, sort = "update", page = page}, function(result, re, page_meta)
                     if not result then return finish(re) end
+                    observe(page_meta)
                     for _, item in ipairs(result.items) do add(item) end
                     if result.has_more then return fetch(i, page + 1) end
                     return fetch(i + 1, 0)

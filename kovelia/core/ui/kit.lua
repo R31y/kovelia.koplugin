@@ -25,6 +25,11 @@ local K = {
 function K.px(n) return Screen:scaleBySize(n) end
 function K.face(size, title) return Font:getFace(title and "tfont" or "cfont", math.max(T.FONT.min, size)) end
 
+function K.bookTitle(book)
+    return (book.title_zh ~= "" and book.title_zh) or (book.title_jp ~= "" and book.title_jp)
+        or (book.title ~= "" and book.title) or "未命名作品"
+end
+
 function K.text(value, o)
     o = o or {}
     return TextWidget:new{text=value or "", face=K.face(o.size or 16, o.title), bold=o.bold,
@@ -127,10 +132,13 @@ function K.progressBar(width, ratio, opts)
     return bar
 end
 
+local cover_loader
+function K.setCoverLoader(loader) cover_loader = loader end
+
 -- A fixed slot owns a fresh BB8, never a reference into the compressed LRU. Treat rasterized text
 -- as an icon for the host's software dither and night-mode paths. There is no title-page overlay.
 function K.cover(o)
-    local book, covers = o.book, o.covers
+    local book, covers = o.book, o.covers or cover_loader
     local key = covers and covers:coverKey(book.cover)
     local image = key and covers:image(key)
     local function widget(bb, real)
