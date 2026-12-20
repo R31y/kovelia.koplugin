@@ -341,6 +341,19 @@ function Covers:setEnabled(on)
     if not on then self._views, self._target = {}, nil; self:_disarm() end
 end
 
+function Covers:clear(variant)
+    local ok, e = self.store():clearCoverBlobs(variant)
+    if not ok then return nil, e end
+    for _, item in pairs(self._mem) do
+        if not variant or variant == item.variant then self:_forget(item.key, item.variant) end
+    end
+    if variant then self._known[variant] = nil else self._known = {} end
+    for _, map in ipairs({self._touched, self._corrupt}) do
+        for key, v in pairs(map) do if not variant or v == variant then map[key] = nil end end
+    end
+    return true
+end
+
 function Covers:inFlight() return self._in_flight end
 
 function Covers:stop()

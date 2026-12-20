@@ -1,0 +1,161 @@
+-- Shelf projections. Keep local checkpoints distinct from site timestamps and never infer reading
+-- from a host sidecar. The catalog owns all network requests and account-scoped page caching.
+local Errors = require("kovelia.core.domain.errors")
+local Identity = require("kovelia.domain.identity")
+local Meta = require("kovelia.domain.novelia_meta")
+local Toc = require("kovelia.domain.toc")
+
+local History = {}
+History.__index = History
+
+function History.new(app) return setmetatable({app = app}, History) end
+
+function History:markSeen(book_key, total)
+    local store, e = self.app:account()
+    if not store then return nil, e end
+    if type(total) ~= "number" or total < 0 or total % 1 ~= 0 then return nil, Errors.new("INVALID_REQUEST", "话数无效") end
+    return store:putSeen(book_key, total, self.app.clock())
+end
+
+function History:bookStatus(store, book_key)
+    local progress, e = store:getProgress(book_key)
+    if e then return nil, e end
+    local pubs, pe = store:listPublications(book_key, nil, {include_archived = true})
+    if not pubs then return nil, pe end
+    local status = {progress = progress, unread = not progress, has_progress = progress ~= nil,
+        archived_count = 0, downloaded = false, file_missing = false}
+    for _, pub in ipairs(pubs) do
+        if pub.archived then status.archived_count = status.archived_count + 1
+        elseif pub.pinned then status.downloaded = true end
+        if not self.app.library:exists(pub.path) then status.file_missing = true end
+    end
+    status.has_protected_archive = status.archived_count > 0
+    return status
+end
+
+local function ref_of(item) return Identity.book(item.kind, item.provider_id, item.novel_id) end
+
+local function newest(field)
+    return function(a, b)
+        local left, right = a[field] or 0, b[field] or 0
+        if left == right then return a.ref.key < b.ref.key end
+        return left > right
+    end
+end
+
+local function local_item(app, store, p, site)
+    local ref = ref_of(p)
+    local cached = app.catalog:cachedDetail(ref)
+    local d = cached and cached.detail or {}
+    local toc = cached and cached.toc or store:getTocState(ref.key)
+    local item = site or {kind = p.kind, provider_id = p.provider_id, novel_id = p.novel_id}
+    item.ref, item.progress, item.chapter_id = ref, p, p.chapter_id
+    item.title_zh, item.title_jp = item.title_zh or d.title_zh, item.title_jp or d.title_jp
+    item.title = (item.title_zh or item.title_jp) and Meta.workTitle(item) or p.title
+    item.cover, item.type = item.cover or d.cover, item.type or d.type
+    item.ordinal = toc and Toc.ordinalOf(toc, p.chapter_id)
+    item.last_read_at = math.max(p.updated_at, item.last_read_at or 0)
+    item.updated_at = item.updated_at or toc and toc.updated_at or d.sync_at
+    if not item.total and toc then
+        item.total = 0
+        for _, v in ipairs(toc.volumes) do item.total = item.total + #v.chapter_ids end
+    end
+    return item
+end
+
+-- done(items, error, meta); opts.page selects the site page, opts.limit bounds local history.
+function History:readingList(mode, opts, done)
+    opts = opts or {}
+    local app = self.app
+    local store, e = app:account()
+    if not store then return done(nil, e) end
+    if not app.session:isSignedIn() then mode = "local" end
+    local function merge(page, err, meta)
+        if store ~= app:account() then return done(nil, Errors.new("ACCOUNT_CHANGED", "账号已切换")) end
+        if err and (mode == "site" or err.code == "ACCOUNT_CHANGED") then return done(nil, err) end
+        local items, keys, seen = {}, {}, {}
+        local remote = page and page.items or {}
+        for i, item in ipairs(remote) do
+            item.ref = ref_of(item)
+            keys[i] = item.ref.key
+        end
+        local progress, pe = store:progressOfBooks(keys)
+        if not progress then return done(nil, pe) end
+        for _, item in ipairs(remote) do
+            local key = item.ref.key
+            if progress[key] then local_item(app, store, progress[key], item)
+            else item.site_only, item.title = true, Meta.workTitle(item) end
+            items[#items + 1], seen[key] = item, true
+        end
+        if mode ~= "site" then
+            local recent, re = store:listRecentProgress(opts.limit or -1)
+            if not recent then return done(nil, re) end
+            for _, p in ipairs(recent) do
+                if not seen[p.book_key] then items[#items + 1] = local_item(app, store, p) end
+            end
+        end
+        table.sort(items, newest("last_read_at"))
+        meta = meta or {}
+        meta.has_more, meta.error = page and page.has_more or false, err or meta.error
+        done(items, nil, meta)
+    end
+    if mode == "local" then return merge() end
+    app.catalog:history({page = opts.page or 0}, merge, opts)
+end
+
+-- All web folders contribute to the same list. Walk their pages sequentially; never issue a
+-- per-work detail request for a missing field. No prior visit means no known increase yet.
+function History:followUpdates(opts, done)
+    opts = opts or {}
+    local app = self.app
+    local store, e = app:account()
+    if not store then return done(nil, e) end
+    local candidates = {}
+    local function add(item)
+        if item.kind ~= "web" then return end
+        item.ref = item.ref or ref_of(item)
+        local old = candidates[item.ref.key]
+        if not old or (item.updated_at or 0) >= (old.updated_at or 0) then
+            if old then item.progress, item.ordinal = old.progress, old.ordinal end
+            item.title = item.title or Meta.workTitle(item)
+            candidates[item.ref.key] = item
+        end
+    end
+    local function finish(err)
+        if app:account() ~= store or err and err.code == "ACCOUNT_CHANGED" then
+            return done(nil, Errors.new("ACCOUNT_CHANGED", "账号已切换"))
+        end
+        local seen, se = store:listSeen()
+        if not seen then return done(nil, se) end
+        local out = {}
+        for key, item in pairs(candidates) do
+            if seen[key] and item.total and item.total > seen[key] then
+                item.new_k = item.total - seen[key]
+                out[#out + 1] = item
+            end
+        end
+        table.sort(out, newest("updated_at"))
+        done(out, nil, {error = err, stale = err ~= nil})
+    end
+    self:readingList("local", opts, function(items, err)
+        if not items then return done(nil, err) end
+        for _, item in ipairs(items) do add(item) end
+        if not app.session:isSignedIn() then return finish() end
+        app.catalog:folders(function(folders, fe)
+            if not folders then return finish(fe) end
+            local function fetch(i, page)
+                local folder = folders.web[i]
+                if not folder then return finish() end
+                app.catalog:favorites({kind = "web", folder_id = folder.id, sort = "update", page = page}, function(result, re)
+                    if not result then return finish(re) end
+                    for _, item in ipairs(result.items) do add(item) end
+                    if result.has_more then return fetch(i, page + 1) end
+                    return fetch(i + 1, 0)
+                end, opts)
+            end
+            fetch(1, 0)
+        end, opts)
+    end)
+end
+
+return History

@@ -12,6 +12,9 @@
 -- 1, 2, 4 ... minutes, at most 60); other 4xx fail for good. At most one one-shot timer exists, set to
 -- the earliest retry_wait; none when nothing waits. Wi-Fi is never turned on.
 local DataSource = require("kovelia.ports.data_source")
+local Identity = require("kovelia.domain.identity")
+local Meta = require("kovelia.domain.novelia_meta")
+local JsonFast = require("kovelia.core.infra.json_fast")
 local Catalog = require("kovelia.services.catalog")
 local Errors = require("kovelia.core.domain.errors")
 
@@ -366,6 +369,76 @@ end
 
 function Sync:stop()
     if self.timer then self.scheduler.cancel(self.timer); self.timer = nil end
+end
+
+function Sync:outboxView()
+    local store, e = self.account()
+    if not store then return nil, e end
+    local rows, re = store:listOutbox()
+    if not rows then return nil, re end
+    local conflicts, ce = store:listConflicts()
+    if not conflicts then return nil, ce end
+    local view = {pending = {}, conflicts = {}, failed = {}}
+    local by_key, keys = {}, {}
+    for _, row in ipairs(rows) do
+        if row.state == "conflict" then by_key[row.target] = row end
+    end
+    -- Observing a signed-in detail can flag a conflict even without an outgoing write.
+    for _, c in ipairs(conflicts) do
+        local row = by_key[c.book_key]
+        if not row then
+            row = {kind = "progress", target = c.book_key, state = "conflict"}
+            rows[#rows + 1] = row
+        end
+        row.conflict = c.conflict
+    end
+    for i, row in ipairs(rows) do keys[i] = row.target end
+    local progress, pe = store:progressOfBooks(keys)
+    if not progress then return nil, pe end
+    for _, row in ipairs(rows) do
+        local ref = Identity.fromKey(row.target)
+        local cached = ref and self.catalog:cachedDetail(ref)
+        local p = progress[row.target]
+        row.title = cached and Meta.workTitle(cached) or p and p.title or row.target
+        row.error = row.last_error and JsonFast.decode(row.last_error) or nil
+        local group = row.state == "conflict" and view.conflicts or row.state == "failed" and view.failed or view.pending
+        group[#group + 1] = row
+    end
+    return view
+end
+
+local function editable(self, kind, target)
+    if self.session:isTransitioning() then return nil, Errors.new("VERIFYING", "正在登录") end
+    local store, e = self.account()
+    if not store then return nil, e end
+    local row, re = store:getIntent(kind, target)
+    if not row then return nil, re or Errors.new("NOT_FOUND", "找不到同步记录") end
+    if row.account_key ~= self.session:accountKey() then return nil, Errors.new("ACCOUNT_CHANGED", "账号已切换") end
+    return store, row
+end
+
+function Sync:retryIntent(kind, target)
+    local store, row = editable(self, kind, target)
+    if not store then return nil, row end
+    if row.sent_intent or not (row.state == "failed" or row.state == "pending" or row.state == "retry_wait") then
+        return nil, Errors.new("INVALID_REQUEST", "此记录不能直接重试")
+    end
+    -- Keep the original id and any readback requirement after an ambiguous write.
+    local ok, e = store:settleIntent(kind, target, row.intent_id, {state = "pending"})
+    if not ok then return nil, e end
+    self:flush()
+    return true
+end
+
+function Sync:dropIntent(kind, target, intent_id)
+    local store, row = editable(self, kind, target)
+    if not store then return nil, row end
+    if intent_id ~= row.intent_id then return nil, Errors.new("NOT_FOUND", "同步记录已更新") end
+    local ok, e = store:dropIntent(kind, target, intent_id)
+    if not ok then return nil, e end
+    if kind == "progress" then self.on_decision(store.root, target) end
+    self:_armTimer()
+    return true
 end
 
 return Sync

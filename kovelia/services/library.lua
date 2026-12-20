@@ -386,7 +386,8 @@ end
 function Library:_retire(store, pub, kind, scope)
     self:_cancelRetire(store, pub.pub_id)
     local ok, e
-    if self.is_protected(pub.path) then
+    local protected = self.is_protected(pub.path)
+    if protected then
         ok, e = store:archivePublication(pub.pub_id)
     else
         ok, e = store:removePublication(pub.pub_id)
@@ -396,7 +397,59 @@ function Library:_retire(store, pub, kind, scope)
         self.retire_retry[#self.retire_retry + 1] = {account = acct_key(store), pub = pub,
             kind = kind or "revision", scope = scope}
     end
-    return ok, e
+    return ok, e, protected
+end
+
+function Library:removalPreview(store, book_key)
+    local pubs, e = store:listPublications(book_key)
+    if not pubs then return nil, e end
+    local view = {delete = {}, archive = {}, keep_sidecar = {}, total_bytes = 0, protected_count = 0}
+    for _, pub in ipairs(pubs) do
+        if pub.pinned then
+            view.total_bytes = view.total_bytes + pub.bytes
+            if self.is_protected(pub.path) then
+                view.archive[#view.archive + 1] = pub
+                view.keep_sidecar[#view.keep_sidecar + 1] = pub.path
+                view.protected_count = view.protected_count + 1
+            else
+                view.delete[#view.delete + 1] = pub
+            end
+        end
+    end
+    return view
+end
+
+function Library:removeBookDownloads(store, book_key)
+    local pubs, e = store:listPublications(book_key)
+    if not pubs then return nil, e end
+    local result = {deleted = 0, archived = 0}
+    for _, pub in ipairs(pubs) do
+        if pub.pinned then
+            -- Recheck protection at retirement, not at preview time. Never remove a checkpoint.
+            local ok, re, protected = self:_retire(store, pub)
+            if not ok then return nil, re end
+            local field = protected and "archived" or "deleted"
+            result[field] = result[field] + 1
+        end
+    end
+    if not self:collectFragments(store) then return nil, Errors.new("STORAGE_WRITE", "无法回收章节片段") end
+    return result
+end
+
+function Library:clearPrefetch(store)
+    local pubs, e = store:prefetchPublications()
+    if not pubs then return nil, e end
+    local deleted = 0
+    for _, pub in ipairs(pubs) do
+        if not pub.archived and not self.is_protected(pub.path) then
+            local ok, re = store:removePublication(pub.pub_id)
+            if not ok then return nil, re end
+            self:_unlink(store, pub.path, pub)
+            deleted = deleted + 1
+        end
+    end
+    if not self:collectFragments(store) then return nil, Errors.new("STORAGE_WRITE", "无法回收章节片段") end
+    return deleted
 end
 
 -- The prefetch budget's view of the account, from one read of publications and fragments: the total of

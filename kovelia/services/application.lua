@@ -11,6 +11,8 @@ local AccountDB = require("kovelia.services.storage.account_db")
 local Session = require("kovelia.services.session")
 local Catalog = require("kovelia.services.catalog")
 local Sync = require("kovelia.services.sync")
+local History = require("kovelia.services.history")
+local Meta = require("kovelia.domain.novelia_meta")
 local Search = require("kovelia.services.search")
 local Library = require("kovelia.services.library")
 local Reading = require("kovelia.services.reading")
@@ -34,7 +36,7 @@ Application.START_DELAY = 2
 function Application.new(opts)
     assert(type(opts.data_dir) == "string" and #opts.data_dir > 0, "Application needs a data directory")
     DataSource.validate(opts.source)
-    local self = setmetatable({data_dir = opts.data_dir, source = opts.source, bus = opts.bus,
+    local self = setmetatable({data_dir = opts.data_dir, source = opts.source, bus = opts.bus, is_offline = opts.is_offline,
         clock = opts.clock or os.time, started_at = os.time(), mirror = opts.language_mirror, recovered = {}}, Application)
     local secrets_dir = self.data_dir .. "/session"
     self.secrets = Store.new{root = secrets_dir}
@@ -55,6 +57,7 @@ function Application.new(opts)
         on_decision = function(root, book_key)
             for _, fn in ipairs(self.decision_listeners) do fn(root, book_key) end
         end}
+    self.history = History.new(self)
     self.search = Search.new{catalog = self.catalog, account = current}
     -- Fragments running operations still need: chapters being opened or packed alone, and every
     -- chapter of a queued or running download under its fixed profile.
@@ -72,7 +75,8 @@ function Application.new(opts)
         return set
     end}
     self.reading = Reading.new{bus = self.bus, library = self.library, account = current, session = self.session,
-        screen = opts.screen, settings = function() return self:languageSettings() end}
+        screen = opts.screen, settings = function() return self:languageSettings() end,
+        prefetch_count = function() return self:uiPref("prefetch_count") end}
     local scheduler = opts.scheduler or {}
     self.download_listeners = {}
     self.download = Download.new{reading = self.reading, library = self.library, bus = self.bus, mem_mib = opts.mem_mib,
@@ -237,6 +241,107 @@ end
 -- The AccountDB store of the current account, or nil (with the error) when it cannot be opened.
 function Application:account()
     return self.current, self.account_error
+end
+
+function Application:isOffline()
+    return self.is_offline and self.is_offline() or self.bus:isNetworkDown()
+end
+
+function Application:capabilities()
+    local copy = {}
+    for k, v in pairs(self.source:capabilities()) do copy[k] = type(v) == "table" and {unpack(v)} or v end
+    return copy
+end
+
+function Application:canWrite(cap)
+    return self.session:isSignedIn() and not self.session:isExpired() and not self.session:isTransitioning()
+        and DataSource.canWrite(self.source, cap)
+end
+
+local function valid_filters(value)
+    if type(value) ~= "table" then return false end
+    for kind, filters in pairs(value) do
+        local allowed = Meta.filters[kind]
+        if not allowed or type(filters) ~= "table" then return false end
+        for k, v in pairs(filters) do
+            if k == "providers" and kind == "web" then
+                if type(v) ~= "table" then return false end
+                for i, id in pairs(v) do
+                    if type(i) ~= "number" or i < 1 or i > #v or i % 1 ~= 0 or not Meta.sources[id] then return false end
+                end
+            elseif allowed.defaults[k] == nil or not allowed[k][v] then return false end
+        end
+    end
+    return true
+end
+
+local validators = {
+    prefetch_count = function(n) return n == 0 or n == 1 or n == 2 end,
+    grid_density = function(d) return d == "compact" or d == "standard" or d == "comfortable" end,
+    search_filters = valid_filters,
+}
+
+function Application:uiPref(key)
+    if not validators[key] then return nil, Errors.new("INVALID_REQUEST", "未知界面设置") end
+    local value, e = self.global:getPref(key)
+    if e then return nil, e end
+    if validators[key](value) then return value end
+    if key == "prefetch_count" then return 1 end
+    if key == "grid_density" then return "standard" end
+    return {}
+end
+
+function Application:setUiPref(key, value)
+    if not validators[key] or not validators[key](value) then return nil, Errors.new("INVALID_REQUEST", "界面设置无效") end
+    return self.global:setPref(key, value)
+end
+
+function Application:storageUsage()
+    local store, e = self:account()
+    if not store then return nil, e end
+    local usage, se = store:storageSummary()
+    if not usage then return nil, se end
+    local covers, ce = self.global:coverStats()
+    if not covers then return nil, ce end
+    local cache, pe = store:cacheStats()
+    if not cache then return nil, pe end
+    usage.grid_bytes, usage.title_bytes = covers.grid and covers.grid.bytes or 0, covers.title and covers.title.bytes or 0
+    usage.cover_bytes, usage.page_cache_bytes = usage.grid_bytes + usage.title_bytes, cache.bytes
+    return usage
+end
+
+function Application:clearStorage(kind)
+    if kind == "covers" then return self.covers:clear() end
+    if self.session:isTransitioning() then return nil, Errors.new("VERIFYING", "正在登录") end
+    local store, e = self:account()
+    if not store then return nil, e end
+    if kind == "page_cache" then return store:clearCache() end
+    if kind == "prefetch" then return self.library:clearPrefetch(store) end
+    if kind ~= "downloads" then return nil, Errors.new("INVALID_REQUEST", "未知清理项目") end
+    local usage, se = store:storageSummary()
+    if not usage then return nil, se end
+    local totals = {deleted = 0, archived = 0}
+    for key, book in pairs(usage.by_book) do
+        if book.pinned_count > 0 then
+            local result, re = self.library:removeBookDownloads(store, key)
+            if not result then return nil, re end
+            totals.deleted, totals.archived = totals.deleted + result.deleted, totals.archived + result.archived
+        end
+    end
+    return totals
+end
+
+-- A detached snapshot: no session secrets or references to mutable service state.
+function Application:diagnostics()
+    local bus, session = self.bus, self.session
+    local src = debug.getinfo(1, "S").source
+    local root = src:match("^@(.+)/kovelia/services/application%.lua$") or "."
+    local stats = self.covers.stats
+    return {version = dofile(root .. "/_meta.lua").version, data_dir = self.data_dir, account = self.current_key,
+        signed_in = session:isSignedIn(), expired = session:isExpired(), transitioning = session:isTransitioning(),
+        username = session:username(), capabilities = self:capabilities(), offline = self:isOffline(), paused = bus:isPaused(),
+        covers = {decodes = stats.decodes, disk_reads = stats.disk_reads, fetched = stats.fetched, in_flight = self.covers:inFlight()},
+        bus = {running = bus:isRunning(), in_flight = bus:inFlightCount(), epoch = bus:epoch(), timer = bus:hasActiveTimer()}}
 end
 
 function Application:languageSettings()

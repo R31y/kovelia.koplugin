@@ -406,6 +406,66 @@ function Download:_run(run, book)
     next_chapter()
 end
 
+function Download:viewJobs()
+    local ctx, e = self.reading:context()
+    if not ctx then return nil, e end
+    local jobs, je = ctx.store:listJobs()
+    if not jobs then return nil, je end
+    for _, job in ipairs(jobs) do
+        job.retry_at = job.progress.retry_at
+        job.display_state = job.state
+        if not FINISHED[job.state] then
+            if self.bus and self.bus:isNetworkDown() then job.display_state = "offline_paused"
+            elseif self.halted or self.paused or self.bus and self.bus:isPaused() then job.display_state = "paused"
+            elseif retry_at(job) > self.clock() then job.display_state = "retry_wait" end
+        end
+    end
+    return jobs
+end
+
+-- Supply opts.account from the displayed row: job ids are deterministic across accounts.
+function Download:removeJob(job_id, opts)
+    opts = opts or {}
+    local ctx, e = self.reading:context()
+    if not ctx then return nil, e end
+    local job, je = ctx.store:getJob(job_id)
+    if not job then return nil, je or Errors.new("NOT_FOUND", "找不到该下载任务") end
+    if job.account ~= ctx.store:accountKey() or opts.account and opts.account ~= job.account then
+        return nil, Errors.new("ACCOUNT_CHANGED", "账号已切换")
+    end
+    local ok, de = ctx.store:deleteJob(job_id)
+    if not ok then return nil, de end
+    if self.running and self.running.job.job_id == job_id then self:_release(self.running) end
+    self:_disarm()
+    local result, err = true, nil
+    if opts.remove_files then result, err = self.library:removeBookDownloads(ctx.store, job.book_key) end
+    self:pump()
+    return result, err
+end
+
+-- A pre-download estimate. Unknown sizes may split a planned volume further when packing.
+function Download:planSummary(book, chapter_ids, profile)
+    local ctx, e = self.reading:context()
+    if not ctx then return nil, e end
+    local pubs, pe = ctx.store:listPublications(book.ref.key, profile.key)
+    if not pubs then return nil, pe end
+    local stats, se = ctx.store:fragmentStats(book.ref.key, profile.key)
+    if not stats then return nil, se end
+    local downloaded, items = {}, {}
+    for _, pub in ipairs(pubs) do
+        if pub.pinned then for _, c in ipairs(pub.chapters) do downloaded[c.chapter_id] = true end end
+    end
+    for _, id in ipairs(chapter_ids) do
+        if not downloaded[id] then
+            local f = stats[id] or {}
+            items[#items + 1] = {entry = id, xhtml_bytes = f.bytes, assets = f.assets}
+        end
+    end
+    local slices = Packaging.slice(items, self.limits)
+    return {selected = #chapter_ids, skipped_downloaded = #chapter_ids - #items, to_download = #items,
+        slices = slices, packaging_desc = #items == 0 and "已全部下载" or string.format("预计合并为 %d 册 EPUB", #slices)}
+end
+
 -- Suspend: nothing runs and no timer stays armed; retry times stay with the jobs (resume decides anew).
 function Download:pause()
     self.paused = true

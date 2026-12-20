@@ -7,6 +7,8 @@
 -- result that arrives after a sign-in, sign-out or account switch is dropped, never written into the
 -- account that is current then. While a sign-in is being verified no operation starts.
 local Identity = require("kovelia.domain.identity")
+local Meta = require("kovelia.domain.novelia_meta")
+local Toc = require("kovelia.domain.toc")
 local Language = require("kovelia.domain.language")
 local Publication = require("kovelia.domain.publication")
 local Errors = require("kovelia.core.domain.errors")
@@ -23,7 +25,7 @@ local function changed() return Errors.new("ACCOUNT_CHANGED", "账号已切换�
 -- settings), screen {w, h}
 function Reading.new(opts)
     return setmetatable({bus = opts.bus, library = opts.library, account = opts.account, session = opts.session,
-        settings = opts.settings, screen = opts.screen or {w = 1264, h = 1680}, inflight = {}, manifest_seq = 0, pack_pins = {}}, Reading)
+        settings = opts.settings, prefetch_count = opts.prefetch_count, screen = opts.screen or {w = 1264, h = 1680}, inflight = {}, manifest_seq = 0, pack_pins = {}}, Reading)
 end
 
 -- The account an operation belongs to, or nil and why none can start now.
@@ -77,10 +79,7 @@ function Reading.originalProfile(kind)
     return Language.original(kind or "web")
 end
 
-local function title_of(book)
-    local d = book.detail
-    return d.title_zh or (d.title_jp ~= "" and d.title_jp) or "未命名作品"
-end
+local title_of = Meta.workTitle
 
 local function author_of(book)
     local names = {}
@@ -268,11 +267,69 @@ function Reading.neighbor(book, chapter_id, step)
 end
 
 function Reading:prefetchNext(book, chapter_id, done)
-    local next_id = Reading.neighbor(book, chapter_id, 1)
-    if not next_id then return done and done(nil) end
-    self:openChapter(book, next_id, {prefetch = true}, function(pub, err)
-        if done then done(pub, err) end
-    end)
+    local count = self.prefetch_count and self.prefetch_count() or 1
+    if count == 0 then return done and done(nil) end
+    local ctx, e = self:context()
+    if not ctx then return done and done(nil, e) end
+    local profile, pe = self:profile(book)
+    if not profile then return done and done(nil, pe) end
+    local function step(pub, err)
+        if not self:valid(ctx) then return done and done(nil, changed()) end
+        local next_id = count > 0 and Reading.neighbor(book, chapter_id, 1)
+        if not next_id or err then return done and done(pub, err) end
+        count, chapter_id = count - 1, next_id
+        self:openChapter(book, next_id, {prefetch = true, profile = profile}, step)
+    end
+    step()
+end
+
+-- A complete fragment can be packed offline; only pinned publications count as manual downloads.
+-- Project the entire catalog from three bulk queries, without opening any chapter files.
+function Reading:offlineSummary(store, book, profile)
+    local key = book.ref.key
+    local fragments, e = store:fragmentStats(key, profile.key)
+    if not fragments then return nil, e end
+    local pubs, pe = store:listPublications(key, profile.key)
+    if not pubs then return nil, pe end
+    local translators, te = store:fragmentTranslators(key)
+    if not translators then return nil, te end
+    local available, downloaded = {}, {}
+    for _, pub in ipairs(pubs) do
+        for _, c in ipairs(pub.chapters) do
+            available[c.chapter_id] = true
+            if pub.pinned then downloaded[c.chapter_id] = true end
+        end
+    end
+    local readable, contiguous = 0, 0
+    for i, c in ipairs(book.toc.chapters) do
+        if available[c.id] or fragments[c.id] then
+            readable = readable + 1
+            if contiguous == i - 1 then contiguous = i end
+        end
+    end
+    return {readable = readable, total = #book.toc.chapters, contiguous_to = contiguous,
+        downloaded_set = downloaded, translators_by_chapter = translators}
+end
+
+-- next_n includes the current chapter; unread starts after the last checkpoint.
+function Reading:chapterSelection(store, book, profile, kind, opts)
+    opts = opts or {}
+    local summary, e = self:offlineSummary(store, book, profile)
+    if not summary then return nil, e end
+    local toc, ids = book.toc, {}
+    if kind == "volume" then
+        ids = Toc.volumeChapters(toc, opts.volume_key)
+    elseif kind == "next_n" or kind == "unread" then
+        local progress, pe = store:getProgress(book.ref.key)
+        if pe then return nil, pe end
+        local ordinal = Toc.ordinalOf(toc, opts.chapter_id or progress and progress.chapter_id)
+        local first = kind == "unread" and ((ordinal or 0) + 1) or (ordinal or 1)
+        local last = kind == "unread" and #toc.chapters or first + (opts.n or 20) - 1
+        for i = first, math.min(last, #toc.chapters) do ids[#ids + 1] = toc.chapters[i].id end
+    else
+        return nil, Errors.new("INVALID_REQUEST", "下载范围无效")
+    end
+    return ids, summary.downloaded_set
 end
 
 -- done(pub, err). A wenku volume for the effective profile of that volume, downloaded and verified once.

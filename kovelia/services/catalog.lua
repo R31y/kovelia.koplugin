@@ -4,6 +4,7 @@
 -- answer without a request. Web details are normalized into chapters and stable volume groups with
 -- the persisted grouping state of the work (domain/toc.lua).
 local Identity = require("kovelia.domain.identity")
+local Meta = require("kovelia.domain.novelia_meta")
 local Toc = require("kovelia.domain.toc")
 local Errors = require("kovelia.core.domain.errors")
 
@@ -52,7 +53,7 @@ function Catalog:_fetch(spec, done)
     local cached = store and store:getCache(key)
     local now = self.clock()
     local max_age = spec.max_age
-    if cached and max_age and now - (cached.fetched_at or 0) <= max_age then
+    if cached and (spec.cache_only or max_age and now - (cached.fetched_at or 0) <= max_age) then
         return done(cached.value, nil, {cached = true, fetched_at = cached.fetched_at})
     end
     if spec.cache_only then return done(nil, Errors.new("NOT_CACHED", "本机没有缓存")) end
@@ -79,30 +80,30 @@ local function list_call(self, port, method, params)
 end
 
 function Catalog:webList(params, done, opts)
-    self:_fetch({endpoint = "web_list", params = params, kind = "list", max_age = opts and opts.max_age,
+    self:_fetch({endpoint = "web_list", params = params, kind = "list", max_age = opts and opts.max_age, cache_only = opts and opts.cache_only,
         call = list_call(self, "catalog", "webList", params)}, done)
 end
 
 function Catalog:wenkuList(params, done, opts)
-    self:_fetch({endpoint = "wenku_list", params = params, kind = "list", max_age = opts and opts.max_age,
+    self:_fetch({endpoint = "wenku_list", params = params, kind = "list", max_age = opts and opts.max_age, cache_only = opts and opts.cache_only,
         call = list_call(self, "catalog", "wenkuList", params)}, done)
 end
 
 function Catalog:rank(params, done, opts)
-    self:_fetch({endpoint = "rank", params = params, kind = "rank", max_age = opts and opts.max_age,
+    self:_fetch({endpoint = "rank", params = params, kind = "rank", max_age = opts and opts.max_age, cache_only = opts and opts.cache_only,
         call = list_call(self, "catalog", "rank", params)}, done)
 end
 
 function Catalog:folders(done, opts)
     if not self.session:isSignedIn() then return done(nil, Errors.new("AUTH_REQUIRED", "请先登录")) end
-    self:_fetch({endpoint = "folders", params = {}, kind = "folders", max_age = opts and opts.max_age,
+    self:_fetch({endpoint = "folders", params = {}, kind = "folders", max_age = opts and opts.max_age, cache_only = opts and opts.cache_only,
         call = list_call(self, "favorites", "folders", {})}, done)
 end
 
 -- params: {kind = web|wenku, folder_id, page, sort, ...}
 function Catalog:favorites(params, done, opts)
     if not self.session:isSignedIn() then return done(nil, Errors.new("AUTH_REQUIRED", "请先登录")) end
-    self:_fetch({endpoint = "favorites", params = params, kind = "favorites", max_age = opts and opts.max_age,
+    self:_fetch({endpoint = "favorites", params = params, kind = "favorites", max_age = opts and opts.max_age, cache_only = opts and opts.cache_only,
         call = list_call(self, "favorites", "list", params)}, done)
 end
 
@@ -113,7 +114,9 @@ function Catalog:history(params, done, opts)
 end
 
 function Catalog:comments(params, done, opts)
-    self:_fetch({endpoint = "comments", params = params, kind = "comments", max_age = opts and opts.max_age,
+    params = {kind = params.kind, provider_id = params.provider_id, novel_id = params.novel_id,
+        page = params.page or 0, root_id = params.root_id}
+    self:_fetch({endpoint = "comments", params = params, kind = "comments", max_age = opts and opts.max_age, cache_only = opts and opts.cache_only,
         call = list_call(self, "comments", "list", params)}, done)
 end
 
@@ -173,5 +176,34 @@ function Catalog:freshDetail(ref, done)
     if ref.kind == "web" then return self:webDetail(params, done) end
     return self:wenkuDetail(params, done)
 end
+
+-- Display-only lookups must never save a new grouping state or observe a sync conflict.
+function Catalog:cachedDetail(ref)
+    local store = self.account()
+    if not store then return nil end
+    local params = {provider_id = ref.provider_id, novel_id = ref.novel_id}
+    local cache = store:getCache(Catalog.cacheKey(ref.kind .. "_detail", params))
+    if not cache then return nil end
+    local d = cache.value
+    local toc = ref.kind == "web" and Toc.normalize(d.toc, store:getTocState(ref.key)) or nil
+    return {ref = ref, detail = d, toc = toc, volumes_count = d.volumes and #d.volumes, favored = d.favored}
+end
+
+function Catalog:commentCount(ref)
+    local store = self.account()
+    local cache = store and store:getCache(Catalog.cacheKey("comments", {kind = ref.kind, provider_id = ref.provider_id,
+        novel_id = ref.novel_id, page = 0}))
+    return cache and cache.value.total
+end
+
+function Catalog:folderName(kind, folder_id)
+    local store = self.account()
+    local cache = store and store:getCache(Catalog.cacheKey("folders", {}))
+    for _, folder in ipairs(cache and cache.value[kind] or {}) do
+        if folder.id == folder_id then return folder.title end
+    end
+end
+
+function Catalog:rankSources() return Meta.ranks end
 
 return Catalog
