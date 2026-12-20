@@ -12,26 +12,60 @@
 require("setupkoenv")
 local source = assert(os.getenv("KOVELIA_SOURCE_DIR"))
 local evidence = assert(os.getenv("KOVELIA_EVIDENCE_DIR"))
+local lfs = require("libs/libkoreader-lfs")
 local root_case = os.getenv("KOVELIA_READER_ROOT")
 local result_file = not root_case and os.getenv("KOVELIA_RESULT_FILE")
 if not root_case then
+    local function link_resources(runtime, dest)
+        assert(lfs.mkdir(dest))
+        assert(lfs.mkdir(dest .. "/data"))
+        -- DataStorage creates writable data/dict and data/tessdata alongside bundled styles.
+        for _, item in ipairs({"luajit", "libs", "common", "frontend", "plugins", "resources", "fonts", "ffi", "jit", "l10n",
+            "datastorage.lua", "defaults.lua", "setupkoenv.lua", "git-rev", "data/epub.css", "data/cr3.css", "data/cr3.ini", "data/hyph"}) do
+            assert(lfs.link(runtime .. "/" .. item, dest .. "/" .. item, true))
+        end
+    end
+    local function dot_runtime(tmp)
+        local runtime = tmp .. "/runtime"
+        link_resources(lfs.currentdir(), runtime)
+        local guest = runtime .. "/kovelia/accounts/guest"
+        assert(os.execute(string.format("mkdir -p %q", guest)) == 0)
+        local db = require("lua-ljsqlite3/init").open(guest .. "/account.sqlite3", "rwc")
+        db:exec("CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES ('original')")
+        db:close()
+        assert(os.execute(string.format("cp -a %q %q", runtime .. "/kovelia", tmp .. "/original")) == 0)
+        local sentinel = runtime .. "/same-as-w.epub"
+        local f = assert(io.open(sentinel, "wb"))
+        assert(f:write("original EPUB")); f:close()
+        link_resources(runtime, tmp .. "/profile")
+        return function()
+            local check = assert(io.open(sentinel, "rb"))
+            local bytes = check:read("*a")
+            check:close()
+            assert(bytes == "original EPUB", "dot overwrote the runtime EPUB sentinel")
+            assert(os.execute(string.format("diff -r %q %q", runtime .. "/kovelia", tmp .. "/original")) == 0,
+                "dot changed the runtime guest database or directory")
+        end
+    end
     -- Both DataStorage and the plugin cache their roots for the lifetime of a process.
     for _, name in ipairs({"dot", "slash", "link"}) do
         local pipe = assert(io.popen("mktemp -d"))
         local tmp = assert(pipe:read("*l"))
         assert(pipe:close())
-        local home, cwd = tmp .. "/profile/", "."
+        local home, cwd, check = tmp .. "/profile/", "."
         if name == "dot" then
-            -- KOReader also resolves its libraries, plugins and fonts relative to the working directory.
-            assert(os.execute(string.format("cp -as %q/. %q", require("libs/libkoreader-lfs").currentdir(), tmp)) == 0)
-            home, cwd = ".", tmp
+            home, cwd, check = ".", tmp .. "/profile", dot_runtime(tmp)
         elseif name == "link" then
             home = tmp .. "/alias"
             assert(os.execute(string.format("mkdir %q && ln -s profile %q", tmp .. "/profile", home)) == 0)
         end
         local rc = os.execute(string.format("cd %q && KO_HOME=%q KOVELIA_READER_ROOT=%s ./luajit %q", cwd, home, name, arg[0]))
+        local ok, err = true
+        if check then ok, err = pcall(check) end
         os.execute(string.format("rm -rf %q", tmp))
+        assert(ok, err)
         assert(rc == 0, "reader root failed: " .. name)
+        if check then print("PASS reader: review r14 dot profile isolated from runtime EPUB and guest database") end
     end
 end
 local esj_dir = os.getenv("ESJ_SOURCE_DIR")
@@ -39,7 +73,8 @@ esj_dir = esj_dir ~= "" and esj_dir or nil
 local order = os.getenv("KVL_ORDER") or "kvl-first"
 package.path = source .. "/?.lua;" .. package.path
 G_defaults = require("luadefaults"):open()
-G_reader_settings = require("luasettings"):open(evidence .. "/settings." .. (root_case or "reader") .. ".lua")
+G_reader_settings = require("luasettings"):open(root_case == "dot" and "./settings.reader.lua"
+    or evidence .. "/settings." .. (root_case or "reader") .. ".lua")
 G_reader_settings:saveSetting("extra_plugin_paths", {evidence .. "/plugins"})
 G_reader_settings:saveSetting("reader_font_face", "Noto Serif CJK SC")
 local ffi = require("ffi")
@@ -110,7 +145,6 @@ end
 
 -- Application data on a Linux filesystem (the profile may sit on a Windows mount).
 local DataStorage = require("datastorage")
-local lfs = require("libs/libkoreader-lfs")
 local realpath = require("ffi/util").realpath
 local data_root
 if root_case then
@@ -1209,6 +1243,14 @@ local scenario = function()
     local bus = K.bus()
     if root_case then
         sleep(app.START_DELAY + 0.2)
+        if root_case == "dot" then
+            local root = data_root .. "/kovelia"
+            assert(app.data_dir == root and app.session:accountKey() == "guest" and app:account().root == root .. "/accounts/guest")
+            assert(app.secrets:path("session") == root .. "/session/session.json" and not lfs.symlinkattributes(app.secrets:path("session")))
+            for _, path in ipairs({root .. "/session", root .. "/global.sqlite3", app:accountPath("guest")}) do
+                assert(lfs.symlinkattributes(path, "mode") ~= "link" and realpath(path) == path, "dot guest path is not isolated: " .. path)
+            end
+        end
         native_sidecars(app)
         assert(#load_errors == 0, table.concat(load_errors, " | "))
         bus:shutdown()
