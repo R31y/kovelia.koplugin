@@ -45,6 +45,7 @@ function Screens:rootState(key)
 end
 
 function Screens:progressStrip(job)
+    if self.app.download.paused or self.app.download.halted or job and job.progress.paused then return end
     if not job or (job.state ~= "running" and job.state ~= "queued") then
         local run = self.app.download.running
         job = run and run.job
@@ -264,6 +265,21 @@ function Screens:load(view, request, render, opts)
     if live() then request(deliver, {cache_only = self.app:isOffline()}) end
 end
 
+function Screens:loadWork(view, ref, refresh, render)
+    local app, catalog = self.app, self.app.catalog
+    self:load(view, function(done, opts)
+        opts.max_age = refresh and 0 or catalog.MAX_AGE.detail
+        if ref.kind == "web" then catalog:webDetail(ref, done, opts) else catalog:wenkuDetail(ref, done, opts) end
+    end, function(book)
+        if book.toc then app.history:markSeen(ref.key, #book.toc.chapters) end
+        render(book)
+    end, {refresh = refresh, local_only = true, retry = view.reload})
+end
+
+function Screens:fullText(title, text)
+    return self:showWindow(require("ui/widget/textviewer"):new{title = title, text = text})
+end
+
 function Screens:bookView(kind, options)
     options.on_select = function(book) self:openDetail(book.ref, book) end
     options.on_hold = options.on_hold or function(book) self:bookMenu(book) end
@@ -391,7 +407,12 @@ function Screens:resolveConflict(book, conflict, on_opened)
     })
 end
 
-function Screens:_resume(book, target, on_opened)
+-- Explicit chapter/volume taps use the displayed catalog, not the shelf's offline resume target.
+function Screens:readTarget(book, target)
+    return self:_resume(book, target, nil, true)
+end
+
+function Screens:_resume(book, target, on_opened, explicit)
     local app, ref = self.app, book.ref
     local account, generation, view = app:account(), self.generation, nil
     for i = #UIManager._window_stack, 1, -1 do
@@ -407,16 +428,16 @@ function Screens:_resume(book, target, on_opened)
     local function open(detail, err)
         if not live() then return end
         if not detail then return self:error(err) end
-        local conflict = ref.kind == "web" and not app:isOffline() and app.sync:conflict(ref)
+        local conflict = not explicit and ref.kind == "web" and not app:isOffline() and app.sync:conflict(ref)
         if conflict then return self:resolveConflict(book, conflict, on_opened) end
         local function ready(pub, e)
             if not live() then return end
             if not pub then return self:error(e) end
             -- The host restores the exact position on the same revision. A chapter jump there
             -- would rewind it to the start; a different revision only inherits the chapter id.
-            local progress = account:getProgress(ref.key)
+            local progress = not explicit and account:getProgress(ref.key)
             local position = progress and progress.position
-            local restored = position and position.pub_id == pub.pub_id and progress.chapter_id == target and position.xpointer
+            local restored = not explicit and position and position.pub_id == pub.pub_id and progress.chapter_id == target and position.xpointer
             self:exit()
             require("kovelia.core.koreader.reader_port").open(pub, {user = true,
                 context = (detail.toc or ref.kind == "wenku") and detail or nil,
@@ -426,6 +447,7 @@ function Screens:_resume(book, target, on_opened)
         if ref.kind == "web" then app.reading:openChapter(detail, target, {}, ready)
         else app.reading:openWenku(detail, target, {foreground = true}, ready) end
     end
+    if explicit then return open(book) end
     local cached = app.catalog:cachedDetail(ref)
     if app:isOffline() then
         local id, pub = self:resumeTarget(account:getProgress(ref.key))
@@ -461,17 +483,10 @@ function Screens:openShelf(tab) return require("kovelia.ui.screens.shelf").open(
 function Screens:openDiscover(tab, hint) return require("kovelia.ui.screens.discover").open(self, tab, hint) end
 function Screens:openSearch(kind) return require("kovelia.ui.screens.search").open(self, kind) end
 
-local function optional(name)
-    return function(self, ...)
-        local ok, page = pcall(require, "kovelia.ui.screens." .. name)
-        if ok then return page.open(self, ...) end
-        return self:notify("该页面将在下一阶段接入")
-    end
-end
-Screens.openDetail = optional("detail")
-Screens.openToc = optional("toc")
-Screens.openDownloads = optional("downloads")
-Screens.openSettings = optional("settings")
-Screens.openComments = optional("comments")
+function Screens:openDetail(...) return require("kovelia.ui.screens.detail").open(self, ...) end
+function Screens:openToc(...) return require("kovelia.ui.screens.toc").open(self, ...) end
+function Screens:openDownloads() return require("kovelia.ui.screens.downloads").open(self) end
+function Screens:openSettings() return require("kovelia.ui.screens.settings").open(self) end
+function Screens:openComments(...) return require("kovelia.ui.screens.comments").open(self, ...) end
 
 return Screens

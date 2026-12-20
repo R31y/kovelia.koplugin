@@ -91,7 +91,7 @@ function Rows:_tocChapter(item, inner)
     local w = inner - (check and check:getSize().w + K.px(10) or 0)
     local title = K.text(tostring(item.ordinal) .. "  " .. (item.title or item.text or ""),
         {size=T.FONT.body, bold=item.current, width=w - value:getSize().w - K.px(10)})
-    local h = K.px(T.HIT_MIN)
+    local h = K.px(T.HIT_MIN) - K.px(1) -- Include the separator in the 44-unit target.
     local line = OverlapGroup:new{dimen=Geom:new{w=w, h=h}, allow_mirroring=false,
         LeftContainer:new{dimen=Geom:new{w=w, h=h}, title}, RightContainer:new{dimen=Geom:new{w=w, h=h}, value}}
     if check then line = HorizontalGroup:new{align="center", check, K.hspace(K.px(10)), line} end
