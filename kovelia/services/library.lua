@@ -109,7 +109,7 @@ function Library:commitFragment(store, book_key, res)
     end
     local rec = {book_key = book_key, chapter_id = res.chapter_id, profile_key = res.profile_key,
         content_revision = res.content_revision, path = xhtml, bytes = res.bytes, title = res.title, assets = assets,
-        complete = res.complete}
+        complete = res.complete, translators = res.translators}
     local old = store:getFragment(book_key, res.chapter_id, res.profile_key)
     local saved, e = store:putFragment(rec)
     if not saved then return fail(e) end

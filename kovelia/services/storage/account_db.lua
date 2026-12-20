@@ -22,6 +22,8 @@ AccountDB.STATES = {pending = true, in_flight = true, uncertain = true, retry_wa
 AccountDB.STORE_METHODS = {
     integrityCheck = true, accountKey = true,
     getCache = true, putCache = true, invalidateCache = true, clearCache = true, cacheStats = true,
+    getSeen = true, putSeen = true, listSeen = true, progressOfBooks = true, deleteSearchHistory = true,
+    fragmentTranslators = true, listArchivedPublications = true, storageSummary = true,
     getTocState = true, putTocState = true,
     getProgress = true, recordProgress = true, listRecentProgress = true,
     enqueueIntent = true, getIntent = true, listOutbox = true, dueIntents = true, markInFlight = true,
@@ -95,6 +97,11 @@ CREATE TABLE counters (
     name  TEXT PRIMARY KEY,
     value INTEGER NOT NULL
 );
+CREATE TABLE follow_seen (
+    book_key   TEXT PRIMARY KEY,
+    seen_total INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE fragments (
     book_key         TEXT NOT NULL,
     chapter_id       TEXT NOT NULL,
@@ -104,6 +111,7 @@ CREATE TABLE fragments (
     bytes            INTEGER NOT NULL,
     title            TEXT,
     assets           TEXT NOT NULL,
+    translators      TEXT,
     complete         INTEGER NOT NULL,
     fetched_at       INTEGER NOT NULL,
     PRIMARY KEY (book_key, chapter_id, profile_key)
@@ -236,6 +244,25 @@ function AccountDB:putTocState(book_key, state)
         book_key, encode(state), self.clock())
 end
 
+function AccountDB:getSeen(book_key)
+    local row, e = self.db:queryOne("SELECT seen_total FROM follow_seen WHERE book_key = ?;", {book_key})
+    return row and row[1], e
+end
+
+function AccountDB:putSeen(book_key, seen_total, now)
+    return self.db:run([[INSERT INTO follow_seen(book_key, seen_total, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(book_key) DO UPDATE SET seen_total = excluded.seen_total, updated_at = excluded.updated_at;]],
+        book_key, seen_total, now or self.clock())
+end
+
+function AccountDB:listSeen()
+    local rows, e = self.db:queryAll("SELECT book_key, seen_total FROM follow_seen;", {})
+    if not rows then return nil, e end
+    local out = {}
+    for _, row in ipairs(rows) do out[row[1]] = row[2] end
+    return out
+end
+
 -- Progress -------------------------------------------------------------------------------------
 
 local function progress_row(row)
@@ -250,6 +277,19 @@ function AccountDB:getProgress(book_key)
     local row, e = self.db:queryOne("SELECT " .. PROGRESS_COLS .. " FROM progress WHERE book_key = ?;", {book_key})
     if e then return nil, e end
     return progress_row(row)
+end
+
+function AccountDB:progressOfBooks(book_keys)
+    local out = {}
+    -- Stay below the legacy SQLite host parameter limit even for a large library.
+    for start = 1, #book_keys, 900 do
+        local args = {unpack(book_keys, start, math.min(start + 899, #book_keys))}
+        local rows, e = self.db:queryAll("SELECT " .. PROGRESS_COLS .. " FROM progress WHERE book_key IN (?"
+            .. string.rep(",?", #args - 1) .. ");", args)
+        if not rows then return nil, e end
+        for _, row in ipairs(rows) do out[row[1]] = progress_row(row) end
+    end
+    return out
 end
 
 function AccountDB:listRecentProgress(limit)
@@ -518,19 +558,21 @@ end
 
 function AccountDB:putFragment(f)
     return self.db:run([[INSERT INTO fragments(book_key, chapter_id, profile_key, content_revision, path, bytes, title,
-            assets, complete, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            assets, complete, fetched_at, translators) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(book_key, chapter_id, profile_key) DO UPDATE SET content_revision = excluded.content_revision,
             path = excluded.path, bytes = excluded.bytes, title = excluded.title, assets = excluded.assets,
-            complete = excluded.complete, fetched_at = excluded.fetched_at;]],
+            complete = excluded.complete, fetched_at = excluded.fetched_at, translators = excluded.translators;]],
         f.book_key, f.chapter_id, f.profile_key, f.content_revision, f.path, f.bytes, f.title, encode(f.assets or {}),
-        f.complete and 1 or 0, f.fetched_at or self.clock())
+        f.complete and 1 or 0, f.fetched_at or self.clock(),
+        f.translators and (#f.translators == 0 and "[]" or encode(f.translators)))
 end
 
-local FRAGMENT_COLS = "book_key, chapter_id, profile_key, content_revision, path, bytes, title, assets, complete, fetched_at"
+local FRAGMENT_COLS = "book_key, chapter_id, profile_key, content_revision, path, bytes, title, assets, complete, fetched_at, translators"
 local function fragment_row(row)
     if not row then return nil end
     return {book_key = row[1], chapter_id = row[2], profile_key = row[3], content_revision = row[4], path = row[5],
-        bytes = row[6], title = row[7], assets = decode(row[8]) or {}, complete = row[9] == 1, fetched_at = row[10]}
+        bytes = row[6], title = row[7], assets = decode(row[8]) or {}, complete = row[9] == 1, fetched_at = row[10],
+        translators = decode(row[11])}
 end
 
 function AccountDB:getFragment(book_key, chapter_id, profile_key)
@@ -542,11 +584,32 @@ end
 
 -- Chapter ids of a work held for a profile (complete ones only): the catalog's "cached" mark.
 function AccountDB:fragmentStats(book_key, profile_key)
-    local rows, e = self.db:queryAll("SELECT chapter_id FROM fragments WHERE book_key = ? AND profile_key = ? AND complete = 1;",
+    local rows, e = self.db:queryAll("SELECT chapter_id, translators, bytes, assets FROM fragments WHERE book_key = ? AND profile_key = ? AND complete = 1;",
         {book_key, profile_key})
     if e then return nil, e end
     local out = {}
-    for _, row in ipairs(rows) do out[row[1]] = true end
+    for _, row in ipairs(rows) do
+        out[row[1]] = {translators = decode(row[2]), bytes = row[3], assets = decode(row[4])}
+    end
+    return out
+end
+
+-- Absence means unknown. An empty array means we fetched the original and found no translations.
+function AccountDB:fragmentTranslators(book_key)
+    local rows, e = self.db:queryAll([[SELECT chapter_id, translators FROM fragments
+        WHERE book_key = ? AND translators IS NOT NULL ORDER BY fetched_at DESC;]], {book_key})
+    if not rows then return nil, e end
+    local out, seen = {}, {}
+    for _, row in ipairs(rows) do
+        local id = row[1]
+        if not out[id] then out[id], seen[id] = {}, {} end
+        for _, name in ipairs(decode(row[2])) do
+            if not seen[id][name] then
+                out[id][#out[id] + 1] = name
+                seen[id][name] = true
+            end
+        end
+    end
     return out
 end
 
@@ -637,11 +700,18 @@ function AccountDB:getPublication(pub_id)
 end
 
 -- Readable publications of a work, newest first; profile_key nil: every profile.
-function AccountDB:listPublications(book_key, profile_key)
+function AccountDB:listPublications(book_key, profile_key, opts)
     local rows, e = self.db:queryAll("SELECT " .. PUB_COLS .. [[ FROM publications
-        WHERE book_key = ? AND archived = 0 AND (? IS NULL OR profile_key = ?) ORDER BY seq DESC;]],
-        {book_key, profile_key, profile_key})
+        WHERE book_key = ? AND (archived = 0 OR ? = 1) AND (? IS NULL OR profile_key = ?) ORDER BY seq DESC;]],
+        {book_key, opts and opts.include_archived and 1 or 0, profile_key, profile_key})
     if e then return nil, e end
+    return pub_rows(rows)
+end
+
+function AccountDB:listArchivedPublications(book_key)
+    local rows, e = self.db:queryAll("SELECT " .. PUB_COLS .. [[ FROM publications
+        WHERE book_key = ? AND archived = 1 ORDER BY seq DESC;]], {book_key})
+    if not rows then return nil, e end
     return pub_rows(rows)
 end
 
@@ -650,6 +720,53 @@ function AccountDB:allPublications()
     local rows, e = self.db:queryAll("SELECT " .. PUB_COLS .. " FROM publications;", {})
     if not rows then return nil, e end
     return pub_rows(rows)
+end
+
+-- Count content-addressed files once, charging shared files to a retained publication before
+-- prefetch. file_count counts publication files; fragments/assets contribute only to storage bytes.
+function AccountDB:storageSummary()
+    local pubs, e = self:allPublications()
+    if not pubs then return nil, e end
+    local fragments, fe = self:allFragments()
+    if not fragments then return nil, fe end
+    local summary = {downloaded_bytes = 0, prefetch_bytes = 0, archived_bytes = 0, by_book = {}}
+    local fields = {"prefetch_bytes", "archived_bytes", "downloaded_bytes"}
+    local function book(key)
+        local b = summary.by_book[key]
+        if not b then
+            b = {downloaded_bytes = 0, prefetch_bytes = 0, archived_bytes = 0, pinned_count = 0, archived_count = 0, file_count = 0}
+            summary.by_book[key] = b
+        end
+        return b
+    end
+    local function charge(key, tier, bytes)
+        local b, field = book(key), fields[tier]
+        b[field], summary[field] = b[field] + bytes, summary[field] + bytes
+    end
+    local owners, files = {}, {}
+    for _, pub in ipairs(pubs) do
+        local b = book(pub.book_key)
+        b.file_count = b.file_count + 1
+        if pub.archived then b.archived_count = b.archived_count + 1
+        elseif pub.pinned then b.pinned_count = b.pinned_count + 1 end
+        local tier = pub.archived and 2 or pub.pinned and 3 or 1
+        charge(pub.book_key, tier, pub.bytes)
+        for _, c in ipairs(pub.chapters) do
+            local k = pub.book_key .. "\0" .. c.chapter_id .. "\0" .. pub.profile_key
+            owners[k] = math.max(owners[k] or 1, tier)
+        end
+    end
+    for _, f in ipairs(fragments) do
+        local tier = owners[f.book_key .. "\0" .. f.chapter_id .. "\0" .. f.profile_key] or 1
+        local function claim(file)
+            local owner = files[file.path]
+            if not owner or owner.tier < tier then files[file.path] = {key = f.book_key, tier = tier, bytes = file.bytes or 0} end
+        end
+        claim(f)
+        for _, asset in ipairs(f.assets) do claim(asset) end
+    end
+    for _, file in pairs(files) do charge(file.key, file.tier, file.bytes) end
+    return summary
 end
 
 function AccountDB:touchPublication(pub_id, pin)
@@ -756,6 +873,10 @@ function AccountDB:addSearchHistory(kind, query, keep)
         return d:run([[DELETE FROM search_history WHERE kind = ? AND query NOT IN
             (SELECT query FROM search_history WHERE kind = ? ORDER BY used_at DESC LIMIT ?);]], kind, kind, keep or 20)
     end)
+end
+
+function AccountDB:deleteSearchHistory(kind, query)
+    return self.db:run("DELETE FROM search_history WHERE kind = ? AND query = ?;", kind, query)
 end
 
 function AccountDB:clearSearchHistory(kind)

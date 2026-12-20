@@ -123,7 +123,12 @@ function Chapter.run(ctx, payload)
             assets = pack_assets})
         if not packed then return nil, pe2 end
     end
-    return {pack = packed, provider_id = payload.provider_id, novel_id = payload.novel_id, chapter_id = payload.chapter_id,
+    local translators = {}
+    for _, name in ipairs({"sakura", "gpt", "youdao", "baidu"}) do
+        local paragraphs = chapter.translations[name]
+        if paragraphs and next(paragraphs) then translators[#translators + 1] = name end
+    end
+    return {translators = translators, pack = packed, provider_id = payload.provider_id, novel_id = payload.novel_id, chapter_id = payload.chapter_id,
         profile_key = profile.key, title = title, xhtml_path = path,
         content_revision = revision, xhtml_sha256 = Hash.sha256(xhtml), bytes = #xhtml, assets = assets,
         missing_paragraphs = selection.missing, missing_images = missing_images, original_only = selection.original_only,

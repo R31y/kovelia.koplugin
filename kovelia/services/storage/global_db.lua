@@ -11,7 +11,7 @@ local GlobalDB = {}
 GlobalDB.__index = GlobalDB
 
 GlobalDB.VERSION = 1
-GlobalDB.STORE_METHODS = {integrityCheck = true, getPref = true, setPref = true,
+GlobalDB.STORE_METHODS = {integrityCheck = true, getPref = true, setPref = true, setPrefs = true,
     putCoverBlob = true, getCoverBlob = true, listCoverKeys = true, touchCoverBlobs = true, deleteCoverBlob = true,
     clearCoverBlobs = true, evictCoversToBudget = true, coverStats = true}
 
@@ -68,6 +68,16 @@ function GlobalDB:setPref(key, value)
     return self.db:run([[INSERT INTO preferences(key, value, updated_at) VALUES (?, ?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;]],
         key, encoded, self.clock())
+end
+
+function GlobalDB:setPrefs(map)
+    return self.db:transaction(function()
+        for key, value in pairs(map) do
+            local ok, e = self:setPref(key, value)
+            if not ok then return nil, e end
+        end
+        return true
+    end)
 end
 
 -- Image blocks ---------------------------------------------------------------------------------
