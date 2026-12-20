@@ -23,7 +23,7 @@ local Language = require("kovelia.domain.language")
 local Application = {}
 Application.__index = Application
 
--- opts: data_dir, source (DataSource), bus (WorkerBus), scheduler {schedule, cancel}, clock,
+-- opts: data_dir (canonical plugin directory), source (DataSource), bus (WorkerBus), scheduler {schedule, cancel}, clock,
 -- is_offline (function -> bool), screen {w, h}, is_protected (function(path) -> bool; default: user metadata),
 -- mem_mib (device memory: packaging budget), cover_memory (bytes of the image memory LRU),
 -- cover_slots, cover_key (URL -> key; tests only), language_mirror ({get, set}: the language settings
@@ -34,7 +34,7 @@ Application.START_DELAY = 2
 function Application.new(opts)
     assert(type(opts.data_dir) == "string" and #opts.data_dir > 0, "Application needs a data directory")
     DataSource.validate(opts.source)
-    local self = setmetatable({data_dir = opts.data_dir:gsub("/+$", ""), source = opts.source, bus = opts.bus,
+    local self = setmetatable({data_dir = opts.data_dir, source = opts.source, bus = opts.bus,
         clock = opts.clock or os.time, started_at = os.time(), mirror = opts.language_mirror, recovered = {}}, Application)
     local secrets_dir = self.data_dir .. "/session"
     self.secrets = Store.new{root = secrets_dir}

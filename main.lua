@@ -7,6 +7,31 @@
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local UIManager = require("ui/uimanager")
 local Config = require("kovelia.core.config")
+local ffiUtil = require("ffi/util")
+local cwd = require("libs/libkoreader-lfs").currentdir()
+
+-- FileChooser and history use absolute real paths even when Kindle reports ".".
+local function data_dirs()
+    local DataStorage = require("datastorage")
+    local raw = DataStorage:getDataDir()
+    local plugin = raw .. "/" .. Config.data_dir
+    local canonical = require("util").makePath(plugin) and ffiUtil.realpath(plugin)
+    local home = (canonical and ffiUtil.realpath(raw)) or DataStorage:getFullDataDir() or (cwd .. "/" .. raw)
+    home = home:gsub("/+", "/"):gsub("/+$", "")
+    return home, canonical or (home .. "/" .. Config.data_dir)
+end
+local host_dir, data_dir = data_dirs()
+local accounts = data_dir .. "/accounts/"
+
+local function owned_path(path)
+    if type(path) ~= "string" then return end
+    if path:sub(1, 2) == "./" then path = cwd .. path:sub(2) end
+    if path:find("//", 1, true) or path:find("/./", 1, true) then
+        path = path:gsub("/+", "/")
+        while path:find("/./", 1, true) do path = path:gsub("/%./", "/") end
+    end
+    if path:sub(1, #accounts) == accounts and not path:find("/../", 1, true) then return path end
+end
 
 -- A process-wide bus: plugin instances come and go with documents, the worker should not.
 local shared_bus, shared_app, shared_port, active_controller
@@ -49,12 +74,11 @@ end
 
 function Kovelia.bus()
     if not shared_bus then
-        local DataStorage = require("datastorage")
         local WorkerBus = require("kovelia.core.worker.bus")
         local budgets = device_budgets()
         shared_bus = WorkerBus.new{
             task_lanes = require("kovelia.adapters.novelia.tasks.specs").lanes(),
-            staging_dir = DataStorage:getDataDir() .. "/cache/" .. Config.data_dir .. "-staging",
+            staging_dir = host_dir .. "/cache/" .. Config.data_dir .. "-staging",
             -- Loopback servers (KOVELIA_TEST_ORIGIN) are allowed only for explicit development runs.
             worker_options = {cover_slots = budgets.cover_slots,
                 test_origin = os.getenv("KOVELIA_TEST_MODE") == "1" and os.getenv("KOVELIA_TEST_ORIGIN") or nil},
@@ -66,7 +90,6 @@ end
 
 function Kovelia.app()
     if not shared_app then
-        local DataStorage = require("datastorage")
         local Application = require("kovelia.services.application")
         local Source = require("kovelia.adapters.novelia.data_source")
         local bus = Kovelia.bus()
@@ -85,7 +108,7 @@ function Kovelia.app()
                     G_reader_settings:flush()
                 end,
             },
-            data_dir = DataStorage:getDataDir() .. "/" .. Config.data_dir,
+            data_dir = data_dir,
             source = Source.new{bus = bus},
             bus = bus,
             scheduler = {
@@ -119,7 +142,7 @@ end
 function Kovelia.isProtected(path)
     local ReaderUI = require("apps/reader/readerui")
     local current = ReaderUI.instance and ReaderUI.instance.document and ReaderUI.instance.document.file
-    if current == path then return true end
+    if current == path or owned_path(current) == path then return true end
     local RP = require("kovelia.core.koreader.reader_port")
     if RP.isPending(path) or RP.isRequested(path) then return true end
     return require("kovelia.core.koreader.sidecar").isProtected(path)
@@ -128,9 +151,7 @@ end
 -- Kovelia publications live under <data>/kovelia/accounts/; any other document is never looked up, so
 -- opening a foreign book costs no database query and does not start Kovelia's services.
 function Kovelia.ownsFile(path)
-    local DataStorage = require("datastorage")
-    local prefix = DataStorage:getDataDir() .. "/" .. Config.data_dir .. "/accounts/"
-    return type(path) == "string" and path:sub(1, #prefix) == prefix
+    return owned_path(path) ~= nil
 end
 
 function Kovelia.port()
@@ -237,7 +258,7 @@ function Kovelia:onNetworkDisconnecting() if shared_bus then shared_bus:onNetwor
 function Kovelia:onNetworkDisconnected() if shared_bus then shared_bus:onNetworkDisconnected() end end
 
 -- Direct cold opens may reach the host archive before plugins load; isolation starts here.
-require("kovelia.core.koreader.reader_port").install(Kovelia.ownsFile)
+require("kovelia.core.koreader.reader_port").install(owned_path, host_dir)
 require("kovelia.core.koreader.reader_port").setLifecycle{suspend = process_suspend, resume = process_resume}
 
 return Kovelia
