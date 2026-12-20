@@ -109,7 +109,7 @@ end
 -- learns the worker job.
 function Reading:fragment(ctx, book, chapter_id, profile, opts, done)
     local ref = book.ref
-    local f = self.library:fragment(ctx.store, ref.key, chapter_id, profile.key)
+    local f = not opts.refresh and self.library:fragment(ctx.store, ref.key, chapter_id, profile.key)
     if f and (f.complete or opts.accept_incomplete) then return done(f) end
     local job = self:_submit(ctx, "chapter", {provider_id = ref.provider_id, novel_id = ref.novel_id, chapter_id = chapter_id,
         profile = profile, max_w = self.screen.w, max_h = self.screen.h,
@@ -342,7 +342,7 @@ function Reading:openWenku(book, volume_id, opts, done)
     local profile, pe = opts.profile, nil
     if not profile then profile, pe = self:profile(book, volume_id) end
     if not profile then return done(nil, pe) end
-    local pub = self.library:findWenku(ctx.store, book.ref.key, volume_id, profile.key)
+    local pub = not opts.refresh and self.library:findWenku(ctx.store, book.ref.key, volume_id, profile.key)
     if pub then return done(pub) end
     self:_submit(ctx, "wenku_volume", {novel_id = book.ref.novel_id, volume_id = volume_id, profile = profile}, function(res, err)
         if not self:valid(ctx) then return done(nil, changed()) end

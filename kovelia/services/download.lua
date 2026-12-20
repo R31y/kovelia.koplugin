@@ -110,7 +110,7 @@ function Download:enqueue(book, spec)
     end
     local job = {job_id = id, account = ctx.store:accountKey(), book_key = book.ref.key, spec = spec, state = "queued",
         created_at = self.clock(),
-        progress = {done = existing and existing.progress.done or {}, failed = {}, files = 0, attempts = 0,
+        progress = {done = not spec.refresh and existing and existing.progress.done or {}, failed = {}, files = 0, attempts = 0,
             total = spec.kind == "wenku" and 1 or #spec.chapter_ids}}
     local ok, e = ctx.store:saveJob(job)
     if not ok then
@@ -205,7 +205,7 @@ function Download:pump()
     if not ctx then return end
     local now, wait = self.clock(), nil
     for _, job in ipairs(ctx.store:listJobs() or {}) do
-        if job.state == "queued" or job.state == "running" then
+        if not job.progress.paused and (job.state == "queued" or job.state == "running") then
             if retry_at(job) <= now then
                 local book = job_book(job)
                 if book then return self:_start(ctx, job, book) end
@@ -326,7 +326,7 @@ function Download:_run(run, book)
     local job, spec, ctx = run.job, run.job.spec, run.ctx
     local profile = spec.profile
     if spec.kind == "wenku" then
-        return self.reading:openWenku(book, spec.volume_id, {profile = profile, ctx = ctx}, function(pub, err)
+        return self.reading:openWenku(book, spec.volume_id, {profile = profile, ctx = ctx, refresh = spec.refresh}, function(pub, err)
             if not self:_current(run) then return end
             if not pub then return self:_wenkuFailed(run, err) end
             job.progress.files = 1
@@ -382,7 +382,7 @@ function Download:_run(run, book)
         i = i + 1
         local id = ids[i]
         if not id then return pack_all() end
-        self.reading:fragment(ctx, book, id, profile, {accept_incomplete = false}, function(f, err)
+        self.reading:fragment(ctx, book, id, profile, {accept_incomplete = false, refresh = spec.refresh and not job.progress.done[id]}, function(f, err)
             if not self:_current(run) then return end
             if not f then
                 local code = err and err.code
@@ -416,7 +416,7 @@ function Download:viewJobs()
         job.display_state = job.state
         if not FINISHED[job.state] then
             if self.bus and self.bus:isNetworkDown() then job.display_state = "offline_paused"
-            elseif self.halted or self.paused or self.bus and self.bus:isPaused() then job.display_state = "paused"
+            elseif job.progress.paused or self.halted or self.paused or self.bus and self.bus:isPaused() then job.display_state = "paused"
             elseif retry_at(job) > self.clock() then job.display_state = "retry_wait" end
         end
     end
@@ -438,7 +438,7 @@ function Download:removeJob(job_id, opts)
     if self.running and self.running.job.job_id == job_id then self:_release(self.running) end
     self:_disarm()
     local result, err = true, nil
-    if opts.remove_files then result, err = self.library:removeBookDownloads(ctx.store, job.book_key) end
+    if opts.remove_files then result, err = self.library:removeBookDownloads(ctx.store, job.book_key, opts.scope) end
     self:pump()
     return result, err
 end
@@ -466,9 +466,25 @@ function Download:planSummary(book, chapter_ids, profile)
         slices = slices, packaging_desc = #items == 0 and "已全部下载" or string.format("预计合并为 %d 册 EPUB", #slices)}
 end
 
--- Suspend: nothing runs and no timer stays armed; retry times stay with the jobs (resume decides anew).
+function Download:setJobPaused(job, paused)
+    local ctx, e = self.reading:context()
+    if not ctx then return nil, e end
+    local current, err = ctx.store:getJob(job.job_id)
+    if not current then return nil, err or Errors.new("NOT_FOUND") end
+    if current.account ~= job.account then return nil, Errors.new("ACCOUNT_CHANGED") end
+    if FINISHED[current.state] then return nil, Errors.new("INVALID_REQUEST") end
+    current.state, current.progress.paused = "queued", paused or nil
+    local ok, se = ctx.store:saveJob(current)
+    if not ok then return nil, se end
+    if self.running and self.running.job.job_id == current.job_id then self:_release(self.running) end
+    self.on_change(current)
+    self:pump()
+    return true
+end
+
 function Download:pause()
     self.paused = true
+    self:_release(self.running)
     self:_disarm()
 end
 

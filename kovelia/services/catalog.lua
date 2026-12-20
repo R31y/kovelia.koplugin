@@ -53,7 +53,7 @@ function Catalog:_fetch(spec, done)
     local cached = store and store:getCache(key)
     local now = self.clock()
     local max_age = spec.max_age
-    if cached and (spec.cache_only or max_age and now - (cached.fetched_at or 0) <= max_age) then
+    if cached and (spec.cache_only or max_age and max_age > 0 and now - (cached.fetched_at or 0) <= max_age) then
         return done(cached.value, nil, {cached = true, fetched_at = cached.fetched_at})
     end
     if spec.cache_only then return done(nil, Errors.new("NOT_CACHED", "本机没有缓存")) end

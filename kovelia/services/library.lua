@@ -400,12 +400,21 @@ function Library:_retire(store, pub, kind, scope)
     return ok, e, protected
 end
 
-function Library:removalPreview(store, book_key)
+-- The same scope limits both the confirmation and retirement. A web family spans its numbered slices.
+local function selected(pub, scope)
+    if not pub.pinned then return false end
+    if not scope then return true end
+    if scope.profile_key and scope.profile_key ~= pub.profile_key then return false end
+    if scope.volume_id then return pub.kind == "wenku" and pub.family_key == scope.volume_id end
+    return scope.family_key and pub.kind == scope.kind and pub.family_key:match("^(.*)#%d+$") == scope.family_key
+end
+
+function Library:removalPreview(store, book_key, scope)
     local pubs, e = store:listPublications(book_key)
     if not pubs then return nil, e end
     local view = {delete = {}, archive = {}, keep_sidecar = {}, total_bytes = 0, protected_count = 0}
     for _, pub in ipairs(pubs) do
-        if pub.pinned then
+        if selected(pub, scope) then
             view.total_bytes = view.total_bytes + pub.bytes
             if self.is_protected(pub.path) then
                 view.archive[#view.archive + 1] = pub
@@ -419,12 +428,12 @@ function Library:removalPreview(store, book_key)
     return view
 end
 
-function Library:removeBookDownloads(store, book_key)
+function Library:removeBookDownloads(store, book_key, scope)
     local pubs, e = store:listPublications(book_key)
     if not pubs then return nil, e end
     local result = {deleted = 0, archived = 0}
     for _, pub in ipairs(pubs) do
-        if pub.pinned then
+        if selected(pub, scope) then
             -- Recheck protection at retirement, not at preview time. Never remove a checkpoint.
             local ok, re, protected = self:_retire(store, pub)
             if not ok then return nil, re end

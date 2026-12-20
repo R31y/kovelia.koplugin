@@ -220,6 +220,12 @@ return function(t)
         app.bus:onNetworkConnected()
         local function state() return app.download:viewJobs()[1].display_state end
         t.eq(state(), "queued"); app.download:pause(); t.eq(state(), "paused")
+        local changed = 0
+        local unsubscribe = app:onDownloadChange(function() changed = changed + 1 end)
+        assert(app.download:setJobPaused(job, true)); unsubscribe()
+        app.download:resume(); t.eq(state(), "paused"); t.ok(store:getJob(job.job_id).progress.paused)
+        app.download:pause(); assert(app.download:setJobPaused(job, false)); t.eq(changed, 1)
+        t.ok(not store:getJob(job.job_id).progress.paused)
         assert(app.download:removeJob(job.job_id)); app.download:resume()
         job.progress.retry_at = os.time() + 300; assert(store:saveJob(job)); t.eq(state(), "retry_wait")
         t.eq(app.download:viewJobs()[1].retry_at, job.progress.retry_at)

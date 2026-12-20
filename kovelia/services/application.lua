@@ -154,7 +154,13 @@ end
 -- fn(job, err) after every change of a download job's state (err: why it failed, or why its state could
 -- not be saved; then the queue is halted until resume).
 function Application:onDownloadChange(fn)
-    self.download_listeners[#self.download_listeners + 1] = fn
+    local listeners = self.download_listeners
+    listeners[#listeners + 1] = fn
+    return function()
+        for i, listener in ipairs(listeners) do
+            if listener == fn then table.remove(listeners, i); return end
+        end
+    end
 end
 
 -- fn() after a sign-in ended with the same account current (it failed, or signed in to the account
