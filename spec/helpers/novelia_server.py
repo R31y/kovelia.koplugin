@@ -215,6 +215,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if not chunk:
                         break
                     self.wfile.write(chunk)
+                    if state.get("chunk_delay"):
+                        time.sleep(state["chunk_delay"])
 
     def user_name(self):
         auth = self.headers.get("Authorization") or ""
@@ -314,6 +316,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     favs[c["key"]] = c["folder"]
             elif op == "volume_file":
                 VOLUME_FILES[c["volume"]] = c["path"]
+                state["chunk_delay"] = c.get("chunk_delay", 0)
             elif op == "image_file":
                 IMAGE_FILES[c["name"]] = c["path"]
             elif op == "set_paused":
