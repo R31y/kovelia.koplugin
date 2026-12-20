@@ -1,0 +1,477 @@
+-- Window ownership, account-scoped navigation and asynchronous page delivery.
+local UIManager = require("ui/uimanager")
+local K = require("kovelia.core.ui.kit")
+local Grid = require("kovelia.core.ui.grid")
+local Rows = require("kovelia.core.ui.rows")
+local Messages = require("kovelia.core.ui.messages")
+local Identity = require("kovelia.domain.identity")
+local Meta = require("kovelia.domain.novelia_meta")
+local Toc = require("kovelia.domain.toc")
+
+local Screens = {}
+Screens.__index = Screens
+
+function Screens.new(app, opts)
+    local self = setmetatable({app = app, host = opts and opts.host, windows = setmetatable({}, {__mode = "k"}),
+        states = {}, generation = 0}, Screens)
+    K.setCoverLoader(app.covers)
+    require("kovelia.core.ui.title_page").setSources(Meta.sources, Meta.wenku)
+    app:onAccountChange(function()
+        local root = self.root
+        self:dismissOverlays()
+        if root and not app:account() then return self:error(app.account_error) end
+        if root and root.nav then
+            if root.nav.active == "shelf" then self:openShelf(root.tab)
+            elseif root.nav.active == "discover" then self:openDiscover(root.tab)
+            else self:openSettings() end
+        end
+    end)
+    app:onDownloadChange(function(job)
+        if not self:hasOpenWindows() then return end
+        local strip = self:progressStrip(job)
+        for view in pairs(self.windows) do
+            if view.setProgressStrip and not view.closed and not view.no_progress_strip then view:setProgressStrip(strip) end
+        end
+    end)
+    return self
+end
+
+function Screens:rootState(key)
+    local account = self.app.session:accountKey()
+    self.states[account] = self.states[account] or {}
+    local states = self.states[account]
+    states[key] = states[key] or {}
+    return states[key]
+end
+
+function Screens:progressStrip(job)
+    if not job or (job.state ~= "running" and job.state ~= "queued") then
+        local run = self.app.download.running
+        job = run and run.job
+    end
+    if not job or (job.state ~= "running" and job.state ~= "queued") then return end
+    local n = 0
+    for _ in pairs(job.progress.done) do n = n + 1 end
+    return {text = string.format("%s · %s · %d / %d", job.state == "running" and "下载中" or "等待下载",
+        Meta.workTitle(job.spec.meta or {}), n, job.progress.total), callback = function() self:openDownloads() end}
+end
+
+function Screens:showWindow(view)
+    self.windows[view] = true
+    if view._menuZones then
+        view.open_window = function(widget) return self:showWindow(widget) end
+        view.show_menu = function(ges, swipe)
+            local ui = self.host and self.host.ui
+            local menu = ui and ui.menu
+            if not menu or not menu.onShowMenu then return false end
+            if swipe and (menu.activation_menu == "tap" or ges.direction ~= "south")
+                or not swipe and menu.activation_menu == "swipe" then return false end
+            menu:onShowMenu(menu._getTabIndexFromLocation and menu:_getTabIndexFromLocation(ges))
+            return true
+        end
+        view:_menuZones()
+        if not view.no_progress_strip then view:setProgressStrip(self:progressStrip()) end
+        local close = view.on_close
+        view.on_close = function()
+            self.windows[view] = nil
+            if self.root == view then self.root, self.host = nil, nil end
+            if close then close() end
+            self.app.covers:wake()
+        end
+    end
+    UIManager:show(view)
+    return view
+end
+
+function Screens:showRoot(view)
+    local old = self.root
+    self.root = view
+    self:showWindow(view)
+    if old and old ~= view then old:close() end
+    return view
+end
+
+function Screens:hasOpenWindows()
+    for _, entry in ipairs(UIManager._window_stack) do if self.windows[entry.widget] then return true end end
+    return false
+end
+
+function Screens:dismissOverlays()
+    self.generation = self.generation + 1
+    self.open_request, self.root = nil, nil
+    local open = {}
+    for i = #UIManager._window_stack, 1, -1 do
+        local widget = UIManager._window_stack[i].widget
+        if self.windows[widget] then open[#open+1] = widget end
+    end
+    for _, widget in ipairs(open) do
+        if widget._menuZones then widget:close() else UIManager:close(widget) end
+        self.windows[widget] = nil
+    end
+end
+
+function Screens:exit()
+    self:dismissOverlays()
+    self.host, self.login_request = nil, nil
+end
+
+function Screens:nav(active)
+    return {active = active, items = {
+        {key = "shelf", text = "书架", callback = function() self:openShelf() end},
+        {key = "discover", text = "发现", callback = function() self:openDiscover() end},
+        {key = "settings", text = "我的", callback = function() self:openSettings() end},
+    }}
+end
+
+function Screens:rootActions(on_refresh)
+    return {
+        {key = "search", text = "搜索", icon = "appbar.search", callback = function() self:openSearch(self.root.search_kind) end},
+        {key = "refresh", text = "刷新", icon = "refresh", callback = on_refresh},
+        {key = "close", text = "×", icon = "close", callback = function() self:exit() end},
+    }
+end
+
+function Screens:offlineNotice(stale, fetched_at)
+    if self.app:isOffline() or stale then return {text = Messages.offline(fetched_at, self.app.clock())} end
+end
+
+function Screens:scheduleCovers(view, books, priorities)
+    local page, list, account = view.page, view.books, self.app:account()
+    local function alive() return not view.closed and page == view.page and list == view.books and account == self.app:account() end
+    self.app.covers:schedule{id = view, books = books, priorities = priorities, alive = alive,
+        depth = function()
+            for i = #UIManager._window_stack, 1, -1 do
+                local widget = UIManager._window_stack[i].widget
+                if widget == view then return i end
+                if widget.covers_fullscreen then return 0 end
+            end
+            return 0
+        end,
+        on_update = function(changed) if alive() then view:refreshCovers(changed) end end}
+end
+
+function Screens:info(text) return self:showWindow(require("ui/widget/infomessage"):new{text = text}) end
+function Screens:error(err) return self:info(Messages.text(err)) end
+function Screens:notify(text)
+    return self:showWindow(require("ui/widget/notification"):new{text = text, toast = true, timeout = 3})
+end
+
+function Screens:menu(title, items)
+    local view
+    for _, item in ipairs(items) do
+        local callback = item.callback
+        if callback then item.callback = function() view:close(); callback() end end
+    end
+    view = Rows:new{title = title, rows = items, back = true}
+    return self:showWindow(view)
+end
+
+function Screens:choose(title, choices, current, on_pick)
+    local items = {}
+    for _, choice in ipairs(choices) do
+        items[#items+1] = {text = choice.text, check = choice.value == current,
+            callback = function() if choice.value ~= current then on_pick(choice.value) end end}
+    end
+    return self:menu(title, items)
+end
+
+function Screens:confirm(text, on_yes, opts)
+    local account, generation = self.app:account(), self.generation
+    return self:showWindow(require("ui/widget/confirmbox"):new{text = text, ok_text = opts and opts.ok_text or "确定",
+        cancel_text = "取消", ok_callback = function()
+            if generation == self.generation and account == self.app:account() then on_yes() end
+        end})
+end
+
+function Screens:input(title, value, hint, on_submit, opts)
+    opts = opts or {}
+    local dialog, generation = nil, self.generation
+    local class = opts.fields and require("ui/widget/multiinputdialog") or require("ui/widget/inputdialog")
+    dialog = class:new{title = title, input = value or "", input_hint = hint, fields = opts.fields,
+        text_type = opts.password and "password" or "text", allow_newline = false,
+        buttons = {{
+            {text = "取消", id = "close", callback = function() UIManager:close(dialog) end},
+            {text = opts.submit or "确定", id = "submit", is_enter_default = true, callback = function()
+                if generation ~= self.generation then return end
+                local text = opts.fields and dialog:getFields() or dialog:getInputText()
+                UIManager:close(dialog)
+                on_submit(text)
+            end},
+        }}}
+    self:showWindow(dialog)
+    dialog:onShowKeyboard()
+    return dialog
+end
+
+function Screens:loginDialog(on_done)
+    local session = self.app.session
+    if session:isTransitioning() then return self:notify(Messages.text("VERIFYING")) end
+    return self:input("登录 Novelia", nil, nil, function(fields)
+        local username, password = fields[1]:match("^%s*(.-)%s*$"), fields[2]
+        if username == "" or password == "" then return self:error("CREDENTIALS_REQUIRED") end
+        if session:isTransitioning() then return self:notify(Messages.text("VERIFYING")) end
+        local generation, request = self.generation, {}
+        self.login_request = request
+        self:notify("正在登录…")
+        session:login(username, password, function(ok, err)
+            if request ~= self.login_request then return end
+            self.login_request = nil
+            if not ok then
+                if generation == self.generation then self:error(err) end
+            elseif on_done then on_done() end
+        end)
+    end, {submit = "登录", fields = {{text = "", hint = "用户名"}, {text = "", hint = "密码", text_type = "password"}}})
+end
+
+-- Catalog cache probes are synchronous. A later request (including a page append) owns the viewport;
+-- the earlier request can still populate the account cache but must not rewind the page.
+function Screens:load(view, request, render, opts)
+    opts = opts or {}
+    local account, generation = self.app:account(), self.generation
+    local id = (view.request_id or 0) + 1
+    view.request_id, view.loading = id, true
+    local function live()
+        return not view.closed and id == view.request_id and generation == self.generation and account == self.app:account()
+    end
+    local function deliver(value, err, meta, probe)
+        if not live() then return end
+        meta = meta or {}
+        if not probe then view.loading = false end
+        if probe and not value then return end
+        local failure = err or meta.error
+        if probe and failure and failure.code == "NOT_CACHED" then failure = nil end
+        local notice = self:offlineNotice(meta.stale and not probe, meta.fetched_at)
+        if failure and not notice then notice = {text = Messages.text(failure)} end
+        if opts.hint then notice = {text = opts.hint .. (notice and " · " .. notice.text or "")} end
+        if not value then
+            view.advance_pending = nil
+            notice = notice or {text = Messages.text(err)}
+            notice.action, notice.callback = "重试", opts.retry
+            if not view.has_data then
+                view.empty_title, view.empty_text = "加载失败", Messages.text(err)
+                view:refreshBody()
+            end
+        elseif not (failure and view.has_data) then
+            render(value, meta)
+            view.has_data = not view.books or #view.books > 0
+        else view.advance_pending = nil end
+        view:setNotice(notice)
+    end
+    if not account then return deliver(nil, self.app.account_error) end
+    if not opts.local_only and not opts.refresh and not self.app:isOffline() then
+        request(function(v, e, m) deliver(v, e, m, true) end, {cache_only = true, probe = true})
+    end
+    if live() then request(deliver, {cache_only = self.app:isOffline()}) end
+end
+
+function Screens:bookView(kind, options)
+    options.on_select = function(book) self:openDetail(book.ref, book) end
+    options.on_hold = options.on_hold or function(book) self:bookMenu(book) end
+    if kind == "grid" then
+        options.covers, options.density = self.app.covers, self.app:uiPref("grid_density")
+        options.schedule_covers = function(...) self:scheduleCovers(...) end
+        return Grid:new(options)
+    end
+    options.sources = Meta.sources
+    return Rows:new(options)
+end
+
+-- Website pages and device pages have different capacities. Append to the mounted list, keeping
+-- its records and advancing only for an explicit page turn, never for a Grid prefetch.
+function Screens:bookList(view, request, options)
+    options = options or {}
+    local pages, last = {}, -1
+    local function fetch(page, advance, refresh)
+        if view.closed then return end
+        local function next_page(_, explicit)
+            if not view.loading then fetch(last + 1, explicit ~= false) end
+        end
+        local function render(result, meta)
+            -- A cache hit and its refresh replace the same website page, never append it twice.
+            local chunk = {more = not options.single_page and (result.has_more or meta.has_more)}
+            for _, book in ipairs(result.items or result) do
+                book.ref = book.ref or Identity.book(book.kind, book.provider_id, book.novel_id)
+                if not options.include or options.include(book) then chunk[#chunk+1] = book end
+            end
+            pages[page] = chunk
+            if not chunk.more then
+                for i = page + 1, last do pages[i] = nil end
+                last = page
+            else last = math.max(last, page) end
+            local books, old_size, old_page = {}, 0, view.page
+            for i = 0, last do
+                if i == page then old_size = #books end
+                for _, book in ipairs(pages[i]) do books[#books+1] = book end
+            end
+            if options.prepare then options.prepare(books, old_size + 1) end
+            view.on_next = pages[last].more and next_page or nil
+            view.empty_title = options.empty or "暂无内容"
+            view.empty_text = view.__kovelia_grid and "" or view.empty_title
+            if view.__kovelia_grid then
+                if page == 0 then view.advance_pending = nil end
+                view:updateBooks(books, nil, true, page == 0)
+            else
+                local rows = {}
+                for i, book in ipairs(books) do
+                    rows[i] = {kind = "web_book", book = book, rank_index = options.rank and i or nil,
+                        callback = function() view.on_select(book) end, hold_callback = function() view.on_hold(book) end}
+                end
+                view.books, view.rows = books, rows
+                view:refreshBody()
+                -- An appended page can fill out the last device page. Do not skip those new rows.
+                if advance and old_size > 0 and old_page == view.page then view:goToIndex(old_size + 1) end
+            end
+            advance = false
+        end
+        self:load(view, function(done, opts) request(page, done, opts) end, render,
+            {local_only = options.local_only, refresh = refresh, hint = options.hint,
+                retry = function() view.advance_pending = advance; fetch(page, advance, true) end})
+    end
+    view.reload = function() fetch(0, false, true) end
+    fetch(0)
+    return view
+end
+
+function Screens:bookMenu(book, remove)
+    local ref, items = book.ref, {}
+    local progress = self.app:account():getProgress(ref.key)
+    if self:resumeTarget(progress) then
+        items[#items+1] = {text = "继续阅读", callback = function() self:resumeBook(book) end}
+    end
+    items[#items+1] = {text = "详情", callback = function() self:openDetail(ref, book) end}
+    if ref.kind == "web" then items[#items+1] = {text = "目录", callback = function() self:openToc(ref, book) end} end
+    if remove then items[#items+1] = {text = "移出", callback = remove} end
+    return self:menu(Meta.workTitle(book), items)
+end
+
+function Screens:resumeTarget(progress)
+    if not progress then return end
+    local position, store = progress.position or {}, self.app:account()
+    local target = progress.kind == "web" and progress.chapter_id or position.volume_id
+    if not target and progress.kind == "wenku" then
+        -- Earlier checkpoints only recorded the publication id.
+        local pub = position.pub_id and store:getPublication(position.pub_id)
+        target = pub and pub.family_key
+    end
+    if target and self.app:isOffline() then
+        local library = self.app.library
+        local find = progress.kind == "web" and library.findChapter or library.findWenku
+        local pub = find(library, store, progress.book_key, target)
+        if pub then return target, pub end
+        return nil
+    end
+    return target
+end
+
+function Screens:conflictText(ref, conflict)
+    local toc = self.app:account():getTocState(ref.key)
+    local function chapter(id)
+        local n = toc and Toc.ordinalOf(toc, id)
+        return n and ("第 " .. n .. " 话") or tostring(id)
+    end
+    return "网站记录在" .. chapter(conflict.site_chapter) .. "，本机在" .. chapter(conflict.local_chapter)
+end
+
+function Screens:resolveConflict(book, conflict, on_opened)
+    local ref, sync = book.ref, self.app.sync
+    local function resolve(site)
+        local target, err
+        if site then target, err = sync:resolveUseSite(ref)
+        else
+            local ok
+            ok, err = sync:resolveUseLocal(ref)
+            if ok then target = self:resumeTarget(self.app:account():getProgress(ref.key)) end
+        end
+        if not target then return self:error(err) end
+        self:_resume(book, target, on_opened)
+    end
+    return self:menu(self:conflictText(ref, conflict), {
+        {text = "用本机进度继续", callback = function() resolve(false) end},
+        {text = "改用网站进度", callback = function() resolve(true) end},
+    })
+end
+
+function Screens:_resume(book, target, on_opened)
+    local app, ref = self.app, book.ref
+    local account, generation, view = app:account(), self.generation, nil
+    for i = #UIManager._window_stack, 1, -1 do
+        local widget = UIManager._window_stack[i].widget
+        if self.windows[widget] and widget._menuZones then view = widget; break end
+    end
+    local request = {}
+    self.open_request = request
+    local function live()
+        return self.open_request == request and generation == self.generation and account == app:account()
+            and (not view or not view.closed)
+    end
+    local function open(detail, err)
+        if not live() then return end
+        if not detail then return self:error(err) end
+        local conflict = ref.kind == "web" and not app:isOffline() and app.sync:conflict(ref)
+        if conflict then return self:resolveConflict(book, conflict, on_opened) end
+        local function ready(pub, e)
+            if not live() then return end
+            if not pub then return self:error(e) end
+            -- The host restores the exact position on the same revision. A chapter jump there
+            -- would rewind it to the start; a different revision only inherits the chapter id.
+            local progress = account:getProgress(ref.key)
+            local position = progress and progress.position
+            local restored = position and position.pub_id == pub.pub_id and progress.chapter_id == target and position.xpointer
+            self:exit()
+            require("kovelia.core.koreader.reader_port").open(pub, {user = true,
+                context = (detail.toc or ref.kind == "wenku") and detail or nil,
+                chapter_id = ref.kind == "web" and not restored and target or nil})
+            if on_opened then on_opened(pub) end
+        end
+        if ref.kind == "web" then app.reading:openChapter(detail, target, {}, ready)
+        else app.reading:openWenku(detail, target, {foreground = true}, ready) end
+    end
+    local cached = app.catalog:cachedDetail(ref)
+    if app:isOffline() then
+        local id, pub = self:resumeTarget(account:getProgress(ref.key))
+        if not pub or id ~= target then return self:error("NOT_CACHED") end
+        cached = cached or {ref = ref, detail = book}
+        cached.fixed_profile = require("kovelia.domain.language").fromKey(ref.kind, pub.profile_key)
+        if not cached.fixed_profile then return self:error("NOT_CACHED") end
+    end
+    if cached then return open(cached) end
+    app.catalog:freshDetail(ref, open)
+end
+
+function Screens:resumeBook(book, on_opened)
+    local ref = book.ref
+    local conflict = ref.kind == "web" and not self.app:isOffline() and self.app.sync:conflict(ref)
+    if conflict then return self:resolveConflict(book, conflict, on_opened) end
+    local target = self:resumeTarget(self.app:account():getProgress(ref.key))
+    if not target then return self:error("NO_CHAPTER") end
+    return self:_resume(book, target, on_opened)
+end
+
+function Screens:open()
+    self:dismissOverlays()
+    local store, err = self.app:account()
+    if not store then return self:error(err) end
+    local recent, e = store:listRecentProgress(1)
+    if not recent then return self:error(e) end
+    if #recent == 0 then return self:openDiscover("web", "还没有阅读记录") end
+    return self:openShelf("reading")
+end
+
+function Screens:openShelf(tab) return require("kovelia.ui.screens.shelf").open(self, tab) end
+function Screens:openDiscover(tab, hint) return require("kovelia.ui.screens.discover").open(self, tab, hint) end
+function Screens:openSearch(kind) return require("kovelia.ui.screens.search").open(self, kind) end
+
+local function optional(name)
+    return function(self, ...)
+        local ok, page = pcall(require, "kovelia.ui.screens." .. name)
+        if ok then return page.open(self, ...) end
+        return self:notify("该页面将在下一阶段接入")
+    end
+end
+Screens.openDetail = optional("detail")
+Screens.openToc = optional("toc")
+Screens.openDownloads = optional("downloads")
+Screens.openSettings = optional("settings")
+Screens.openComments = optional("comments")
+
+return Screens
