@@ -197,7 +197,7 @@ function Reading:pack(ctx, book, profile, fragments, meta, done)
         for i, f in ipairs(fragments) do list[i] = {chapter_id = f.chapter_id, title = f.title} end
         local pub, ce = self.library:commitPublication(ctx.store, {book_key = book.ref.key, kind = meta.kind,
             family_key = meta.family_key, profile_key = profile.key, title = meta.title, chapters = list, pinned = meta.pinned,
-            author = author_of(book), language = EPUB_LANG[profile.mode], format = "epub", beyond = meta.beyond}, res.path, res.sha256, res.bytes)
+            format = "epub", beyond = meta.beyond}, res.path, res.sha256, res.bytes)
         if not pub then return done(nil, ce) end
         done(pub)
     end, meta.foreground)
@@ -250,7 +250,6 @@ function Reading:openChapter(book, chapter_id, opts, done)
         if not packed then return self:pack(ctx, book, profile, {f}, meta, finish) end
         local committed, me = self.library:commitPublication(ctx.store, {book_key = book.ref.key, kind = meta.kind,
             family_key = chapter_id, profile_key = profile.key, title = meta.title,
-            author = author_of(book), language = EPUB_LANG[profile.mode],
             chapters = {{chapter_id = f.chapter_id, title = f.title}}, pinned = false, format = "epub"},
             packed.path, packed.sha256, packed.bytes)
         finish(committed, me)
@@ -293,7 +292,7 @@ function Reading:openWenku(book, volume_id, opts, done)
         if not res then return done(nil, err) end
         local committed, me = self.library:commitPublication(ctx.store, {book_key = book.ref.key, kind = "wenku",
             family_key = volume_id, profile_key = profile.key, title = title_of(book) .. " — " .. volume_id, chapters = {},
-            author = author_of(book), language = EPUB_LANG[profile.mode], pinned = true, format = res.format}, res.path, res.sha256, res.bytes)
+            pinned = true, format = res.format}, res.path, res.sha256, res.bytes)
         if not committed then return done(nil, me) end
         done(committed)
     end, opts.foreground)

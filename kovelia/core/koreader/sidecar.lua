@@ -1,6 +1,5 @@
 local DocSettings = require("docsettings")
 local BookList = require("ui/widget/booklist")
-local util = require("util")
 
 local Sidecar = {}
 
@@ -31,10 +30,10 @@ local function protected(file)
     return type(note) == "string" and note ~= ""
 end
 
-local function visit_candidates(path, visit)
+local function visit_candidates(path, visit, include_hash)
     local name = DocSettings.getSidecarFilename(path)
     for _, location in ipairs({"doc", "dir", "hash"}) do
-        if location ~= "hash" or DocSettings.isHashLocationEnabled() then
+        if location ~= "hash" or (include_hash and DocSettings.isHashLocationEnabled()) then
             local dir = DocSettings:getSidecarDir(path, location) .. "/"
             if visit(dir .. name, location) or visit(dir .. name .. ".old", location) then return true end
             if location == "doc" and visit(dir .. path:match("[^/]+$") .. ".lua") then return true end
@@ -46,7 +45,7 @@ end
 
 local function has_user_data(path)
     if DocSettings:findCustomCoverFile(path) or DocSettings:findCustomMetadataFile(path) then return true end
-    return visit_candidates(path, protected)
+    return visit_candidates(path, protected, true)
 end
 
 function Sidecar.isProtected(path)
@@ -54,56 +53,15 @@ function Sidecar.isProtected(path)
     return not ok or result
 end
 
-local function prepare(path, meta)
-    local file = DocSettings:findSidecarFile(path)
-    local primary, other
-    visit_candidates(path, function(candidate)
-        local data = read_candidate(candidate)
-        if not data then return end
-        if candidate == file then primary = data else other = true end
-    end)
-    if file and not primary then primary = assert(read_candidate(file), "unreadable existing sidecar") end
-    if primary and primary.partial_md5_checksum and primary.doc_props then return end
-    if not primary and other then error("non-primary sidecar candidate exists") end
-    local settings = DocSettings:open(path)
-    if settings:hasNot("partial_md5_checksum") then
-        settings:saveSetting("partial_md5_checksum", assert(util.partialMD5(path)))
-    end
-    -- The hash metadata viewer indexes doc_props even before a book has been opened.
-    if settings:hasNot("doc_props") then
-        settings:saveSetting("doc_props", {title = meta.title or "", authors = meta.author or "", language = meta.language or "und"})
-        settings:saveSetting("kovelia_placeholder", true)
-    end
-    assert(settings:flush(), "could not flush sidecar")
-end
-
-function Sidecar.prepare(path, meta)
-    local ok, err = pcall(prepare, path, meta)
-    BookList.resetBookInfoCache(path)
-    if not ok then require("logger").warn("Kovelia: cannot prepare sidecar", path, err) end
-end
-
--- doc_path is only the last writer. Even a marked placeholder can acquire state in FileManager.
-local function unused_hash(data)
-    for key in pairs(data) do
-        if key ~= "partial_md5_checksum" and key ~= "doc_path" and key ~= "doc_props" and key ~= "kovelia_placeholder" then
-            return false
-        end
-    end
-    return data.partial_md5_checksum ~= nil
-end
-
 function Sidecar.purge(path)
     local ok, err = pcall(function()
+        -- Hash metadata follows content, not the path being retired.
         visit_candidates(path, function(file, location)
-            -- Hash metadata follows content, not the path being retired.
-            local data = read_candidate(file)
-            if data and (location ~= "hash" or unused_hash(data)) then
+            if read_candidate(file) then
                 assert(os.remove(file))
                 if location then DocSettings.removeSidecarDir(DocSettings:getSidecarDir(path, location)) end
             end
         end)
-        DocSettings.setIsHashLocationEnabled(nil)
     end)
     BookList.resetBookInfoCache(path)
     if not ok then require("logger").warn("Kovelia: cannot purge sidecar", path, err) end

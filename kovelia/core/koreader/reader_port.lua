@@ -66,31 +66,32 @@ function ReaderPort.install(owns)
     local DocSettings = require("docsettings")
     if rawget(DocSettings, "__kovelia_arc") then return end
     rawset(DocSettings, "__kovelia_arc", true)
-    -- ReaderUI:init consumes archive state from the shared prototype even for an existing sidecar.
     local ReaderUI = require("apps/reader/readerui")
-    local opening_owned
-    local base_open = DocSettings.open
-    DocSettings.open = function(class, path, ...)
-        local settings = base_open(class, path, ...)
-        -- ReaderUI:init uses missing doc_props to enable first-open pagination and styles.
-        if opening_owned and path == opening_owned and settings.data.kovelia_placeholder then
-            settings.data.doc_props = nil
-            settings.data.kovelia_placeholder = nil
-        end
-        return settings
+    local BookList = require("ui/widget/booklist")
+    -- Only the synchronous new-book check should skip archive recovery, not first-open layout.
+    local owned_show
+    local base_show = ReaderUI.showReader
+    ReaderUI.showReader = function(ui, file, ...)
+        if type(file) ~= "string" or not owns(file) then return base_show(ui, file, ...) end
+        local previous = owned_show
+        owned_show = file
+        local ok, result = pcall(base_show, ui, file, ...)
+        owned_show = previous
+        if not ok then error(result, 0) end
+        return result
     end
+    local base_opened = BookList.hasBookBeenOpened
+    BookList.hasBookBeenOpened = function(file, ...)
+        if owned_show ~= nil and file == owned_show then return true end
+        return base_opened(file, ...)
+    end
+    -- ReaderUI:init consumes archive state from the shared prototype even for an existing sidecar.
     local base_new = ReaderUI.new
     ReaderUI.new = function(class, o)
         if type(o) == "table" and o.document and owns(o.document.file) then
             if o.arc_settings_data == nil then o.arc_settings_data = false end
             if o.after_open_callback == nil then o.after_open_callback = false end
             if o.md5_checksum == nil then o.md5_checksum = false end
-            local previous = opening_owned
-            opening_owned = o.document.file
-            local ok, reader = pcall(base_new, class, o)
-            opening_owned = previous
-            if not ok then error(reader, 0) end
-            return reader
         end
         return base_new(class, o)
     end
