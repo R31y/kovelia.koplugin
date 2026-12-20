@@ -4,6 +4,12 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 runtime=${KOREADER_DIR:-/opt/esjzone-dev/koreader-v2026.07.1/lib/koreader}
 suite=${1:-load}
 [[ "$suite" =~ ^[a-z-]+$ ]] && test -f "$repo/spec/koreader/$suite.lua"
+if [[ "$suite" == ui-audit ]]; then
+    plan="$repo/../ebooks/novelia/refactor-v2"
+    export KOVELIA_FIXTURES=${KOVELIA_FIXTURES:-$plan/benchmarks/fixtures}
+    export KOVELIA_COVER_DIR=${KOVELIA_COVER_DIR:-$plan/design/data/covers}
+    if [[ -n "${KOVELIA_SHOT_DIR:-}" ]]; then mkdir -p "$KOVELIA_SHOT_DIR"; fi
+fi
 profile="$repo/.work/native-$suite-$(date +%Y%m%d-%H%M%S)-$$"
 test ! -e "$profile"
 mkdir -p "$profile/plugins"

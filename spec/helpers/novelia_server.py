@@ -128,6 +128,28 @@ def issue(name):
     return token
 
 
+def load_catalog(directory, port):
+    def read(name):
+        with open(os.path.join(directory, name + ".json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    web, wenku = read("web-list")["items"], read("wenku-list")["items"]
+    books, volumes = [], []
+    for i in range(90):
+        item = web[i % len(web)].copy()
+        if i >= len(web):
+            item["novelId"] += "-" + str(i)
+        books.append(item)
+        volume = wenku[i % 18].copy()
+        if i >= 18:
+            volume["id"] = "%024x" % i
+        volume["cover"] = "http://127.0.0.1:%d/cover/%02d.jpg" % (port, i % 18)
+        volumes.append(volume)
+    detail = read("wenku-detail")
+    detail["cover"] = volumes[0]["cover"]
+    return {"web": books, "wenku": volumes, "detail": read("web-detail"), "volume": detail}
+
+
 def outline(key, user):
     provider, novel = key.split("/")
     w = WEB[key]
@@ -262,6 +284,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             op = c["op"]
             if op == "reset":
                 state.update(users=fresh_users(), tokens={}, refresh={}, faults=[], log=[], ttl=7200, ui_catalog=False)
+            elif op == "fixture_catalog":
+                state["catalog"] = load_catalog(c["directory"], self.server.server_port)
+                WENKU[state["catalog"]["wenku"][0]["id"]] = state["catalog"]["volume"]
+                state["limit"] = c.get("limit", 90)
             elif op == "ui_catalog":
                 state["ui_catalog"] = True
             elif op == "clear_log":
@@ -316,6 +342,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not who or q.get("app") != "n":
                 return 401, "登录已失效", None
             return 200, issue(who), None
+        catalog = state.get("catalog")
+        if catalog and method == "GET":
+            if path == "/api/novel/syosetu/n8439ed":
+                return 200, catalog["detail"], None
+            if path == "/api/wenku/" + catalog["wenku"][0]["id"]:
+                return 200, catalog["volume"], None
+            if path in ("/api/novel", "/api/wenku"):
+                items = catalog["wenku" if path == "/api/wenku" else "web"]
+                return 200, {"items": items[:state["limit"]], "pageNumber": 1}, None
+            if path.startswith("/api/novel/rank/"):
+                return 200, {"items": [dict(b, total=0) for b in catalog["web"][:10]], "pageNumber": 1}, None
+            if user and path.startswith("/api/user/favored-web/"):
+                items = catalog["web"][:9] if parts[3] != "fb" else []
+                return 200, {"items": items, "pageNumber": 1}, None
         # Forum.
         if path.startswith("/api/v1/external/comment/novel/"):
             page, size = int(q["page"]), int(q["page_size"])
@@ -333,6 +373,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         item.update(rootId=int(parts[-2]), content="回复%d" % item["id"])
                     elif item["id"] == 1:
                         item.update(content="长评论𠀀😀" * 100 + "末尾", replyCount=12)
+            if catalog:
+                for item in items:
+                    item["content"] = ("谢谢翻译，期待下一话！", "前面埋下的伏笔终于回收了。", "从第一卷一路读到这里，辛苦了。",
+                                       "这一话的对话很有意思。", "原来是这样的结局啊。")[item["id"] % 5]
             return 200, {"total": total, "items": items}, None
         # Novels.
         if path == "/api/novel":
