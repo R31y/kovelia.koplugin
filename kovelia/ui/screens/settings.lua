@@ -91,7 +91,7 @@ local function outbox(screens, on_close)
 end
 
 local function accountText(session)
-    if session:isExpired() then return "会话已过期" end
+    if session:isExpired() then return "会话已过期 · " .. session:username() end
     return session:isSignedIn() and "已登录 · " .. session:username() or "未登录"
 end
 
@@ -125,12 +125,22 @@ function Settings.open(screens)
         local mode, translators = settings.mode, {}
         for _, pair in ipairs(Meta.modes) do if pair[1] == mode then mode = pair[2] end end
         for i, name in ipairs(settings.translators) do translators[i] = Meta.translators[name] end
-        local function login()
-            if not session:isSignedIn() or session:isExpired() then return screens:loginDialog(reload) end
+        local function logout()
             screens:confirm("退出当前账号？", function()
                 local ok, reason = session:logout()
                 if not ok then screens:error(reason) end
             end, {ok_text = "退出登录"})
+        end
+        local function login() return screens:loginDialog(reload) end
+        local function account()
+            if session:isExpired() then
+                return screens:menu("管理账号", {
+                    {text = "重新登录", callback = login},
+                    {text = "退出当前账号", callback = logout},
+                })
+            end
+            if session:isSignedIn() then return logout() end
+            return login()
         end
         local function pref(key, label, choices)
             local current = app:uiPref(key)
@@ -145,8 +155,8 @@ function Settings.open(screens)
             end}
         end
         local rows = {
-            {section = true, text = "账号"}, {text = accountText(session), value = session:isSignedIn() and not session:isExpired()
-                and "退出登录" or "登录", callback = login},
+            {section = true, text = "账号"}, {text = accountText(session), value = session:isExpired() and "管理"
+                or session:isSignedIn() and "退出登录" or "登录", callback = account},
             {section = true, text = "阅读"},
             {text = "阅读语言", value = mode, callback = function() Settings.language(screens, nil, "mode", reload) end},
             {text = "优先译源", subtitle = table.concat(translators, " › "),
