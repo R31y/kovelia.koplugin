@@ -1,5 +1,6 @@
 -- Paginated row list: title, optional subtitle, optional trailing value.
 -- Rows with section=true render as small headings and are not tappable.
+local BD = require("ui/bidi")
 local CenterContainer = require("ui/widget/container/centercontainer")
 local Button = require("ui/widget/button")
 local FrameContainer = require("ui/widget/container/framecontainer")
@@ -10,6 +11,7 @@ local OverlapGroup = require("ui/widget/overlapgroup")
 local RightContainer = require("ui/widget/container/rightcontainer")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local K = require("kovelia.core.ui.kit")
 local T = require("kovelia.core.ui.tokens")
 local Shell = require("kovelia.core.ui.shell")
@@ -28,15 +30,17 @@ function Rows:invalidateRows()
     self._page_key = nil
 end
 function Rows:pageCount() return math.max(1, #(self.pages or {})) end
+local function row_tap(view, item, cell, options)
+    if not item.callback then return cell end
+    return K.tap(cell, function() if not view.closed then item.callback() end end,
+        item.hold_callback and function() if not view.closed then item.hold_callback() end end, options)
+end
 local function row_cell(view, item, inner, content, height)
     local size = content:getSize()
     if size.w ~= inner or size.h ~= height then
         content = LeftContainer:new{dimen=Geom:new{w=inner, h=height}, content}
     end
-    local cell = VerticalGroup:new{align="left", content, K.rule(inner)}
-    if not item.callback then return cell end
-    return K.tap(cell, function() if not view.closed then item.callback() end end,
-        item.hold_callback and function() if not view.closed then item.hold_callback() end end)
+    return row_tap(view, item, VerticalGroup:new{align="left", content, K.rule(inner)})
 end
 
 -- Counts are optional in list DTOs. Never turn missing data into three empty translation marks.
@@ -85,23 +89,45 @@ function Rows:_webBook(item, inner)
     return cell
 end
 
+-- Keep real children for event propagation, disposal and the native widget audit.
+local ChapterCell = WidgetContainer:extend{}
+local chapter_tap = {invert_child=true}
+function ChapterCell:paintTo(bb, x, y)
+    local title, value, check = self[1], self[2], self[3]
+    local w, h = self.dimen.w, self.dimen.h - self.rule
+    local mirrored = BD.mirroredUILayout()
+    if check then
+        local size = self.check_size
+        check:paintTo(bb, mirrored and x + w - size.w or x, y + math.floor((h - size.h) / 2))
+    end
+    local ts, vs = self.title_size, self.value_size
+    title:paintTo(bb, x + (mirrored and w - self.inset - ts.w or self.inset), y + math.floor((h - ts.h) / 2))
+    value:paintTo(bb, mirrored and x or x + w - vs.w, y + math.floor((h - vs.h) / 2))
+    bb:paintRect(x, y + h, w, self.rule, K.RULE)
+    if self.invert then bb:invertRect(x, y, w, self.dimen.h) end
+end
+
 local initials = {sakura="S", gpt="G", youdao="有", baidu="百"}
 function Rows:_tocChapter(item, inner)
-    local flags, names = {}, {}
-    if item.current then flags[#flags+1] = "读到这里" end
-    if item.downloaded then flags[#flags+1] = "已下载" end
-    for _, source in ipairs(item.translators or {}) do names[#names+1] = initials[source] end
-    flags[#flags+1] = not item.translators and "未知" or #names == 0 and "无译文" or table.concat(names, " ")
-    local value = K.text(table.concat(flags, " · "), {size=T.FONT.meta, color=K.MUTED, width=math.floor(inner * 0.48)})
-    local check = item.check ~= nil and K.checkbox(item.check)
-    local w = inner - (check and check:getSize().w + K.px(10) or 0)
+    local status = "未知"
+    if item.translators then
+        local names = {}
+        for _, source in ipairs(item.translators) do names[#names+1] = initials[source] end
+        status = #names == 0 and "无译文" or table.concat(names, " ")
+    end
+    if item.downloaded then status = "已下载 · " .. status end
+    if item.current then status = "读到这里 · " .. status end
+    local value = K.text(status, {size=T.FONT.meta, color=K.MUTED, width=math.floor(inner * 0.48)})
+    local value_size = value:getSize()
+    local check = item.check ~= nil and K.checkbox(item.check) or nil
+    local check_size = check and check:getSize()
+    local gap = K.px(10)
+    local inset = check_size and check_size.w + gap or 0
     local title = K.text(tostring(item.ordinal) .. "  " .. (item.title or item.text or ""),
-        {size=T.FONT.body, bold=item.current, width=w - value:getSize().w - K.px(10)})
-    local h = K.px(T.HIT_MIN) - K.px(1) -- Include the separator in the 44-unit target.
-    local line = OverlapGroup:new{dimen=Geom:new{w=w, h=h}, allow_mirroring=false,
-        LeftContainer:new{dimen=Geom:new{w=w, h=h}, title}, RightContainer:new{dimen=Geom:new{w=w, h=h}, value}}
-    if check then line = HorizontalGroup:new{align="center", check, K.hspace(K.px(10)), line} end
-    return row_cell(self, item, inner, line, h)
+        {size=T.FONT.body, bold=item.current, width=inner - inset - value_size.w - gap})
+    return row_tap(self, item, ChapterCell:new{
+        dimen=Geom:new{w=inner, h=K.px(T.HIT_MIN)}, rule=K.px(1), inset=inset,
+        title_size=title:getSize(), value_size=value_size, check_size=check_size, title, value, check}, chapter_tap)
 end
 
 function Rows:_row(item, inner, body_lines)
@@ -228,6 +254,8 @@ local function template_key(item, inner)
         (item.subtitle and item.subtitle ~= "") and 1 or 0}, ":")
 end
 function Rows:_height(item, inner, lines)
+    -- A chapter's separator is inside its fixed hit area; no template or text measurement needed.
+    if item.kind == "toc_chapter" then return K.px(T.HIT_MIN) end
     local key = template_key(item, inner)
     if key then
         -- Keep templates for the current geometry only (window resizes would otherwise

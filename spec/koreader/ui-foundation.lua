@@ -51,6 +51,35 @@ local function no_full_or_dither(what, top_h)
     end
 end
 
+-- The chapter tap owns a single cell. Its focus inversion includes the separator.
+do
+    local BB = require("ffi/blitbuffer")
+    local width, height = W - 2 * K.px(18), K.px(44)
+    local item = {kind="toc_chapter", ordinal=7, title="标题", current=true, downloaded=true,
+        translators={"sakura", "gpt"}, check=false, callback=function() end}
+    reset()
+    assert(Rows:_height(item, width) == height and counts.text == 0)
+    local tap = Rows:_tocChapter(item, width)
+    local cell = tap[1]
+    assert(tap:getSize().w == width and tap:getSize().h == height)
+    assert(#cell == 3 and cell[1].text == "7  标题" and cell[2].text == "读到这里 · 已下载 · S G")
+    assert(cell[3].background == K.WHITE)
+    local bb = BB.new(width, height, BB.TYPE_BB8)
+    local function paint_row()
+        bb:fill(K.WHITE)
+        tap:paintTo(bb, 0, 0)
+        return BB.tostring(bb)
+    end
+    local normal = paint_row()
+    assert(bb:getPixel(0, height - 1) == K.RULE)
+    bb:invertRect(0, 0, width, height)
+    local inverted = BB.tostring(bb)
+    tap:onFocus(); assert(paint_row() == inverted)
+    tap:onUnfocus(); assert(paint_row() == normal)
+    bb:free(); tap:free()
+    print("PASS chapter children, fixed hit area and full-row focus inversion")
+end
+
 -- 1. A 668-row list builds only the current page; a page turn keeps the chrome.
 local rows = {}
 for i = 1, 668 do

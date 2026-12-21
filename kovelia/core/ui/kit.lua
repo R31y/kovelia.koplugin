@@ -56,9 +56,12 @@ function K.hspace(w) return HorizontalSpan:new{width=math.max(0, w)} end
 local Tap = InputContainer:extend{}
 function Tap:init()
     local border = self.focus_border and K.px(2) or 0
-    self.frame = FrameContainer:new{padding=0, margin=0, bordersize=border, color=K.WHITE, self.child}
+    -- A child that paints its own inversion needs no extra focus frame.
+    self.frame = self.invert_child and not self.focus_border and self.child
+        or FrameContainer:new{padding=0, margin=0, bordersize=border, color=K.WHITE, self.child}
     self[1] = self.frame
-    self.dimen = Geom:new{w=self.frame:getSize().w, h=self.frame:getSize().h}
+    local size = self.frame:getSize()
+    self.dimen = Geom:new{w=size.w, h=size.h}
     self.ges_events = {TapItem={GestureRange:new{ges="tap", range=function() return self.dimen end}},
         HoldItem={GestureRange:new{ges="hold", range=function() return self.dimen end}}}
 end
@@ -74,7 +77,8 @@ function Tap:onUnfocus()
 end
 K.Tap = Tap
 function K.tap(child, callback, hold, o)
-    return Tap:new{child=child, callback=callback, hold_callback=hold, focus_border=o and o.focus_border}
+    return Tap:new{child=child, callback=callback, hold_callback=hold, focus_border=o and o.focus_border,
+        invert_child=o and o.invert_child}
 end
 K.FOCUS_BORDER = function() return K.px(2) end
 
