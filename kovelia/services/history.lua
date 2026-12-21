@@ -65,7 +65,7 @@ local function local_item(history, store, p, site)
     item.cover, item.type = item.cover or d.cover, item.type or d.type
     item.target = history:resumeTarget(p)
     if item.target and history.app:isOffline() then
-        local profile = history.app.reading:profile(cached or {ref = ref, detail = item}, item.target)
+        local profile = history.app.reading:resumeProfile(store, cached or {ref = ref, detail = item}, item.target)
         item.resume_profile_key = profile and profile.key
     end
     item.last_read_at = math.max(p.updated_at, item.last_read_at or 0)

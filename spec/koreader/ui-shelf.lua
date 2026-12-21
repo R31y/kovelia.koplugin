@@ -352,4 +352,54 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     manage(epub_pub.title, epub_pub)
     manage("未读 TXT", txt_pub)
     print("PASS offline: unread web volume, EPUB and TXT via detail, preview, TOC, hold and downloads; ReaderReady, zero requests")
+
+    local function missingRevision()
+        h.plugin:onNetworkConnected()
+        local ref = Identity.book("wenku", nil, string.format("%024x", 1003))
+        local target = "第一卷.epub"
+        local defaults = require("kovelia.domain.language").DEFAULT
+        assert(app:setLanguageSettings(defaults))
+        local expected = unread(ref, {kind = "wenku", volume_id = target})
+        local work = assert(app.catalog:cachedDetail(ref))
+        assert(work.detail.volumes[1].counts.gpt == 0)
+        for i = 1, 12 do
+            local extra = Identity.book("web", "hameln", "extra" .. i)
+            assert(app.sync:recordReading(extra, "1", {}, "未下载", {intent = false}))
+        end
+        local before = os.time()
+        h.wait(function() return os.time() > before end, "newest checkpoint")
+        assert(app:setLanguageSettings(chinese))
+        screens:readTarget(work, target)
+        local ui = ready()
+        ui.rolling:onGotoPage(2); ui:onClose()
+        local pos = store:getProgress(ref.key).position
+        local old = assert(store:getPublication(pos.pub_id))
+        assert(old.profile_key ~= expected.profile_key and pos.xpointer)
+        local function remove(pub)
+            local result = assert(app.library:removeBookDownloads(store, ref.key, {volume_id = target, profile_key = pub.profile_key}))
+            assert(result.deleted == 1 and not store:getPublication(pub.pub_id))
+        end
+        remove(old)
+        assert(app:setLanguageSettings(defaults))
+        assert(app:clearStorage("page_cache"))
+        h.plugin:onNetworkDisconnected(); h.ctl{op = "clear_log"}
+        local no_io = h.measureShelf()
+        local shelf = screens:openShelf("reading")
+        h.wait(function() return h.top() == shelf and not shelf.loading end, "wenku fallback shelf")
+        assert(shelf.lead and shelf.lead.book.ref.key == ref.key, "default wenku profile missing after cache eviction")
+        shelf:goToPage(2); h.manager:forceRePaint(); assert(shelf.page == 2)
+        shelf:goToPage(1); h.manager:forceRePaint(); no_io()
+        h.tap(shelf.lead_button); opened(expected)
+        h.plugin:onNetworkConnected()
+        local profile = assert(app.reading:profile(work, target, youdao))
+        h.call(function(cb) app.reading:openWenku(work, target, {profile = profile}, cb) end)
+        remove(expected)
+        h.plugin:onNetworkDisconnected(); h.ctl{op = "clear_log"}
+        shelf = screens:openShelf("reading"); h.wait(function() return h.top() == shelf end, "unmatched language")
+        assert(not shelf.lead or shelf.lead.book.ref.key ~= ref.key)
+        screens:resumeBook({ref = ref})
+        assert(not ReaderUI.instance and h.top().text:find("当前语言未下载", 1, true) and #h.log() == 0)
+        print("PASS wenku fallback: GPT=0 from jobs, zero opens/stats across pages, default ReaderReady and wrong profile refused")
+    end
+    missingRevision()
 end)

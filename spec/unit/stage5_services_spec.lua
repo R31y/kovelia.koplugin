@@ -315,6 +315,32 @@ return function(t)
         app:close()
     end)
 
+    t.test("Reading.resumeProfile: recover wenku counts from this work's jobs when the exact revision is gone", function()
+        local app, store = application()
+        local wk = {ref=Identity.book("wenku", nil, "saved"), detail={title_zh="文库",
+            volumes={{volume_id="v", counts={sakura=10, gpt=0, youdao=10}}}}}
+        local job = assert(app.download:enqueue(wk, {kind="wenku", volume_id="v"}))
+        local key = job.spec.profile.key
+        t.eq(table.concat(job.spec.profile.translators, ","), "sakura,youdao")
+        local other = {ref=Identity.book("wenku", nil, "other"), detail={volumes={{volume_id="v", counts={gpt=10}}}}}
+        assert(app.download:enqueue(other, {kind="wenku", volume_id="v"}))
+        local pub = assert(app.library:commitPublication(store, {book_key=wk.ref.key, kind="wenku", family_key="v",
+            profile_key=key, title="v", chapters={}, pinned=true}, file(tmp .. "/staged", "v"), Hash.sha256("v"), 1))
+        local pos = {pub_id="removed", volume_id="v"}
+        assert(app.sync:recordReading(wk.ref, nil, pos, "文库"))
+        local reconstructed = assert(app.reading:offlineBook(store, wk.ref))
+        t.eq(reconstructed.detail.volumes[1].counts.gpt, 0)
+        local function item() return result(function(cb) app.history:readingList("local", {}, cb) end)[1] end
+        t.ok(item().resume_covered); t.eq(item().resume_profile_key, key)
+        local bare = {ref=wk.ref, detail={}}
+        t.eq(app.reading:offlinePublication(store, bare, "v", pos).pub_id, pub.pub_id)
+        assert(app:setLanguageSettings{mode="zh", translators={"sakura"}})
+        t.ok(not item().resume_covered)
+        local missing, e = app.reading:offlinePublication(store, reconstructed, "v", pos)
+        t.ok(not missing); t.eq(e.code, "NOT_CACHED"); t.ok(not app.bus:isRunning())
+        app:close()
+    end)
+
     t.test("Download.planSummary and Library.commitPublication: incomplete text retries and unique pinned coverage survives", function()
         local app, store = application()
         local profile = assert(app.reading:profile(book))

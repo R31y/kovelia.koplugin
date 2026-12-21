@@ -79,6 +79,29 @@ function Reading:profile(book, volume_id, settings)
     return Language.effective(settings or self.settings(), kind, available)
 end
 
+-- Download jobs retain the per-volume translator counts even after page-cache eviction.
+local function volume_counts(jobs)
+    local counts = {}
+    for _, job in ipairs(jobs) do
+        local meta = job.spec.meta
+        for _, v in ipairs(meta and meta.volumes or {}) do
+            if v.counts then counts[v.volume_id] = v.counts end
+        end
+    end
+    return counts
+end
+
+-- Shelf projection and activation must compute the same fallback, never the snapshot's fixed profile.
+function Reading:resumeProfile(store, book, target)
+    if book.ref.kind == "wenku" and not book.detail.volumes then
+        local jobs, e = store:listJobs(book.ref.key)
+        if not jobs then return nil, e end
+        local volume = {volume_id = target, counts = volume_counts(jobs)[target]}
+        book = {ref = book.ref, detail = {volumes = {volume}}}
+    end
+    return self:profile(book, target, self.settings())
+end
+
 -- Reconstruct a display-only catalog. Never write this partial snapshot back as a site detail
 -- or use its size as a follow baseline. The persistent grouping retains order but not titles.
 function Reading:offlineBook(store, ref, scope)
@@ -146,10 +169,12 @@ function Reading:offlineBook(store, ref, scope)
         book.first_downloaded = first.id
     else
         table.sort(ids)
+        local counts = volume_counts(jobs)
         detail.volumes = {}
         for i, id in ipairs(ids) do
             local pub = downloads[id]
-            detail.volumes[i] = {volume_id = id, title = pub.title, profile_key = pub.profile_key, format = pub.format}
+            detail.volumes[i] = {volume_id = id, title = pub.title, counts = counts[id],
+                profile_key = pub.profile_key, format = pub.format}
         end
         book.first_downloaded = ids[1]
     end
@@ -190,7 +215,7 @@ function Reading:offlinePublication(store, book, target, position)
             if profile then return pub, nil, profile end
         end
     end
-    local profile = self:profile(book, target, self.settings())
+    local profile = self:resumeProfile(store, book, target)
     if profile then
         local find = ref.kind == "web" and library.findChapter or library.findWenku
         local pub = find(library, store, ref.key, target, profile.key)
