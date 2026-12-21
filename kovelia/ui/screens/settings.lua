@@ -95,7 +95,12 @@ local function outbox(screens, on_close)
         if item.conflict then
             local ref = Identity.fromKey(item.target)
             choices[#choices + 1] = {text = "选择进度", callback = function()
-                screens:resolveConflict({ref = ref}, item.conflict)
+                local latest = sync:conflict(ref)
+                if not latest then
+                    view.reload()
+                    return screens:info("没有需要处理的进度差异")
+                end
+                screens:resolveConflict({ref = ref}, latest, nil, view.reload)
             end}
         elseif not item.sent_intent and (item.state == "pending" or item.state == "failed" or item.state == "retry_wait") then
             choices[#choices + 1] = {text = "重试", callback = function()

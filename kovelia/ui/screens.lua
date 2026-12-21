@@ -399,19 +399,31 @@ function Screens:conflictText(ref, conflict)
     return "网站记录在" .. chapter(conflict.site_chapter) .. "，本机在" .. chapter(conflict.local_chapter)
 end
 
-function Screens:resolveConflict(book, conflict, on_opened)
+function Screens:resolveConflict(book, conflict, on_opened, on_change)
     local ref, sync = book.ref, self.app.sync
     self.open_request = nil
-    return self:menu(self:conflictText(ref, conflict), {
+    local current = sync:conflict(ref)
+    if not current or current.site_chapter ~= conflict.site_chapter then
+        if on_change then on_change() end
+        if not current then return self:info("没有需要处理的进度差异") end
+    end
+    return self:menu(self:conflictText(ref, current), {
         {text = "用本机进度继续", callback = function()
-            local ok, err = sync:resolveUseLocal(ref)
-            if not ok then return self:error(err) end
+            local ok, err = sync:resolveUseLocal(ref, current.site_chapter)
+            if on_change then on_change() end
+            if not ok then
+                local latest = err.code == "NO_CONFLICT" and sync:conflict(ref)
+                if latest and latest.site_chapter ~= current.site_chapter then
+                    return self:resolveConflict(book, latest, on_opened, on_change)
+                end
+                return self:error(err)
+            end
             local target = self:resumeTarget(self.app:account():getProgress(ref.key))
             if not target then return self:error("NOT_CACHED") end
-            self:_resume(book, target, on_opened)
+            self:_resume(book, target, on_opened, false, nil, on_change)
         end},
         {text = "改用网站进度", callback = function()
-            self:_resume(book, conflict.site_chapter, on_opened, false, conflict)
+            self:_resume(book, current.site_chapter, on_opened, false, current, on_change)
         end},
     })
 end
@@ -436,7 +448,7 @@ local function missingTranslation(screens, detail, settings, retry)
     screens:menu(Messages.text("NO_CHAPTER_TRANSLATION"), choices)
 end
 
-function Screens:_resume(book, target, on_opened, explicit, resolving_conflict)
+function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, on_change)
     local app, ref = self.app, book.ref
     local account, generation, view = app:account(), self.generation, nil
     local session_generation = app.session.generation
@@ -457,12 +469,13 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict)
         if resolving_conflict and Identity.validId(fresh_site) and fresh_site ~= resolving_conflict.site_chapter then
             local updated, e = app.sync:observeProgress(ref, fresh_site, resolving_conflict.site_chapter)
             if e then return self:error(e) end
-            if updated then return self:resolveConflict(detail, updated, on_opened) end
+            if on_change then on_change() end
+            if updated then return self:resolveConflict(detail, updated, on_opened, on_change) end
             self:notify("网站进度已与本机一致")
             resolving_conflict, target = nil, fresh_site
         end
         local conflict = not explicit and not resolving_conflict and ref.kind == "web" and not app:isOffline() and app.sync:conflict(ref)
-        if conflict then return self:resolveConflict(book, conflict, on_opened) end
+        if conflict then return self:resolveConflict(book, conflict, on_opened, on_change) end
         local opts = {foreground = true, downloaded = detail.offline_fallback}
         local candidate, ready
         -- Retry inside this request so the original target, account and pending conflict still apply.
@@ -503,6 +516,7 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict)
             if resolving_conflict then
                 local site, se = app.sync:resolveUseSite(ref, target)
                 if not site then return self:error(se) end
+                if on_change then on_change() end
             end
             self:exit()
             require("kovelia.core.koreader.reader_port").open(pub, {user = true,

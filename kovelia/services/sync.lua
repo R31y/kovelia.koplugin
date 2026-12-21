@@ -183,15 +183,17 @@ end
 
 -- "Use this device": the site value the user saw becomes the baseline, so rule 2 sends the intent;
 -- if the site moved again meanwhile, the conflict comes back.
-function Sync:resolveUseLocal(ref)
+function Sync:resolveUseLocal(ref, expected_chapter)
     local store = self.account()
     local state = store and store:getSyncState(ref.key)
     local progress = store and store:getProgress(ref.key)
     if not (state and state.conflict and progress and progress.chapter_id) then
         return nil, Errors.new("NO_CONFLICT", "没有需要处理的进度差异")
     end
+    local site = state.conflict.site_chapter
+    if expected_chapter and site ~= expected_chapter then return nil, Errors.new("NO_CONFLICT", "网站进度已变化") end
     if not self:canWriteProgress() then return nil, Errors.new("CAPABILITY_UNVERIFIED", "进度写入尚未验证，暂不可用") end
-    local ok, e = store:setBaseline(ref.key, state.conflict.site_chapter)
+    local ok, e = store:setBaseline(ref.key, site)
     if not ok then return nil, e end
     local id, ie = store:enqueueIntent("progress", ref.key, {provider_id = ref.provider_id, novel_id = ref.novel_id,
         chapter_id = progress.chapter_id})

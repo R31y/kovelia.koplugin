@@ -121,9 +121,10 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         assert(row, "missing progress intent")
         return {state, row}
     end
-    local function chooseSite()
-        outbox.reload(); h.manager:forceRePaint()
-        h.tap(outbox._entry_of[2].widget); h.pick("选择进度"); h.pick("改用网站进度")
+    local function chooseSite(expected)
+        h.tap(outbox._entry_of[2].widget); h.pick("选择进度")
+        if expected then assert(h.top().title == expected, "reopened a stale conflict") end
+        h.pick("改用网站进度")
     end
     local function failure(reason, site)
         local intent = seed(site)
@@ -133,7 +134,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         if delayed then h.ctl{op = "delay", prefix = path, seconds = 0.8}
         elseif type(reason) == "number" then h.ctl{op = "status", prefix = path, status = reason} end
         if reason == "offline" then
-            assert(app:isOffline()); chooseSite()
+            assert(app:isOffline()); h.tap(outbox.action_buttons.sync); chooseSite()
         else
             screens:resumeBook(book); h.manager:forceRePaint(); h.pick("改用网站进度")
         end
@@ -192,9 +193,30 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     failure("untranslated", "untranslated")
     failure("cancel", "5")
     failure("switch", "3")
-    local function movedSite(site)
+    local revised = "网站记录在第 3 话，本机在第 1 话"
+    do
+        local intent = seed("2")
+        local stale = assert(app.sync:conflict(web))
+        local changes = 0
+        local function changed() changes = changes + 1 end
+        screens:resolveConflict(book, stale, nil, changed)
+        assert(store:setConflict(web.key, "3", "1"))
+        local decision, err = app.sync:resolveUseLocal(web, "2")
+        assert(not decision and err.code == "NO_CONFLICT", "accepted a stale local decision")
+        h.pick("用本机进度继续")
+        assert(h.top().title == revised and changes == 1)
+        h.top():close()
+        screens:resolveConflict(book, stale, nil, changed)
+        assert(h.top().title == revised and changes == 2)
+        h.top():close()
+        assert(store:getSyncState(web.key).baseline_chapter == "0" and app.sync:conflict(web).site_chapter == "3")
+        assert(store:getIntent("progress", web.key).intent_id == intent)
+        print("PASS local choice: stale expectation rejected, baseline and intent intact, refreshed prompt and caller")
+    end
+    local function movedSite(site, retry)
         assert(app.sync:recordReading(web, "1", {}, "测试网络小说", {intent = false}))
         local intent = seed("2")
+        if retry then assert(app:clearStorage("prefetch")) end
         assert(app:clearStorage("page_cache"))
         h.ctl{op = "set_history", user = "alice", key = "hameln/100", chapter = site}
         h.tap(view.action_buttons.refresh); h.pick("待发送 0 · 冲突 1 · 失败 0")
@@ -204,24 +226,39 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             local ReaderUI = require("apps/reader/readerui")
             h.wait(function() return ReaderUI.instance or (h.top().title or ""):find("网站记录在第 3 话") end, "revised choice")
             assert(not ReaderUI.instance, "opened the obsolete site target")
-            assert(h.top().title:find("本机在第 1 话") and app.sync:conflict(web).site_chapter == site)
+            assert(h.top().title == revised and app.sync:conflict(web).site_chapter == site)
+            if retry then
+                h.ctl{op = "status", prefix = "/api/novel/hameln/100/chapter/3", status = 500, times = 1}
+                h.pick("改用网站进度")
+                h.wait(function() return h.top().text ~= nil end, "first chapter 3 fetch failed")
+                assert(h.top().text == "网站暂时不可用，请稍后重试")
+                h.manager:close(h.top())
+            else
+                h.tap(h.top().layout[1][1]) -- Header back button.
+            end
+            assert(h.page("同步状态") == outbox and outbox.rows[2].subtitle == revised, "stale outbox after revised choice")
             assert(store:getSyncState(web.key).baseline_chapter == "0" and store:getIntent("progress", web.key).intent_id == intent)
-            h.pick("改用网站进度")
+            chooseSite(revised)
         end
         local reader = h.reader()
         assert(h.plugin.port():position().chapter_id == site and not app.sync:conflict(web))
-        assert(store:getSyncState(web.key).baseline_chapter == site and not store:getIntent("progress", web.key))
-        local details = 0
+        assert(store:getSyncState(web.key).baseline_chapter == site and #store:listOutbox() == 0)
+        assert(outbox.caption == "待发送 0 · 冲突 0 · 失败 0")
+        local details, third = 0, 0
         for _, req in ipairs(h.log()) do
             assert(req.path ~= "/api/novel/hameln/100/chapter/2")
+            if req.path == "/api/novel/hameln/100/chapter/3" then third = third + 1 end
             if req.path == "/api/novel/hameln/100" then details = details + 1 end
         end
+        if site == "3" then assert(third == (retry and 2 or 1), "unexpected chapter 3 request count") end
         assert(details == 1, "cached confirmation fetched another detail")
         reader:onClose()
         view = screens:openSettings(); h.wait(function() return h.top() == view end, "settings after revised site choice")
-        print("PASS fresh site: 2 -> " .. site .. ", no stale open, one detail, verified ReaderReady and baseline")
+        print("PASS fresh site: 2 -> " .. site .. (retry and " (500 retry)" or site == "3" and " (back)" or "")
+            .. ", no chapter 2 request, one detail, verified ReaderReady and baseline")
     end
     movedSite("3")
+    movedSite("3", true)
     movedSite("1")
     local function success(site, offline)
         assert(app.sync:recordReading(web, "1", {}, "测试网络小说", {intent = false}))
