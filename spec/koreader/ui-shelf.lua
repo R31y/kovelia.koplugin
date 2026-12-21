@@ -110,6 +110,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         local ref = require("kovelia.domain.identity").book("web", "hameln", "501")
         h.ctl{op = "serial", key = "hameln/501", count = 10}
         h.call(function(cb) app.catalog:freshDetail(ref, cb) end)
+        local previous = store:getProgress(key).updated_at
+        h.wait(function() return os.time() > previous end, "distinct serial checkpoint")
         assert(app.sync:recordReading(ref, "10", {}, "连载", {intent = false}))
         h.ctl{op = "serial", key = "hameln/501", count = 12}
         h.ctl{op = "set_favorite", user = "alice", kind = "web", key = "hameln/501", folder = "default"}
@@ -125,6 +127,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         h.choose(view, "mode", "本机"); view = h.page("书架")
         for _, req in ipairs(h.log()) do assert(not req.path:match("^/api/novel/"), "unexpected detail request") end
         no_io()
+        local updated = store:getProgress(ref.key).updated_at
+        h.wait(function() return os.time() > updated end, "distinct wenku checkpoint")
         print("PASS newer total: site and merged history retain 10/12, 83%, new 2 with zero detail requests and file probes")
     end
     newerTotals()
@@ -255,9 +259,14 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         if original_first then publish(other) end
         assert(app:setLanguageSettings(other))
         h.plugin:onNetworkDisconnected()
+        local no_io = h.measureShelf()
         local shelf = screens:openShelf("reading")
         h.wait(function() return h.top() == shelf and not shelf.loading end, "offline shelf")
+        no_io()
         assert(shelf.lead.book.ref.key == work.ref.key and app:isOffline())
+        local language = original.mode == "zh_ja" and "中文 + 日文对照" or "中文"
+        assert(shelf.lead.subtitle:sub(-#language) == language, "wrong offline language: " .. shelf.lead.subtitle)
+        assert(shelf.lead.book.resume_profile_key == expected.profile_key)
         h.tap(shelf.lead_button)
         ui = ready()
         local port = h.plugin.port()
@@ -269,7 +278,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         assert(ui.document:getCurrentPage() == page and position.xpointer == xp, "lost native position")
         ui:onClose()
         h.plugin:onNetworkConnected()
-        print("PASS offline " .. work.ref.kind .. ": exact publication, profile, page and XPointer; original first=" .. tostring(original_first))
+        print("PASS offline " .. work.ref.kind .. ": exact publication, subtitle, profile, page and XPointer; original first=" .. tostring(original_first))
     end
     local bilingual = {mode = "zh_ja", translators = {"sakura"}}
     local chinese = {mode = "zh", translators = {"sakura"}}
@@ -278,8 +287,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     exactResume(book, "2", bilingual, chinese, false)
     local last = store:getProgress(book.ref.key).updated_at
     h.wait(function() return os.time() > last end, "distinct shelf order")
-    exactResume(wenku, "第一卷.epub", youdao, chinese, true)
-    exactResume(wenku, "第一卷.epub", youdao, chinese, false)
+    exactResume(wenku, "第一卷.epub", youdao, bilingual, true)
+    exactResume(wenku, "第一卷.epub", youdao, bilingual, false)
 
     local checkpoint = assert(store:getProgress(wenku.ref.key))
     local missing = assert(store:getPublication(checkpoint.position.pub_id))

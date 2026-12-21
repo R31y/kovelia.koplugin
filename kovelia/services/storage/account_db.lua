@@ -267,7 +267,8 @@ function AccountDB:shelfStatus()
 end
 
 -- Version 1 stores chapter membership as JSON in publications. Read it in bulk; only activation
--- checks the file. Archived revisions are eligible solely for an exact checkpoint match.
+-- checks the file. An exact checkpoint (including an archive) overrides any earlier fallback.
+-- Return the actual profile key so the lead card describes the same edition that opens.
 function AccountDB:resumeCoverage(targets)
     local rows, e = self.db:queryAll([[SELECT p.book_key, p.pub_id, p.revision, p.profile_key, p.archived,
         p.kind, p.family_key, p.chapters FROM publications p JOIN progress USING(book_key);]], {})
@@ -276,15 +277,15 @@ function AccountDB:resumeCoverage(targets)
     for _, row in ipairs(rows) do
         local key = row[1]
         local target = targets[key]
-        if target and not covered[key] then
+        if target then
             local pos = target.position or {}
             local exact = row[2] == pos.pub_id and (not pos.revision or row[3] == pos.revision)
-            if exact or row[4] == target.profile_key and row[5] == 0 then
+            if exact or not covered[key] and row[4] == target.profile_key and row[5] == 0 then
                 if row[6] == "wenku" then
-                    covered[key] = row[7] == target.id
+                    if row[7] == target.id then covered[key] = row[4] end
                 else
                     for _, chapter in ipairs(decode(row[8]) or {}) do
-                        if chapter.chapter_id == target.id then covered[key] = true; break end
+                        if chapter.chapter_id == target.id then covered[key] = row[4]; break end
                     end
                 end
             end

@@ -137,7 +137,10 @@ function History:readingList(mode, opts, done)
             end
             local covered, ce = store:resumeCoverage(targets)
             if not covered then return done(nil, ce) end
-            for _, item in ipairs(items) do item.resume_covered = covered[item.ref.key] end
+            for _, item in ipairs(items) do
+                item.resume_profile_key = covered[item.ref.key]
+                item.resume_covered = item.resume_profile_key ~= nil
+            end
         end
         table.sort(items, newest("last_read_at"))
         meta = meta or {}

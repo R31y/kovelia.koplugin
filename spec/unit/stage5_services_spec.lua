@@ -296,7 +296,12 @@ return function(t)
         target.profile_key = "other"; t.ok(not covered())
         target.profile_key = pub.profile_key; assert(store:archivePublication(pub.pub_id)); t.ok(not covered())
         target.position = {pub_id=pub.pub_id, revision="other"}; t.ok(not covered())
-        target.position.revision = pub.revision; assert(os.remove(pub.path)); t.ok(covered())
+        target.position.revision = pub.revision; assert(os.remove(pub.path)); t.eq(covered(), pub.profile_key)
+        assert(app:setLanguageSettings{mode="zh_ja", translators={"sakura"}})
+        local other = publish(app, store, "b", true)
+        target.profile_key = other.profile_key
+        t.eq(covered(), pub.profile_key)
+        target.position = nil; t.eq(covered(), other.profile_key)
         app:close()
     end)
 

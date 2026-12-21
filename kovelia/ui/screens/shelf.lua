@@ -1,4 +1,5 @@
 local Identity = require("kovelia.domain.identity")
+local Language = require("kovelia.domain.language")
 local Meta = require("kovelia.domain.novelia_meta")
 local Shelf = {}
 
@@ -102,12 +103,13 @@ local function reading(screens, view, mode)
         end
         local seen = app:account():listSeen() or {}
         local badges = app:account():shelfStatus() or {}
-        local language = app:languageSettings().mode
-        for _, pair in ipairs(Meta.modes) do if pair[1] == language then language = pair[2] end end
         view.lead = nil
         for _, book in ipairs(books) do
             local subtitle = progress_line(book, seen, badges[book.ref.key])
             if not view.lead and subtitle and (not app:isOffline() or book.resume_covered) then
+                local profile = book.resume_profile_key and Language.fromKey(book.kind, book.resume_profile_key)
+                local language = (profile or app:languageSettings()).mode
+                for _, pair in ipairs(Meta.modes) do if pair[1] == language then language = pair[2] end end
                 local conflict = book.kind == "web" and not app:isOffline() and app.sync:conflict(book.ref)
                 local function resume() screens:resumeBook(book) end
                 view.lead = {book = book, subtitle = subtitle .. " · " .. language, callback = resume,
