@@ -233,16 +233,6 @@ function Controller:openChapter(book, chapter_id, target, opts)
     self:_open(self:_begin(), book, chapter_id, target, opts)
 end
 
--- Translators of the work that have text and are not first in the current order.
-local function alternatives(book, settings)
-    local available = Language.availableFromCounts(book.detail and book.detail.counts or {})
-    local out = {}
-    for _, name in ipairs(Language.TRANSLATORS) do
-        if available[name] and name ~= settings.translators[1] then out[#out + 1] = name end
-    end
-    return out
-end
-
 local function with_first(settings, name)
     local list = {name}
     for _, t in ipairs(settings.translators) do if t ~= name then list[#list + 1] = t end end
@@ -261,7 +251,7 @@ function Controller:_failed(book, chapter_id, target, err, candidate)
         ui_manager():close(dialog)
         self:openChapter(book, chapter_id, target, {profile = Reading.originalProfile("web")})
     end}}}
-    for _, name in ipairs(alternatives(book, settings)) do
+    for _, name in ipairs(Language.alternatives(book.detail and book.detail.counts, settings)) do
         buttons[#buttons + 1] = {{text = "改用 " .. (NAMES[name] or name), callback = function()
             ui_manager():close(dialog)
             -- Only carry candidate.mode when this dialog came from an explicit language switch;

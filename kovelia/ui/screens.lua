@@ -5,6 +5,7 @@ local Grid = require("kovelia.core.ui.grid")
 local Rows = require("kovelia.core.ui.rows")
 local Messages = require("kovelia.core.ui.messages")
 local Identity = require("kovelia.domain.identity")
+local Language = require("kovelia.domain.language")
 local Meta = require("kovelia.domain.novelia_meta")
 local Toc = require("kovelia.domain.toc")
 
@@ -426,6 +427,15 @@ function Screens:readTarget(book, target)
     return self:_resume(book, target, nil, true)
 end
 
+local function missingTranslation(screens, detail, settings, retry)
+    local choices = {{text = "读日文原文", callback = function() retry() end}}
+    for _, name in ipairs(Language.alternatives(detail.counts, settings)) do
+        choices[#choices + 1] = {text = "改用 " .. Meta.translators[name], callback = function() retry(name) end}
+    end
+    choices[#choices + 1] = {text = "取消", callback = function() end}
+    screens:menu(Messages.text("NO_CHAPTER_TRANSLATION"), choices)
+end
+
 function Screens:_resume(book, target, on_opened, explicit, resolving_conflict)
     local app, ref = self.app, book.ref
     local account, generation, view = app:account(), self.generation, nil
@@ -445,19 +455,45 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict)
         if not detail then return self:error(err) end
         local conflict = not explicit and not resolving_conflict and ref.kind == "web" and not app:isOffline() and app.sync:conflict(ref)
         if conflict then return self:resolveConflict(book, conflict, on_opened) end
-        local function ready(pub, e)
+        local opts = {foreground = true, downloaded = detail.offline_fallback}
+        local candidate, ready
+        -- Retry inside this request so the original target, account and pending conflict still apply.
+        local function retry(name)
             if not live() then return end
-            if not pub then return self:error(e) end
+            if name then
+                local settings, se = app:resolveLanguageChange({first_translator = name})
+                if not settings then return self:error(se) end
+                local profile, pe = app.reading:profile(detail, nil, settings)
+                if not profile then return self:error(pe) end
+                candidate, opts.profile = settings, profile
+            else
+                candidate, opts.profile = nil, Language.original("web")
+            end
+            app.reading:openChapter(detail, target, opts, ready)
+        end
+        ready = function(pub, e)
+            if not live() then return end
+            if not pub then
+                if e and e.code == "NO_CHAPTER_TRANSLATION" then
+                    return missingTranslation(self, detail.detail, candidate or app:languageSettings(), retry)
+                end
+                return self:error(e)
+            end
             -- The host restores the exact position on the same revision. A chapter jump there
             -- would rewind it to the start; a different revision only inherits the chapter id.
             local progress = not explicit and account:getProgress(ref.key)
             local position = progress and progress.position
             local restored = position and position.pub_id == pub.pub_id and progress.chapter_id == target
                 and (not position.revision or position.revision == pub.revision) and position.xpointer
+            if resolving_conflict and (pub.book_key ~= ref.key or not pub.chapter_index[target] or not app.library:exists(pub.path)) then
+                return self:error("NOT_CACHED")
+            end
+            if candidate then
+                local saved, se = app:setLanguageSettings(candidate)
+                if not saved then return self:error(se) end
+                app.reading:profileChanged(opts.profile)
+            end
             if resolving_conflict then
-                if pub.book_key ~= ref.key or not pub.chapter_index[target] or not app.library:exists(pub.path) then
-                    return self:error("NOT_CACHED")
-                end
                 local site, se = app.sync:resolveUseSite(ref, target)
                 if not site then return self:error(se) end
             end
@@ -474,7 +510,6 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict)
             detail.fixed_profile = profile
             return ready(pub, e)
         end
-        local opts = {foreground = true, downloaded = detail.offline_fallback}
         if ref.kind == "web" then app.reading:openChapter(detail, target, opts, ready)
         else app.reading:openWenku(detail, target, opts, ready) end
     end

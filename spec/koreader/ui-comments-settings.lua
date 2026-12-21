@@ -125,9 +125,18 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
                 h.wait(function() return not next(app.reading.inflight) end, "both requests settled")
             end
         end
-        if reason ~= "switch" then
+        if reason == "untranslated" or reason == "cancel" then
+            local title = "本话没有所选译源的译文"
+            h.wait(function() return h.top().title == title end, "missing translation")
+            if reason == "untranslated" then
+                local first = app:languageSettings().translators[1]
+                h.pick("改用 Sakura")
+                h.wait(function() return h.top().title == title end, "retry also untranslated")
+                assert(app:languageSettings().translators[1] == first)
+            end
+            h.pick("取消")
+        elseif reason ~= "switch" then
             h.wait(function() return h.top().text ~= nil end, "failed open: " .. reason)
-            if reason == "untranslated" then assert(h.top().text == "本话没有所选译源的译文") end
             h.manager:close(h.top())
         end
         assert(not require("apps/reader/readerui").instance)

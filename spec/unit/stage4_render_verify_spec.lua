@@ -52,6 +52,19 @@ return function(t)
         t.eq(only_youdao.paragraphs[1].source, "gpt")
     end)
 
+    t.test("Render.availableTranslators: only aligned, nonblank text on readable paragraphs counts", function()
+        local partial = {paragraphs = {"一段目", "二段目", "", "三段目"}, translations = {
+            gpt = {"第一段", "", "", "第三段"}, youdao = {"只有一段"}, sakura = {" ", "\t", "", "\n"}, baidu = {"", "", "空行", ""}}}
+        t.eq(table.concat(Render.availableTranslators(partial), ","), "gpt")
+        partial.paragraphs[3] = "<图片>https://img.example/a.png"
+        t.eq(table.concat(Render.availableTranslators(partial), ","), "gpt")
+        t.eq(table.concat(Render.availableTranslators(chapter), ","), "sakura,gpt")
+        for _, name in ipairs({"sakura", "gpt", "youdao", "baidu"}) do
+            local selected = Render.select(partial, {mode = "zh", translators = {name}})
+            t.eq(selected ~= nil, name == "gpt")
+        end
+    end)
+
     t.test("Render: a paragraph without translation keeps the original; a chapter without any is refused", function()
         local s = assert(Render.select(chapter, {mode = "zh", translators = {"sakura"}}))
         t.eq(s.missing, 1); t.eq(s.paragraphs[5].chinese, nil)

@@ -6,11 +6,33 @@
 -- silently. Illustrations are original paragraphs of the form "<图片>https://...".
 local Epub = require("kovelia.core.infra.epub_writer")
 local Errors = require("kovelia.core.domain.errors")
+local Language = require("kovelia.domain.language")
 
 local Render = {}
 
 function Render.imageUrl(text)
     return type(text) == "string" and text:match("^<图片>(%S+)%s*$") or nil
+end
+
+local function hasText(line)
+    return type(line) == "string" and line:match("%S")
+end
+
+-- Blank originals and illustrations never contribute translated text to the XHTML.
+local function usableLines(chapter, name)
+    local lines = chapter.translations and chapter.translations[name]
+    if type(lines) ~= "table" or #lines ~= #chapter.paragraphs then return end
+    for i, original in ipairs(chapter.paragraphs) do
+        if hasText(lines[i]) and hasText(original) and not Render.imageUrl(original) then return lines end
+    end
+end
+
+function Render.availableTranslators(chapter)
+    local names = {}
+    for _, name in ipairs(Language.TRANSLATORS) do
+        if usableLines(chapter, name) then names[#names + 1] = name end
+    end
+    return names
 end
 
 -- chapter: Models.web_chapter result; profile: {mode, translators}. The original is read only through a
@@ -24,8 +46,8 @@ function Render.select(chapter, profile)
     local usable = {}
     if mode ~= "ja" then
         for _, name in ipairs(profile.translators or {}) do
-            local lines = chapter.translations and chapter.translations[name]
-            if type(lines) == "table" and #lines == #chapter.paragraphs then usable[#usable + 1] = {name, lines} end
+            local lines = usableLines(chapter, name)
+            if lines then usable[#usable + 1] = {name, lines} end
         end
     end
     local out, missing, translated = {}, 0, 0
@@ -36,7 +58,7 @@ function Render.select(chapter, profile)
         if not image then
             for _, u in ipairs(usable) do
                 local line = u[2][i]
-                if type(line) == "string" and line:match("%S") then chinese, source = line, u[1]; break end
+                if hasText(line) then chinese, source = line, u[1]; break end
             end
             if original:match("%S") then
                 if chinese then translated = translated + 1 else missing = missing + 1 end

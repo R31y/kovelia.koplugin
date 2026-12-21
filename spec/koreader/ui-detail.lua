@@ -138,4 +138,47 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.preview[1]); h.reader()
     assert(h.plugin.port().publication.family_key == "第一卷.epub")
     print("PASS detail: asynchronous cover slot and native wenku volume")
+    require("apps/reader/readerui").instance:onClose()
+
+    assert(app.session:logout())
+    assert(app:setUiPref("prefetch_count", 0))
+    assert(app:setLanguageSettings{mode = "zh", translators = {"sakura"}})
+    assert(app.sync:recordReading(web, "untranslated", {}, "测试网络小说", {intent = false}))
+    local function missing()
+        h.wait(function() return h.top().title == "本话没有所选译源的译文" or h.top().text end, "missing translation choices")
+        local menu = h.page("本话没有所选译源的译文")
+        assert(not menu.dithered)
+        for _, entry in ipairs(menu._entry_of) do assert(entry.widget.dimen.h >= K.px(44)) end
+    end
+    view = screens:openDetail(web)
+    h.wait(function() return h.top() == view and not view.loading end, "guest detail")
+    h.tap(view.primary); missing(); h.pick("取消")
+    assert(h.top() == view and not require("apps/reader/readerui").instance)
+    view:close()
+    view = screens:openShelf("reading"); h.page("书架")
+    h.tap(view.lead_button); missing(); h.pick("读日文原文")
+    reader = h.reader()
+    local port = h.plugin.port()
+    assert(port:position().chapter_id == "untranslated" and port.publication.profile_key == require("kovelia.domain.language").original("web").key)
+    assert(#reader.document:findAllText("原文だけ", false, 0, 10, false) > 0)
+    assert(app:languageSettings().mode == "zh" and table.concat(app:languageSettings().translators, ",") == "sakura")
+    reader:onClose()
+    print("PASS detail and shelf: cancel or open untranslated in Japanese once without changing preferences")
+
+    local function partialRow()
+        local toc = screens:openToc(web, assert(app.catalog:cachedDetail(web)))
+        h.wait(function() return h.top() == toc and not toc.loading end, "partial chapter row")
+        local index = toc.positions[7]
+        assert(toc.book.toc.chapters[7].id == "partial")
+        toc:goToIndex(index); h.manager:forceRePaint()
+        return toc._entry_of[index].widget
+    end
+    h.tap(partialRow()); missing(); h.pick("改用 GPT")
+    reader = h.reader()
+    assert(port:position().chapter_id == "partial" and app:languageSettings().translators[1] == "gpt")
+    assert(#reader.document:findAllText("第一段", false, 0, 10, false) > 0)
+    reader:onClose()
+    local marks = partialRow().child[2].text
+    assert(marks:find("G") and not marks:find("有"), "partial markers: " .. marks)
+    print("PASS TOC: retry the same chapter under GPT and show only renderable translators: " .. marks)
 end)

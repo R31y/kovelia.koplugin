@@ -144,4 +144,14 @@ function Language.availableFromCounts(dto)
     return out
 end
 
+-- A missing chapter can be retried under another first translator with coverage in this work.
+function Language.alternatives(counts, settings)
+    local available = Language.availableFromCounts(counts)
+    local out = {}
+    for _, name in ipairs(Language.TRANSLATORS) do
+        if available[name] and name ~= settings.translators[1] then out[#out + 1] = name end
+    end
+    return out
+end
+
 return Language
