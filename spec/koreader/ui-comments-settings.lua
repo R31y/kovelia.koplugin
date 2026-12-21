@@ -192,6 +192,37 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     failure("untranslated", "untranslated")
     failure("cancel", "5")
     failure("switch", "3")
+    local function movedSite(site)
+        assert(app.sync:recordReading(web, "1", {}, "测试网络小说", {intent = false}))
+        local intent = seed("2")
+        assert(app:clearStorage("page_cache"))
+        h.ctl{op = "set_history", user = "alice", key = "hameln/100", chapter = site}
+        h.tap(view.action_buttons.refresh); h.pick("待发送 0 · 冲突 1 · 失败 0")
+        outbox = h.page("同步状态")
+        chooseSite()
+        if site ~= "1" then
+            local ReaderUI = require("apps/reader/readerui")
+            h.wait(function() return ReaderUI.instance or (h.top().title or ""):find("网站记录在第 3 话") end, "revised choice")
+            assert(not ReaderUI.instance, "opened the obsolete site target")
+            assert(h.top().title:find("本机在第 1 话") and app.sync:conflict(web).site_chapter == site)
+            assert(store:getSyncState(web.key).baseline_chapter == "0" and store:getIntent("progress", web.key).intent_id == intent)
+            h.pick("改用网站进度")
+        end
+        local reader = h.reader()
+        assert(h.plugin.port():position().chapter_id == site and not app.sync:conflict(web))
+        assert(store:getSyncState(web.key).baseline_chapter == site and not store:getIntent("progress", web.key))
+        local details = 0
+        for _, req in ipairs(h.log()) do
+            assert(req.path ~= "/api/novel/hameln/100/chapter/2")
+            if req.path == "/api/novel/hameln/100" then details = details + 1 end
+        end
+        assert(details == 1, "cached confirmation fetched another detail")
+        reader:onClose()
+        view = screens:openSettings(); h.wait(function() return h.top() == view end, "settings after revised site choice")
+        print("PASS fresh site: 2 -> " .. site .. ", no stale open, one detail, verified ReaderReady and baseline")
+    end
+    movedSite("3")
+    movedSite("1")
     local function success(site, offline)
         assert(app.sync:recordReading(web, "1", {}, "测试网络小说", {intent = false}))
         if offline then

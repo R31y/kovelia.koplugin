@@ -151,6 +151,36 @@ function Sync:observeDetail(ref, detail)
     store:setConflict(ref.key, site, local_chapter)
 end
 
+-- A fresh authenticated read during a choice can supersede the displayed site chapter.
+-- Preserve the baseline and outbox on disagreement; only acknowledge an already matching intent.
+function Sync:observeProgress(ref, site, expected)
+    local store = self.account()
+    if not store or not self.session:isSignedIn() then return nil, Errors.new("ACCOUNT_CHANGED") end
+    local state, e = store:getSyncState(ref.key)
+    if not state or not state.conflict or state.conflict.site_chapter ~= expected then
+        return nil, e or Errors.new("NO_CONFLICT", "网站进度已变化")
+    end
+    local progress, pe = store:getProgress(ref.key)
+    if pe then return nil, pe end
+    local chapter = progress and progress.chapter_id or state.conflict.local_chapter
+    if site ~= chapter then
+        local ok, ce = store:setConflict(ref.key, site, chapter)
+        if not ok then return nil, ce end
+        return {site_chapter = site, local_chapter = chapter}
+    end
+    local pending, ie = store:getIntent("progress", ref.key)
+    if ie then return nil, ie end
+    local ok, se
+    if pending and pending.payload.chapter_id == site then
+        ok, se = store:settleIntent("progress", ref.key, pending.intent_id, {state = "done"},
+            {baseline = {book_key = ref.key, chapter = site}})
+    else
+        ok, se = store:setBaseline(ref.key, site)
+    end
+    if not ok then return nil, se end
+    return false
+end
+
 -- "Use this device": the site value the user saw becomes the baseline, so rule 2 sends the intent;
 -- if the site moved again meanwhile, the conflict comes back.
 function Sync:resolveUseLocal(ref)

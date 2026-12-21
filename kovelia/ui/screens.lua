@@ -450,9 +450,17 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict)
         return self.open_request == request and generation == self.generation and account == app:account()
             and session_generation == app.session.generation and not app.session:isTransitioning() and (not view or not view.closed)
     end
-    local function open(detail, err)
+    local function open(detail, err, meta)
         if not live() then return end
         if not detail then return self:error(err) end
+        local fresh_site = meta and not meta.cached and detail.detail.last_read_chapter_id
+        if resolving_conflict and Identity.validId(fresh_site) and fresh_site ~= resolving_conflict.site_chapter then
+            local updated, e = app.sync:observeProgress(ref, fresh_site, resolving_conflict.site_chapter)
+            if e then return self:error(e) end
+            if updated then return self:resolveConflict(detail, updated, on_opened) end
+            self:notify("网站进度已与本机一致")
+            resolving_conflict, target = nil, fresh_site
+        end
         local conflict = not explicit and not resolving_conflict and ref.kind == "web" and not app:isOffline() and app.sync:conflict(ref)
         if conflict then return self:resolveConflict(book, conflict, on_opened) end
         local opts = {foreground = true, downloaded = detail.offline_fallback}
