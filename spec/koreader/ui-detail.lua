@@ -109,6 +109,12 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.wait(function() return cover.has_real_cover end, "wenku cover")
     assert(view.cover_slot == cover and cover.has_real_cover and not view.dithered and cover.dimen.h == K.px(148))
     geometry(view, view.height)
+    h.tap(view.action_buttons.more); h.pick("语言与译源"); h.pick("优先译源")
+    local sources = h.page("优先译源")
+    for _, row in ipairs(sources.rows) do assert(row.text ~= "百度") end
+    h.pick("GPT"); assert(sources.caption == "Sakura › 有道")
+    h.pick("恢复默认（Sakura › GPT › 有道）"); assert(sources.caption == "Sakura › GPT › 有道")
+    sources:close(); h.manager:forceRePaint()
     h.tap(view.preview[2], "hold"); h.confirm(true)
     h.wait(function() return view.downloaded[2] and h.top() == view end, "volume downloaded")
     local function volumeJob()

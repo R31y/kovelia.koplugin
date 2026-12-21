@@ -206,12 +206,11 @@ end
 -- Saves the settings a switch was made with, once its target exists; false (and a notice) when the
 -- save fails, so the reader stays on the current file.
 function Controller:_commitSettings(candidate, profile)
-    local ok, e = self.app:setLanguageSettings(candidate)
+    local ok, e = self.app:setLanguageSettings(candidate, nil, profile)
     if not ok then
         notice("阅读设置保存失败：" .. tostring(e and e.message or "未知错误"))
         return false
     end
-    self.app.reading:profileChanged(profile)
     return true
 end
 

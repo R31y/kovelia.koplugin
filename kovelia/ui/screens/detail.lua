@@ -195,9 +195,9 @@ function Detail:more()
     local app, ref = screens.app, book.ref
     local function language()
         local settings = require("kovelia.ui.screens.settings")
-        local function pick(field) settings.language(screens, ref.kind, field, function() self:update(book) end) end
-        screens:menu("语言与译源", {{text = "阅读语言", callback = function() pick("mode") end},
-            {text = "优先译源", callback = function() pick("first_translator") end}})
+        local function reload() self:update(book) end
+        screens:menu("语言与译源", {{text = "阅读语言", callback = function() settings.language(screens, ref.kind, reload) end},
+            {text = "优先译源", callback = function() settings.translators(screens, ref.kind, reload) end}})
     end
     local function cache()
         local usage, e = app:account():storageSummary()

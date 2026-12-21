@@ -489,9 +489,8 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict)
                 return self:error("NOT_CACHED")
             end
             if candidate then
-                local saved, se = app:setLanguageSettings(candidate)
+                local saved, se = app:setLanguageSettings(candidate, nil, opts.profile)
                 if not saved then return self:error(se) end
-                app.reading:profileChanged(opts.profile)
             end
             if resolving_conflict then
                 local site, se = app.sync:resolveUseSite(ref, target)

@@ -378,7 +378,8 @@ end
 -- Saves the full settings, or when `patch` is given merges only the changed fields against GlobalDB.
 -- A partial save before _checkLanguage requires reading GlobalDB first; a read failure refuses the
 -- save instead of overwriting unverified fields.
-function Application:setLanguageSettings(settings, patch)
+-- A reader switch supplies its work-specific profile. Global changes have no work counts to filter by.
+function Application:setLanguageSettings(settings, patch, profile)
     local value
     if patch then
         local resolved, re = self:resolveLanguageChange(patch)
@@ -403,8 +404,10 @@ function Application:setLanguageSettings(settings, patch)
     end
     local saved, se = self.global:setPref("language", value)
     if not saved then return nil, se end
+    local changed = not same_language(value, self._language)
     self._language = Language.settings(value)
     if self.mirror then self.mirror.set(self._language) end
+    if changed or profile then self.reading:profileChanged(profile or Language.effective(self._language, "web")) end
     return true
 end
 
