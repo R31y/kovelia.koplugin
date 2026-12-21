@@ -222,9 +222,18 @@ do
     TitlePage.setSources(Meta.sources, Meta.wenku)
     assert(TitlePage.key(sample, 100, 142) == base_key)
     -- Compact thumbnail title page (narrow width like the resume card) renders a framed title without band/footer.
+    TitlePage.resetStats()
+    assert(not TitlePage.stats.min_font_px and not TitlePage.stats.min_dpi_floor)
     local compact_bb = TitlePage.draw(sample, 54, math.floor(54 * TitlePage.RATIO))
     assert(compact_bb:getWidth() == 54 and compact_bb:getHeight() == math.floor(54 * TitlePage.RATIO))
     compact_bb:free()
+    local floor_px = math.max(12, math.floor(12 * Device.screen:getDPI() / 167 + 0.5))
+    assert(TitlePage.stats.min_font_px == floor_px and TitlePage.stats.min_dpi_floor == floor_px)
+    local book = {title_zh="书名页测试", provider_id="syosetu", total=100}
+    for _, height in ipairs({148, 60, 40}) do
+        TitlePage.draw(book, 104, height, style):free()
+    end
+    assert(TitlePage.stats.rasters == 4 and TitlePage.stats.font_violations == 0)
     local books = {}
     for i = 1, 30 do books[i] = {key=tostring(i), title_zh="书 " .. i, cover=i == 1 and url or nil, ordinal=3, total=10} end
     local conflict = false

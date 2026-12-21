@@ -12,10 +12,30 @@ local Hash = require("kovelia.core.infra.hash")
 local ZstdBB = require("kovelia.core.infra.zstd_bb")
 
 local TitlePage = {}
-TitlePage.RENDERER = 5
+TitlePage.RENDERER = 6
 TitlePage.RATIO = 1.42
 TitlePage.MAX_LINES = 5
-TitlePage.stats = {layouts = 0, rasters = 0, hits = 0}
+
+function TitlePage.resetStats()
+    TitlePage.stats = {layouts = 0, rasters = 0, hits = 0, font_violations = 0}
+end
+TitlePage.resetStats()
+
+local function font_floor(dpi)
+    return math.max(12, math.floor(12 * dpi / 167 + 0.5))
+end
+
+-- KOReader scales the requested face. Observe the actual face of each painted widget,
+-- not its logical size, discarded layout candidates or an omitted footer.
+local function paint_text(widget, bb, x, y, min_px)
+    local stats, px = TitlePage.stats, widget.face.size
+    if not stats.min_font_px or px < stats.min_font_px then
+        stats.min_font_px, stats.min_dpi_floor = px, min_px
+    end
+    if px < min_px or px < 12 then stats.font_violations = stats.font_violations + 1 end
+    widget:paintTo(bb, x, y)
+    widget:free()
+end
 
 local palette = {white = Blitbuffer.COLOR_WHITE, black = Blitbuffer.COLOR_BLACK, light = Blitbuffer.COLOR_GRAY_E,
     gray = Blitbuffer.COLOR_GRAY_D, dark = Blitbuffer.COLOR_DARK_GRAY}
@@ -105,7 +125,7 @@ function TitlePage.key(book, w, h, opts)
     local style = style_of(book, opts)
     local ref = book.ref or book
     local dpi = Device.screen:getDPI() or 167
-    local min_px = math.max(12, math.floor(12 * dpi / 167 + 0.5))
+    local min_px = font_floor(dpi)
     local parts = {style.name, style.bg, style.band, style.band_ink, style.ink, tostring(style.rule),
         "r" .. TitlePage.RENDERER, is_compact(w, min_px, opts) and "c" or "f", tostring(w), tostring(h), tostring(dpi),
         ref.kind or "", ref.provider_id or "", TitlePage.displayTitle(book), TitlePage.footer(book) or "",
@@ -150,53 +170,62 @@ function TitlePage.draw(book, w, h, opts)
     TitlePage.stats.rasters = TitlePage.stats.rasters + 1
     bb:fill(style.bg)
     local dpi = Device.screen:getDPI() or 167
-    local min_px = math.max(12, math.floor(12 * dpi / 167 + 0.5))
-    -- Compact thumbnail variant for narrow slots (the 54-unit resume card).
+    local min_px = font_floor(dpi)
+    local pad = math.max(4, math.floor(w * 0.08))
     if is_compact(w, min_px, opts) then
-        local border = 1
-        bb:paintBorder(0, 0, w, h, border, style.ink, 0)
-        local pad = math.max(4, math.floor(w * 0.08))
-        local title_px = math.max(10, math.floor(w * 0.16))
+        bb:paintBorder(0, 0, w, h, 1, style.ink, 0)
+        local title_px = math.max(min_px, math.floor(w * 0.16))
         local tf, real_bold = face(title_px, "title")
-        local avail = math.max(title_px, h - 2 * pad)
+        local line_h = math.floor(tf.size * 1.25 + 0.5)
+        local lines = math.min(4, math.floor((h - 2 * pad) / line_h))
+        if lines < 1 then return bb end
         local title = balanced(TitlePage.displayTitle(book), tf, not real_bold, math.max(1, w - 2 * pad),
-            math.max(title_px, math.min(avail, math.floor(4 * title_px * 1.3))), style.ink, style.bg, 4)
+            lines * line_h, style.ink, style.bg, lines)
         local ts = title:getSize()
-        title:paintTo(bb, math.floor((w - ts.w) / 2), math.max(pad, math.floor((h - ts.h) / 2)))
-        title:free()
+        paint_text(title, bb, math.floor((w - ts.w) / 2), math.floor((h - ts.h) / 2), min_px)
         return bb
     end
-    local pad = math.max(4, math.floor(w * 0.08))
-    local band_px = math.max(10, math.min(math.floor(w * 0.115), math.max(min_px, math.floor(w * 0.075))))
+    local band_px = math.max(min_px, math.floor(w * 0.075))
     local band_h = math.floor(band_px * 1.9)
-    bb:paintRect(0, 0, w, band_h, style.band)
-    local bf = face(band_px, "band")
-    local band = TextWidget:new{text = style.name, face = bf, fgcolor = style.band_ink, max_width = w - 2 * pad}
-    local bs = band:getSize()
-    band:paintTo(bb, math.floor((w - bs.w) / 2), math.floor((band_h - bs.h) / 2))
-    band:free()
-    if style.rule then bb:paintRect(pad, band_h - 2, w - 2 * pad, 2, style.band_ink) end
     local footer_text = TitlePage.footer(book)
-    local foot_px = math.max(10, math.min(math.floor(w * 0.105), math.max(min_px, math.floor(w * 0.07))))
+    local foot_px = math.max(min_px, math.floor(w * 0.07))
     local foot = footer_text and TextWidget:new{text = footer_text, face = face(foot_px, "footer"), fgcolor = style.ink,
         max_width = w - 2 * pad}
     local foot_h = foot and foot:getSize().h or 0
     local rule_w, rule_h, gap = math.max(8, math.floor(w * 0.16)), math.max(1, math.floor(w / 100)), math.floor(w * 0.05)
     local title_px = math.max(min_px, math.floor(w * 0.12))
-    local tf, real_bold = face(title_px, "title")
+    local needed = math.floor(title_px * 1.5)
     local avail = h - band_h - 2 * pad - foot_h - rule_h - 2 * gap
+    if avail < needed then
+        if foot then foot:free(); foot = nil end
+        rule_h = 0
+        avail = h - band_h - 2 * pad
+        if avail < needed then
+            band_h = 0
+            avail = h - 2 * pad
+        end
+    end
+    if band_h > 0 then
+        bb:paintRect(0, 0, w, band_h, style.band)
+        local band = TextWidget:new{text = style.name, face = face(band_px, "band"), fgcolor = style.band_ink,
+            max_width = w - 2 * pad}
+        local bs = band:getSize()
+        paint_text(band, bb, math.floor((w - bs.w) / 2), math.floor((band_h - bs.h) / 2), min_px)
+        if style.rule then bb:paintRect(pad, band_h - 2, w - 2 * pad, 2, style.band_ink) end
+    end
+    local tf, real_bold = face(title_px, "title")
     local title = balanced(TitlePage.displayTitle(book), tf, not real_bold, w - 2 * pad,
         math.max(title_px, math.min(avail, math.floor(TitlePage.MAX_LINES * title_px * 1.3))), style.ink, style.bg)
     local ts = title:getSize()
     local top = band_h + pad + math.max(0, math.floor((avail - ts.h) * 0.4))
-    title:paintTo(bb, math.floor((w - ts.w) / 2), top)
-    title:free()
-    local y = h - pad - foot_h - gap - rule_h
-    bb:paintRect(math.floor((w - rule_w) / 2), y, rule_w, rule_h, style.ink)
+    paint_text(title, bb, math.floor((w - ts.w) / 2), top, min_px)
+    if rule_h > 0 then
+        local y = h - pad - foot_h - gap - rule_h
+        bb:paintRect(math.floor((w - rule_w) / 2), y, rule_w, rule_h, style.ink)
+    end
     if foot then
         local fs = foot:getSize()
-        foot:paintTo(bb, math.floor((w - fs.w) / 2), h - pad - fs.h)
-        foot:free()
+        paint_text(foot, bb, math.floor((w - fs.w) / 2), h - pad - fs.h, min_px)
     end
     return bb
 end

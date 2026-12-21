@@ -2,15 +2,22 @@
 dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(function(h)
     local app, screen = h.app, h.screen
     local K = require("kovelia.core.ui.kit")
+    local TitlePage = require("kovelia.core.ui.title_page")
     local BB = require("ffi/blitbuffer")
     local Button = require("ui/widget/button")
     local Text, Box = require("ui/widget/textwidget"), require("ui/widget/textboxwidget")
     local Identity = require("kovelia.domain.identity")
+    local lfs = require("libs/libkoreader-lfs")
     local json = require("rapidjson")
     local dir, output = os.getenv("KOVELIA_SHOT_DIR"), os.getenv("KOVELIA_RESULT_FILE")
     local width, height = screen:getWidth(), screen:getHeight()
     local result = {resolution = string.format("%dx%d@%d", width, height, screen:getDPI()), pages = {},
-        clicks = {}, violations = json.array()}
+        clicks = {}, violations = json.array(), font_violations = 0}
+    local floor_px = math.max(12, math.floor(12 * screen:getDPI() / 167 + 0.5))
+    local function begin_page()
+        assert(app.covers:clear(app.covers.TITLE))
+        TitlePage.resetStats()
+    end
     local function is(widget, class)
         while widget do
             if widget == class then return true end
@@ -91,17 +98,39 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         end
         check(page.primaries == ((view.primary or view.lead_button) and 1 or 0), "primary count " .. page.primaries)
         assert(page.controls > 0 and page.texts > 0 and body.h > 0)
+        local stats = TitlePage.stats
+        page.title_page_rasters, page.font_violations = stats.rasters, stats.font_violations
+        result.font_violations = result.font_violations + stats.font_violations
+        if stats.rasters > 0 then
+            local px = assert(stats.min_font_px, name .. ": no rasterized title page text")
+            page.title_page_min_font_px, page.title_page_min_dpi_floor = px, stats.min_dpi_floor
+            check(stats.font_violations == 0 and stats.min_dpi_floor == floor_px and px >= floor_px
+                and px >= 12 and px * 167 / screen:getDPI() >= 12, "title page font " .. tostring(px) .. " < " .. floor_px)
+            result.title_page_min_font_px = math.min(result.title_page_min_font_px or px, px)
+            result.title_page_min_dpi_floor = stats.min_dpi_floor
+        elseif name == "discover-web" or name == "discover-rank" or name == "search-results" or name == "detail-web"
+                or name == "shelf-reading" or name == "shelf-fav" or name == "shelf-downloads" then
+            check(false, "missing title page raster")
+        end
         if extra then return page end
         if dir then
             local gray = BB.new(width, height, BB.TYPE_BB8)
             gray:blitFrom(screen.bb, 0, 0, 0, 0, width, height)
             page.screenshot = dir .. "/" .. name .. ".png"
-            gray:writePNG(page.screenshot); gray:free()
+            -- BB8:writePNG discards the encoder status in KOReader v2026.07.1.
+            -- Remove any stale file first so a silent failure cannot pass.
+            if lfs.attributes(page.screenshot) then assert(os.remove(page.screenshot)) end
+            local ok, status = pcall(gray.writePNG, gray, page.screenshot)
+            gray:free()
+            assert(ok and status ~= false, "writePNG failed: " .. page.screenshot)
+            local bytes = lfs.attributes(page.screenshot, "size")
+            assert(bytes and bytes > 0, "empty screenshot: " .. page.screenshot)
         end
         result.pages[name] = page
         print(name, page.controls, page.rows, page.widgets, page.primaries)
     end
     local function tap(target, title, tab)
+        begin_page()
         h.tap(target)
         local view = h.page(title)
         assert(not tab or view.tab == tab)
@@ -140,11 +169,13 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     view = tap(view.chip_buttons.rank, "发现", "rank")
     assert(view.__kovelia_grid and view.hide_progress and not view.dithered and view.books[1].rank_index == 1)
     inspect("discover-rank", view)
+    begin_page()
     h.tap(view.action_buttons.search); h.submit("转生")
     local search = h.page("转生")
     assert(search.__kovelia_grid and search.hide_progress and not search.dithered and search.chip_buttons.wenku and #search.books > 0)
     inspect("search-results", search)
     search:close(); h.manager:forceRePaint()
+    begin_page()
     h.tap(view.action_buttons.search)
     local dialog = h.input(); dialog.button_table:getButtonById("close").callback()
     local history = h.page("搜索")
