@@ -8,6 +8,7 @@
 -- so a receipt settles the row only when it answers the current intent, and nothing is sent for a
 -- target while an older request is outstanding. `readback` marks a write whose outcome is unknown: the
 -- next attempt reads the site first, whatever state the row passes through until then.
+local Publication = require("kovelia.domain.publication")
 local Schema = require("kovelia.services.storage.schema")
 local JsonFast = require("kovelia.core.infra.json_fast")
 local Config = require("kovelia.core.config")
@@ -721,12 +722,11 @@ function AccountDB:commitPublication(p, keep)
             encode(p.chapters or {}), p.pinned and 1 or 0, now, now)
         if not ok then return nil, e end
         local rows, re = d:queryAll("SELECT " .. PUB_COLS .. [[ FROM publications
-            WHERE book_key = ? AND kind = ? AND family_key = ? AND profile_key = ? AND archived = 0 AND pub_id <> ?
-            ORDER BY seq DESC;]], {p.book_key, p.kind, p.family_key, p.profile_key, p.pub_id})
+            WHERE book_key = ? AND kind = ? AND family_key = ? AND profile_key = ? AND archived = 0
+            ORDER BY seq DESC;]], {p.book_key, p.kind, p.family_key, p.profile_key})
         if re then return nil, re end
-        local old = {}
-        for i = (keep or 2), #rows do old[#old + 1] = pub_row(rows[i]) end
-        return {stale = old}
+        if #rows <= (keep or 2) then return {stale = {}} end
+        return {stale = Publication.staleRevisions(pub_rows(rows), keep or 2)}
     end)
 end
 

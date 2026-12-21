@@ -4,6 +4,8 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 runtime=${KOREADER_DIR:-/opt/esjzone-dev/koreader-v2026.07.1/lib/koreader}
 suite=${1:-load}
 [[ "$suite" =~ ^[a-z-]+$ ]] && test -f "$repo/spec/koreader/$suite.lua"
+# The serial-download scenarios exercise multiple full Worker runs and native reader opens.
+if [[ "$suite" == ui-toc-download ]]; then KOVELIA_SUITE_TIMEOUT=${KOVELIA_SUITE_TIMEOUT:-150}; fi
 if [[ "$suite" == ui-audit ]]; then
     plan="$repo/../ebooks/novelia/refactor-v2"
     export KOVELIA_FIXTURES=${KOVELIA_FIXTURES:-$plan/benchmarks/fixtures}

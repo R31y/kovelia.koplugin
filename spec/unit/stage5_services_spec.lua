@@ -248,6 +248,7 @@ return function(t)
             local pub = result(function(cb) app.reading:prefetchNext(book, "a", cb) end)
             t.eq(pub and pub.path, n == 2 and c.path or n == 1 and b.path or nil)
         end
+        fragment(app, store, "b", profile.key, {"sakura"})
         local plan = app.download:planSummary(book, {"a", "b", "c"}, profile)
         t.eq(plan.selected, 3); t.eq(plan.skipped_downloaded, 1); t.eq(plan.to_download, 2); t.eq(#plan.slices, 1); t.ok(plan.packaging_desc)
         app:close()
@@ -314,6 +315,35 @@ return function(t)
         app:close()
     end)
 
+    t.test("Download.planSummary and Library.commitPublication: incomplete text retries and unique pinned coverage survives", function()
+        local app, store = application()
+        local profile = assert(app.reading:profile(book))
+        local function revision(first, last)
+            local chapters = {}
+            for i = first, last do chapters[#chapters+1] = {chapter_id=tostring(i)} end
+            local data = first .. "-" .. last
+            return assert(app.library:commitPublication(store, {book_key=ref.key, kind="volume", family_key="V#1",
+                profile_key=profile.key, title=data, chapters=chapters, pinned=true},
+                file(tmp .. "/staged", data), Hash.sha256(data), #data))
+        end
+        local initial = revision(1, 20)
+        local f = fragment(app, store, "1", profile.key, {"sakura"})
+        f.complete = false; assert(store:putFragment(f))
+        fragment(app, store, "2", profile.key, {"sakura"})
+        local plan = assert(app.download:planSummary(book, {"1", "2", "21"}, profile, true))
+        t.eq(plan.skipped_downloaded, 1); t.eq(plan.to_download, 2)
+        assert(store:deleteFragment(ref.key, "1", profile.key))
+        for n = 21, 22 do
+            revision(2, n)
+            local old = assert(store:getPublication(initial.pub_id), "unique chapter 1 retired")
+            t.ok(old.pinned and not old.archived and app.library:exists(old.path))
+        end
+        t.eq(#store:listPublications(ref.key), 3)
+        revision(1, 22)
+        t.eq(#store:listPublications(ref.key), 2); t.ok(not app.library:exists(initial.path))
+        app:close()
+    end)
+
     t.test("Download: growing volumes keep one job and budget full coverage; range removal is family scoped", function()
         local app, store = application()
         local queue, profile = app.download, assert(app.reading:profile(book))
@@ -327,7 +357,10 @@ return function(t)
                 local job = assert(queue:enqueue(book, {kind="volume", family_key="V", chapter_ids=ids}))
                 first = first or job.job_id
                 t.eq(job.job_id, first); t.eq(#store:listJobs(), 1); t.eq(store:getJob(first).progress.total, n)
-                for i = n == 20 and 1 or n, n do publish(app, store, tostring(i), true) end
+                for i = n == 20 and 1 or n, n do
+                    publish(app, store, tostring(i), true)
+                    fragment(app, store, tostring(i), profile.key, {"sakura"})
+                end
             end
         end
         t.eq(queue:planSummary(book, ids, profile, true).to_download, 0)

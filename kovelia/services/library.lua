@@ -9,6 +9,7 @@
 -- only they use; fragments and illustrations nothing refers to any more are removed with them. A
 -- fragment that a running operation still needs (a queued or running download, a chapter being
 -- packed) is never collected, and a failed query stops the collection.
+local Publication = require("kovelia.domain.publication")
 local Hash = require("kovelia.core.infra.hash")
 local Errors = require("kovelia.core.domain.errors")
 
@@ -263,12 +264,12 @@ function Library:_stillStale(store, item)
     if item.kind == "beyond" then return beyond(cur, item.scope) end
     local pubs, err = store:listPublications(cur.book_key, cur.profile_key)
     if not pubs then return nil, err end
-    local rank = 0
+    local family = {}
     for _, p in ipairs(pubs) do
-        if p.kind == cur.kind and p.family_key == cur.family_key and not p.archived then
-            rank = rank + 1
-            if p.pub_id == cur.pub_id then return rank > Library.KEEP_REVISIONS end
-        end
+        if p.kind == cur.kind and p.family_key == cur.family_key then family[#family + 1] = p end
+    end
+    for _, p in ipairs(Publication.staleRevisions(family, Library.KEEP_REVISIONS)) do
+        if p.pub_id == cur.pub_id then return true end
     end
     return false
 end

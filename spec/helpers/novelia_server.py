@@ -298,7 +298,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     WEB["hameln/%d" % (1000 + i)] = WEB["hameln/100"]
                     WENKU["%024x" % (1000 + i)] = next(iter(WENKU.values()))
             elif op == "serial":
-                WEB[c["key"]] = {"title": "连载", "chapters": [str(i + 1) for i in range(c["count"])]}
+                WEB[c["key"]] = {"title": "连载", "chapters": [str(i + 1) for i in range(c["count"])],
+                                 "first": c.get("first", "1")}
             elif op == "clear_log":
                 state["log"] = []
             elif op in ("status", "drop", "delay"):
@@ -453,7 +454,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if len(parts) == 6 and parts[4] == "chapter":
                 if parts[5] not in w["chapters"] and parts[5] != "imgbudget":
                     return 500, "500: 章节不在目录中", None
-                dto = chapter_dto(parts[5], "http://127.0.0.1:%d" % self.server.server_address[1])
+                cid = w.get("first", "1") if parts[5] == "1" else parts[5]
+                dto = chapter_dto(cid, "http://127.0.0.1:%d" % self.server.server_address[1])
                 return 200, {k: v for k, v in dto.items() if v is not None}, None
         if path == "/api/wenku":
             items = [wenku_outline(n, user) for n in WENKU]

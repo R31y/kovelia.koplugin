@@ -8,10 +8,8 @@
 -- arrives after the reconnect) leave the job queued; it continues on resume or reconnect. A failed
 -- connection while online is a failure: a web chapter is recorded on the job, a wenku volume is tried
 -- again after 5 and 30 s, then the job fails. Retrying runs the same job: stored chapters are not
--- fetched again. Chapters are packed in runs of consecutive successes, so a book never skips a chapter
--- that failed. A run that fetched every chapter retires the family's books it no longer produces
--- (like old revisions: an opened or annotated file is archived, never deleted); a partial run retires
--- nothing.
+-- fetched again unless incomplete. Pack consecutive readable chapters, retaining old text on failed
+-- volume refreshes. Only a complete run may retire surplus slices.
 local Packaging = require("kovelia.core.domain.packaging")
 local Hash = require("kovelia.core.infra.hash")
 local Errors = require("kovelia.core.domain.errors")
@@ -400,9 +398,14 @@ function Download:_run(run, book)
                 -- the chapter is fetched again when the job continues.
                 if lifecycle(err) then return self:_requeue(run) end
                 job.progress.failed[id] = code or "FAILED"
+                job.progress.done[id] = nil
+                -- A failed refresh may still have readable text from an earlier download.
+                if spec.kind == "volume" then f = self.library:fragment(ctx.store, job.book_key, id, profile.key) end
             else
                 job.progress.failed[id] = nil
                 job.progress.done[id] = true
+            end
+            if f then
                 fetched[id] = f
                 run.pins[#run.pins + 1] = self.library:pinFiles(Library.filesOf(f))
             end
@@ -471,7 +474,7 @@ function Download:planSummary(book, chapter_ids, profile, whole_volume)
         local f = stats[id] or {}
         local item = {entry = id, xhtml_bytes = f.bytes, assets = f.assets}
         if whole_volume then coverage[#coverage + 1] = item end
-        if not downloaded[id] then items[#items + 1] = item end
+        if not downloaded[id] or not stats[id] then items[#items + 1] = item end
     end
     local slices = Packaging.slice(items, self.limits)
     local count = whole_volume and #Packaging.slice(coverage, self.limits) or #slices

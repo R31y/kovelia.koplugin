@@ -127,6 +127,64 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.plugin:onNetworkConnected()
     print("PASS downloads: the surviving range opens in flight mode after deleting its sibling")
 
+    local function openFirst(ref, chapter)
+        assert(app:clearStorage("page_cache"))
+        h.plugin:onNetworkDisconnected()
+        h.ctl{op = "clear_log"}
+        local shelf = screens:openShelf("downloaded")
+        h.wait(function() return h.top() == shelf and not shelf.loading end, "downloaded shelf")
+        for i, item in ipairs(shelf.books) do
+            if item.ref.key == ref.key then
+                shelf:goToPage(math.ceil(i / shelf.page_size)); h.manager:forceRePaint()
+                h.tap(shelf.cells[(i - 1) % shelf.page_size + 1])
+                local detail = h.page("作品详情")
+                assert(detail.book.offline_fallback)
+                h.tap(detail.primary)
+                local ui = h.reader()
+                local port = h.plugin.port()
+                assert(port.publication.pinned and not port.publication.archived and port:position().chapter_id == chapter)
+                ui:onClose()
+                assert(#h.log() == 0)
+                h.plugin:onNetworkConnected()
+                return
+            end
+        end
+        error("missing downloaded book")
+    end
+    local function incompleteVolume()
+        local ref = Identity.book("web", "hameln", "images")
+        local task, initial
+        for n = 20, 22 do
+            h.ctl{op = "serial", key = "hameln/images", count = n, first = n == 20 and "img10" or nil}
+            local work = h.call(function(done) app.catalog:freshDetail(ref, done) end)
+            local v = work.toc.volumes[1]
+            if n > 20 then
+                local estimate = assert(queue:planSummary(work, v.chapter_ids, task.spec.profile, true))
+                assert(estimate.skipped_downloaded == n - 2 and estimate.to_download == 2, "incomplete chapter skipped")
+                h.ctl{op = "status", prefix = "/api/novel/hameln/images/chapter/1", status = 500}
+            end
+            task = assert(queue:enqueue(work, {kind = "volume", family_key = v.key, chapter_ids = v.chapter_ids}))
+            finished(task, n == 20 and "done" or "partial")
+            local f = assert(store:getFragment(ref.key, "1", task.spec.profile.key))
+            assert(f.complete == false and #f.assets > 0)
+            local pub = assert(app.library:findChapter(store, ref.key, "1", task.spec.profile.key), "unique chapter 1 retired")
+            assert(pub.pinned and not pub.archived and app.library:exists(pub.path))
+            if n == 20 then initial = pub
+            else
+                assert(store:getJob(task.job_id).progress.failed["1"])
+                openFirst(ref, "1")
+            end
+        end
+        local pubs = store:listPublications(ref.key)
+        assert(#pubs == 2 and #pubs[1].chapters == 22 and #pubs[2].chapters == 21, "old text not packed")
+        assert(queue:retry(nil, task)); finished(task, "done")
+        assert(store:getFragment(ref.key, "1", task.spec.profile.key).complete)
+        pubs = store:listPublications(ref.key)
+        assert(#pubs == 2 and #pubs[1].chapters == 22 and not store:getPublication(initial.pub_id))
+        print("PASS incomplete volume: real missing image, two partial rebuilds, offline ReaderReady twice, successful retry")
+    end
+    incompleteVolume()
+
     local function serial(name, limit, retry, bookmark)
         local ref = Identity.book("web", "hameln", name)
         local key, first_job, marked, work = "hameln/" .. name
