@@ -72,8 +72,10 @@ local function local_item(history, store, p, site)
     item.updated_at = item.updated_at or toc and toc.updated_at or d.sync_at
     if toc then
         item.ordinal = Toc.ordinalOf(toc, p.chapter_id)
-        item.total = 0
-        for _, v in ipairs(toc.volumes) do item.total = item.total + #v.chapter_ids end
+        local toc_total = 0
+        for _, v in ipairs(toc.volumes) do toc_total = toc_total + #v.chapter_ids end
+        -- A list can already include new chapters missing from the persisted catalog.
+        item.total = math.max(toc_total, type(item.total) == "number" and item.total or 0)
         if item.ordinal then item.ratio = item.ordinal / item.total end
     elseif p.kind == "wenku" then
         for i, volume in ipairs(d.volumes or {}) do

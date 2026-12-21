@@ -106,6 +106,29 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     view = h.page("书架")
     print("PASS follow: two history pages include unfavorited works without detail requests")
 
+    local function newerTotals()
+        local ref = require("kovelia.domain.identity").book("web", "hameln", "501")
+        h.ctl{op = "serial", key = "hameln/501", count = 10}
+        h.call(function(cb) app.catalog:freshDetail(ref, cb) end)
+        assert(app.sync:recordReading(ref, "10", {}, "连载", {intent = false}))
+        h.ctl{op = "serial", key = "hameln/501", count = 12}
+        h.ctl{op = "set_favorite", user = "alice", kind = "web", key = "hameln/501", folder = "default"}
+        assert(store:invalidateCache{kinds = {"favorites", "history"}})
+        h.ctl{op = "clear_log"}
+        local no_io = h.measureShelf()
+        for _, mode in ipairs({"网站", "合并"}) do
+            h.choose(view, "mode", mode); view = h.page("书架")
+            assert(h.shelfRatio(view, ref) == 10/12, "old catalog replaced newer history total")
+            local item = view.lead.book
+            assert(item.ref.key == ref.key and item.total == 12 and item.new_k == 2 and item.meta:find("新 2 · 83%%"))
+        end
+        h.choose(view, "mode", "本机"); view = h.page("书架")
+        for _, req in ipairs(h.log()) do assert(not req.path:match("^/api/novel/"), "unexpected detail request") end
+        no_io()
+        print("PASS newer total: site and merged history retain 10/12, 83%, new 2 with zero detail requests and file probes")
+    end
+    newerTotals()
+
     local wenku = h.call(function(cb) app.catalog:wenkuDetail({novel_id = nid}, cb) end)
     local job = assert(app.download:enqueue(wenku, {kind = "wenku", volume_id = "第一卷.epub"}))
     assert(view.progress_strip and view.progress_strip.text:find("下载中", 1, true))
@@ -151,8 +174,11 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(h.shelfRatio(view, wenku.ref) == volume_ratio, "wenku favorite progress")
     h.choose(view, "kind", "网络")
     view = h.page("书架")
+    h.ctl{op = "clear_log"}
     h.choose(view, "folder", "全部")
     view = h.page("书架")
+    for _, req in ipairs(h.log()) do assert(not req.path:match("^/api/novel/"), "unexpected favorite detail request") end
+    assert(h.shelfRatio(view, require("kovelia.domain.identity").book("web", "hameln", "501")) == 10/12, "favorite total")
     assert(h.shelfRatio(view, book.ref) == web_ratio and h.shelfRatio(view, require("kovelia.domain.identity").book("web", "syosetu", "n200")) == 0,
         "web favorite progress")
     check()

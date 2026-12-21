@@ -192,6 +192,8 @@ return function(t)
         local toc = {{chapterId="a"}, {chapterId="b"}}
         for i = 3, 10 do toc[i] = {chapterId=tostring(i)} end
         cached(store, "web_detail", {provider_id="syosetu", novel_id="a"}, {toc=toc, sync_at=5})
+        assert(store:putTocState(ref.key, Toc.normalize(toc).state))
+        assert(app.sync:recordReading(ref, "10", {}, "连载", {intent=false}))
         local function item(id, total, updated)
             local work = Identity.book("web", "syosetu", id)
             assert(app.history:markSeen(work.key, 10))
@@ -210,9 +212,17 @@ return function(t)
                 end)
             end)
         end
+        local function check_total(entry)
+            t.eq(entry.total, 12); t.eq(entry.ordinal, 10); t.eq(entry.ratio, 10/12)
+        end
+        for _, mode in ipairs({"site", "merged"}) do
+            local history = result(function(cb) app.history:readingList(mode, {cache_only=true}, cb) end)
+            t.eq(history[1].ref.key, ref.key); check_total(history[1])
+        end
+        check_total(app.history:projectProgress({item("a", 12, 40)})[1])
         local list = updates(false)
         t.eq(#list, 3); t.eq(list[1].ref.key, ref.key); t.eq(list[1].updated_at, 40)
-        t.eq(list[1].ordinal, 2); t.eq(list[1].progress.chapter_id, "b")
+        t.eq(list[1].ordinal, 10); t.eq(list[1].progress.chapter_id, "10")
         t.eq(list[2].novel_id, "first"); t.eq(list[3].novel_id, "second")
         for _, entry in ipairs(list) do t.eq(entry.new_k, 2) end
         assert(store:invalidateCache{kinds={"history"}})
