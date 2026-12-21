@@ -129,13 +129,28 @@ function Detail:favorite()
     end, {max_age = app.catalog.MAX_AGE.folders, cache_only = app:isOffline()})
 end
 
+-- A synthetic catalog describes the files available at the time it was built.
+function Detail:downloadsChanged()
+    if self.closed or not self.book then return end
+    if not self.book.offline_fallback then return self:update(self.book) end
+    local app, root = self.screens.app, self.screens.root
+    local book, e = app.reading:offlineBook(app:account(), self.book.ref)
+    if root and root.tab == "downloaded" and root.reload then root.reload() end
+    if book then return self:update(book) end
+    self.book, self.primary, self.current, self.volume_pages = nil, nil, nil, nil
+    self.total, self.download_count, self.preview, self.downloaded = 0, 0, {}, {}
+    self.snapshot = {readable = 0, contiguous_to = 0, downloaded_set = {}}
+    self.empty_text = e.code == "NOT_CACHED" and "暂无可用的下载内容" or Messages.text(e)
+    self:refreshBody()
+end
+
 function Detail:volumeMenu(i)
     local screens, book = self.screens, self.book
     local id, profile = book.detail.volumes[i].volume_id, self.profiles[i]
     if not profile then return screens:error(self.errors[i]) end
     local spec = {kind = "wenku", volume_id = id, family_key = id, title = id, profile = profile}
     if self.downloaded[i] then
-        return Downloads.remove(screens, book.ref.key, id, function() self:update(book) end, {volume_id = id, profile_key = profile.key})
+        return Downloads.remove(screens, book.ref.key, id, function() self:downloadsChanged() end, {volume_id = id, profile_key = profile.key})
     end
     screens:confirm("下载「" .. id .. "」？", function()
         local job, e = screens.app.download:enqueue(book, spec)
@@ -208,7 +223,7 @@ function Detail:more()
         screens:menu("缓存信息", {{text = string.format("出版物 %d · 归档 %d · 共 %s", b and b.file_count or 0,
             b and b.archived_count or 0, Downloads.size(bytes))}, {text = "离线可读 " .. readable .. " " .. self.unit},
             {text = "删除本书已下载内容", callback = function()
-                Downloads.remove(screens, ref.key, Meta.workTitle(book), function() self:update(book) end)
+                Downloads.remove(screens, ref.key, Meta.workTitle(book), function() self:downloadsChanged() end)
             end}})
     end
     screens:menu("更多", {{text = "语言与译源", callback = language},
@@ -344,7 +359,7 @@ function Detail:update(book)
             if id == target then self.current = i end
             local profile, err = app.reading:profile(book, id)
             self.profiles[i], self.errors[i] = profile, err
-            if profile and (book.offline_fallback or pinned[id .. profile.key]) then
+            if profile and pinned[id .. profile.key] then
                 self.downloaded[i], self.download_count = true, self.download_count + 1
             end
         end
@@ -363,7 +378,7 @@ function Detail.open(screens, ref)
         empty_text = "正在加载…", actions = {{key = "refresh", text = "刷新", icon = "refresh", callback = reload},
             {key = "more", text = "…", callback = function() view:more() end}}}
     local unsubscribe = screens.app:onDownloadChange(function(job)
-        if view.book and job and job.book_key == ref.key and (job.state == "done" or job.state == "partial") then view:update(view.book) end
+        if view.book and job and job.book_key == ref.key and (job.state == "done" or job.state == "partial") then view:downloadsChanged() end
     end)
     view.on_close = function() unsubscribe(); screens.app.covers:drop(view) end
     screens:showWindow(view)
