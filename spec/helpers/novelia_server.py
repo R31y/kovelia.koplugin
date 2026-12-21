@@ -292,6 +292,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 state["limit"] = c.get("limit", 90)
             elif op == "ui_catalog":
                 state["ui_catalog"] = True
+            elif op == "paged_catalog":
+                state["paged"] = True
+                for i in range(50):
+                    WEB["hameln/%d" % (1000 + i)] = WEB["hameln/100"]
+                    WENKU["%024x" % (1000 + i)] = next(iter(WENKU.values()))
             elif op == "serial":
                 WEB[c["key"]] = {"title": "连载", "chapters": [str(i + 1) for i in range(c["count"])]}
             elif op == "clear_log":
@@ -383,6 +388,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     item["content"] = ("谢谢翻译，期待下一话！", "前面埋下的伏笔终于回收了。", "从第一卷一路读到这里，辛苦了。",
                                        "这一话的对话很有意思。", "原来是这样的结局啊。")[item["id"] % 5]
             return 200, {"total": total, "items": items}, None
+        if state.get("paged") and path in ("/api/novel", "/api/wenku"):
+            page, size = int(q["page"]), int(q["pageSize"])
+            # Model a list that shifted by one book while the reader was offline.
+            start = 1000 + page * (size - 1)
+            items = [outline("hameln/%d" % n, user) if path == "/api/novel" else wenku_outline("%024x" % n, user)
+                     for n in range(start, start + size)]
+            return 200, {"items": items, "pageNumber": 2}, None
         # Novels.
         if path == "/api/novel":
             level = int(q.get("level", "0"))

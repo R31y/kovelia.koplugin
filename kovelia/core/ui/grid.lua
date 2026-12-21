@@ -79,10 +79,20 @@ function Grid:pageCount()
     local full = math.max(1, math.ceil(#self.books / self.page_size))
     if self.on_next and #self.books >= self.page_size then
         -- A refresh anchored on the trailing partial screen keeps it until more books arrive.
-        if self._keep_partial then return full end
+        if self._keep_partial or self._show_partial then return full end
         return math.floor(#self.books / self.page_size)
     end
     return full
+end
+-- A failed prefetch makes the tail reachable, but only an explicit turn may move the reader.
+function Grid:releaseTail()
+    local advance = self.advance_pending
+    self._show_partial, self.advance_pending = true, nil
+    if advance and self.page < self:pageCount() then
+        self.page = self.page + 1
+        self:refreshBody()
+        self:queueCovers()
+    else self:refreshPager() end
 end
 function Grid:onPrevPage()
     self.advance_pending = nil
@@ -253,12 +263,13 @@ function Grid:updateBooks(books, anchor, reset_missing, changed)
     -- Whether the screen being left was short (a refresh-anchored trailing screen): measured on
     -- the screen itself, so a repack since then cannot make a stale answer.
     local was_partial = #shown > 0 and #shown < self.page_size
-    self._keep_partial = nil
-    if self.advance_pending then
+    self._keep_partial, self._show_partial = nil, nil
+    if self.advance_pending and not was_partial then
         self.advance_pending = nil
         -- A partial screen first fills with the newly arrived books.
-        if not was_partial and self.page < self:pageCount() then self.page = self.page + 1 end
+        if self.page < self:pageCount() then self.page = self.page + 1 end
     elseif first then
+        self.advance_pending = nil
         local page = self:_pageOf(first)
         if page then
             self.page = page
@@ -322,6 +333,6 @@ end
 function Grid:onPageChanged()
     self:queueCovers()
     -- Fetch the next website page early, from the second-to-last screen.
-    if self.on_next and self.page >= self:pageCount() - 1 then self.on_next(self, false) end
+    if not self._show_partial and self.on_next and self.page >= self:pageCount() - 1 then self.on_next(self, false) end
 end
 return Grid

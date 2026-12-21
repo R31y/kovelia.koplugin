@@ -245,7 +245,7 @@ function Screens:load(view, request, render, opts)
         if failure and not notice then notice = {text = Messages.text(failure)} end
         if opts.hint then notice = {text = opts.hint .. (notice and " · " .. notice.text or "")} end
         if not value then
-            view.advance_pending = nil
+            if opts.append and view.__kovelia_grid then view:releaseTail() else view.advance_pending = nil end
             notice = notice or {text = Messages.text(err)}
             notice.action, notice.callback = "重试", opts.retry
             if not view.has_data then
@@ -321,9 +321,15 @@ function Screens:bookList(view, request, options)
                 last = page
             else last = math.max(last, page) end
             local books, old_size, old_page = {}, 0, view.page
+            local seen = {}
             for i = 0, last do
                 if i == page then old_size = #books end
-                for _, book in ipairs(pages[i]) do books[#books+1] = book end
+                for _, book in ipairs(pages[i]) do
+                    if not seen[book.ref.key] then
+                        books[#books+1] = book
+                        seen[book.ref.key] = true
+                    end
+                end
             end
             if options.prepare then options.prepare(books, old_size + 1) end
             view.on_next = pages[last].more and next_page or nil
@@ -346,7 +352,7 @@ function Screens:bookList(view, request, options)
             advance = false
         end
         self:load(view, function(done, opts) request(page, done, opts) end, render,
-            {local_only = options.local_only, max_age = options.max_age, refresh = refresh, hint = options.hint,
+            {append = page > last, local_only = options.local_only, max_age = options.max_age, refresh = refresh, hint = options.hint,
                 retry = function() view.advance_pending = advance; fetch(page, advance, true) end})
     end
     view.reload = function() fetch(0, false, true) end

@@ -86,4 +86,33 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     for _, request in ipairs(h.log()) do if request.path == "/api/novel/rank/kakuyomu" then count = count + 1 end end
     assert(count == 1)
     print("PASS discovery: rank title-page grid, linked filters, continuous ranks, cached turns and single-page source")
+
+    h.ctl{op = "paged_catalog"}
+    for _, kind in ipairs({"web", "wenku"}) do
+        local size = kind == "web" and 20 or 24
+        h.screens:openDiscover(kind)
+        view = h.page("发现")
+        assert(view.page_size == 9 and #view.books == size and view:pageCount() == 2)
+        for i = 19, size do h.call(function(cb) h.app.catalog:freshDetail(view.books[i].ref, cb) end) end
+        h.plugin:onNetworkDisconnected()
+        h.tap(view.next_button)
+        assert(view.page == 2)
+        h.tap(view.next_button)
+        assert(view.page == 3 and #view.cells == size - 18 and view.notice.callback, "unreachable partial " .. kind .. " tail")
+        local first = view.books[19].ref.key
+        for i = 19, size do
+            h.tap(view.cells[i - 18])
+            local detail = h.page("作品详情")
+            assert(detail.book.ref.key == view.books[i].ref.key)
+            detail:close(); h.manager:forceRePaint()
+        end
+        h.plugin:onNetworkConnected()
+        h.tap(view.next_button)
+        view = h.page("发现")
+        assert(view.page == 3 and #view.cells == 9 and view.cells[1].book.ref.key == first and not view._show_partial)
+        assert(#view.books == size * 2 - 1 and not view.on_next)
+        local keys = {}
+        for _, item in ipairs(view.books) do assert(not keys[item.ref.key]); keys[item.ref.key] = true end
+        print("PASS discovery: offline " .. kind .. " tail, clickable books 19-" .. size .. ", anchored retry without duplicates")
+    end
 end)
