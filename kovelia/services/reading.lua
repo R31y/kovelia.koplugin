@@ -85,8 +85,13 @@ function Reading:offlineBook(store, ref, scope)
     local pubs, err = store:listPublications(ref.key, nil, {include_archived = true})
     if not pubs then return nil, err end
     local downloads, ids, titles, profiles = {}, {}, {}, {}
+    local selected
+    if scope and scope.chapter_ids then
+        selected = {}
+        for _, id in ipairs(scope.chapter_ids) do selected[id] = true end
+    end
     local function add(id, pub, title)
-        if downloads[id] then return end
+        if downloads[id] or selected and not selected[id] then return end
         downloads[id], ids[#ids + 1], titles[id] = pub, id, title
     end
     -- Newest first within each class; a protected archive cannot displace a live download.
@@ -107,12 +112,12 @@ function Reading:offlineBook(store, ref, scope)
     end
     if #ids == 0 then return nil, Errors.new("NOT_CACHED", "没有可用的下载文件") end
     local book = {ref = ref, offline_fallback = true, downloads = downloads}
-    local jobs, je = store:listJobs()
+    local jobs, je = store:listJobs(ref.key)
     if not jobs then return nil, je end
     local headings, meta = {}, {}
     for _, job in ipairs(jobs) do
         local spec = job.spec
-        if job.book_key == ref.key and spec.profile and profiles[spec.profile.key] then
+        if spec.profile and profiles[spec.profile.key] then
             meta = spec.meta or meta
             if spec.kind == "volume" then headings[spec.family_key] = spec.title end
         end

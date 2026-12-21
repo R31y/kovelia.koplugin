@@ -380,6 +380,26 @@ return function(t)
         app:close()
     end)
 
+    t.test("Download.enqueue: a range cannot reuse another selection's family or read outside its own selection", function()
+        local app, store = application()
+        local queue = app.download
+        local a = assert(queue:enqueue(book, {kind="range", family_key="F", chapter_ids={"a", "b"}}))
+        local subset = {kind="range", family_key="F", chapter_ids={"b"}}
+        local b = assert(queue:enqueue(book, subset))
+        t.ok(a.job_id ~= b.job_id and a.spec.family_key ~= b.spec.family_key)
+        t.eq(queue:enqueue(book, subset).job_id, b.job_id); t.eq(#store:listJobs(ref.key), 2)
+        local pub = assert(app.library:commitPublication(store, {book_key=ref.key, kind="range", family_key="F#1",
+            profile_key=a.spec.profile.key, title="range", chapters={{chapter_id="a"}, {chapter_id="b"}}, pinned=true},
+            file(tmp .. "/staged", "ab"), Hash.sha256("ab"), 2))
+        -- Even a legacy family with a broader publication must respect the selected target.
+        local scope = queue.scopeOf(b)
+        scope.family_key = "F"
+        local local_book = assert(app.reading:offlineBook(store, ref, scope))
+        t.eq(local_book.first_downloaded, "b"); t.eq(local_book.downloads.a, nil)
+        t.eq(queue:removeJob(b.job_id, {remove_files=true}).deleted, 0); t.ok(app.library:exists(pub.path))
+        app:close()
+    end)
+
     t.test("Library/Download: retire pinned files, preserve annotated archives and progress, reclaim prefetch and orphans", function()
         local app, store = application()
         local a, b, c = publish(app, store, "a", true), publish(app, store, "b", true), publish(app, store, "c", false)

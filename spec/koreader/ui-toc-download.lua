@@ -151,6 +151,53 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         end
         error("missing downloaded book")
     end
+    local function partialRange()
+        local ref = Identity.book("web", "hameln", "ranges")
+        h.ctl{op = "serial", key = "hameln/ranges", count = 2}
+        local work = h.call(function(done) app.catalog:freshDetail(ref, done) end)
+        local function failFirst()
+            h.ctl{op = "status", prefix = "/api/novel/hameln/ranges/chapter/1", status = 500}
+        end
+        failFirst()
+        local toc = screens:openToc(ref, work)
+        h.wait(function() return h.top() == toc end, "range catalog")
+        h.tap(toc.toolbar_buttons.download); h.pick("手动勾选")
+        local selection = h.page("手动勾选")
+        h.tap(selection._entry_of[1].widget); h.tap(selection._entry_of[2].widget)
+        h.tap(selection.footer_button); h.confirm(true)
+        local a = assert(store:listJobs(ref.key)[1])
+        finished(a, "partial")
+        assert(store:getJob(a.job_id).progress.failed["1"] and #store:listPublications(ref.key)[1].chapters == 1)
+        h.wait(function() return h.top() == toc end, "range queued"); toc:close()
+        local detail = screens:openDetail(ref)
+        h.wait(function() return h.top() == detail and detail.book end, "range detail")
+        failFirst()
+        h.tap(detail.action_buttons.more); h.pick("更新已下载内容")
+        local jobs = store:listJobs(ref.key)
+        assert(#jobs == 1 and jobs[1].job_id == a.job_id and jobs[1].spec.refresh and #jobs[1].spec.chapter_ids == 2,
+            "partial refresh split the range job")
+        finished(a, "partial")
+        h.wait(function() return h.top() == detail end, "range refresh"); detail:close()
+        local manager = screens:openDownloads(); h.wait(function() return h.top() == manager end, "range retry")
+        h.pick(a.spec.title); h.pick("重试"); finished(a, "done")
+        local owned = assert(app.library:findChapter(store, ref.key, "1", a.spec.profile.key))
+        local b = assert(queue:enqueue(work, {kind = "range", title = "仅第二话", chapter_ids = {"2"}, family_key = a.spec.family_key}))
+        finished(b, "done")
+        assert(b.spec.family_key ~= a.spec.family_key and #store:listJobs(ref.key) == 2)
+        h.plugin:onNetworkDisconnected()
+        h.pick("仅第二话"); h.pick("阅读")
+        local ui = h.reader()
+        assert(h.plugin.port():position().chapter_id == "2" and h.plugin.port().publication.family_key == b.spec.family_key .. "#1")
+        ui:onClose()
+        manager = screens:openDownloads(); h.wait(function() return h.top() == manager end, "delete range")
+        h.pick("仅第二话"); h.pick("删除任务及下载"); h.confirm(true); manager:close()
+        assert(not store:getJob(b.job_id) and store:getJob(a.job_id) and app.library:exists(owned.path))
+        assert(store:getPublication(owned.pub_id).pinned and not store:getPublication(owned.pub_id).archived)
+        openFirst(ref, "1")
+        print("PASS partial range: refresh and retry in place, subset ReaderReady and deletion preserve chapter 1 offline")
+    end
+    partialRange()
+
     local function incompleteVolume()
         local ref = Identity.book("web", "hameln", "images")
         local task, initial

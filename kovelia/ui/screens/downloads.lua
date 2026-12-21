@@ -83,7 +83,8 @@ function Downloads.remove(screens, key, title, reload, scope, job)
     screens:confirm(text .. "\n" .. table.concat(revisions, "\n"), commit, {ok_text = "删除"})
 end
 
--- Recover the original families and profiles from actual pinned publications, not job history.
+-- Pinned files select the families. A partial range must refresh its original selection,
+-- not create a second job for the subset that happened to succeed.
 function Downloads.update(screens, book)
     local app = screens.app
     local pubs, e = app:account():listPublications(book.ref.key)
@@ -106,12 +107,26 @@ function Downloads.update(screens, book)
             for _, c in ipairs(pub.chapters) do spec.members[c.chapter_id] = true end
         end
     end
+    local jobs, je = app:account():listJobs(book.ref.key)
+    if not jobs then return screens:error(je) end
+    for _, job in ipairs(jobs) do
+        local original = job.spec
+        if original.kind == "range" then
+            local spec = families[Identity.pack(original.profile.key, original.kind, original.family_key)]
+            if spec then spec.original = original end
+        end
+    end
     local n = 0
     for _, spec in ipairs(specs) do
-        for _, chapter in ipairs(book.toc and book.toc.chapters or {}) do
-            if spec.members[chapter.id] then spec.chapter_ids[#spec.chapter_ids + 1] = chapter.id end
+        if spec.original then
+            spec.chapter_ids, spec.title = spec.original.chapter_ids, spec.original.title
+        else
+            if spec.kind == "range" then spec.family_key = nil end
+            for _, chapter in ipairs(book.toc and book.toc.chapters or {}) do
+                if spec.members[chapter.id] then spec.chapter_ids[#spec.chapter_ids + 1] = chapter.id end
+            end
         end
-        spec.members = nil
+        spec.members, spec.original = nil, nil
         if spec.volume_id or #spec.chapter_ids > 0 then
             local job, err = app.download:enqueue(book, spec)
             if not job then return screens:error(err) end

@@ -84,6 +84,34 @@ end
 -- The time a job waits for before its next attempt; kept in progress (persisted with the job).
 local function retry_at(job) return job.progress and job.progress.retry_at or 0 end
 
+-- A range family is also its deletion boundary. Even an explicitly supplied name may not
+-- alias another job, including a caller-supplied name that collides with a derived one.
+local function range_family(store, book_key, spec)
+    local jobs, e = store:listJobs(book_key)
+    if not jobs then return nil, e end
+    local occupied = {}
+    for _, job in ipairs(jobs) do
+        local other = job.spec
+        if other.kind == "range" and other.profile.key == spec.profile.key then
+            occupied[other.family_key] = job.job_id
+        end
+    end
+    local function available()
+        local owner = occupied[spec.family_key]
+        return not owner or owner == Download.jobId(book_key, spec)
+    end
+    if spec.family_key and available() then return spec.family_key end
+    spec.family_key = nil
+    local base = "dl-" .. Download.jobId(book_key, spec):sub(1, 12)
+    spec.family_key = base
+    local n = 1
+    while not available() do
+        n = n + 1
+        spec.family_key = base .. "-" .. n
+    end
+    return spec.family_key
+end
+
 -- spec: {kind = "volume" | "range", title, chapter_ids, family_key} or {kind = "wenku", volume_id, title}.
 -- The caller's table is not changed. Returns the job or nil, err.
 function Download:enqueue(book, spec)
@@ -100,6 +128,10 @@ function Download:enqueue(book, spec)
         spec.family_key = spec.volume_id
     elseif type(spec.chapter_ids) ~= "table" then
         return nil, Errors.new("INVALID_REQUEST", "没有要下载的章节")
+    elseif spec.kind == "range" then
+        local family, e = range_family(ctx.store, book.ref.key, spec)
+        if not family then return nil, e end
+        spec.family_key = family
     end
     -- The family is fixed before the identity: the same request always names the same job.
     spec.family_key = spec.family_key or ("dl-" .. Download.jobId(book.ref.key, spec):sub(1, 12))
@@ -435,7 +467,8 @@ end
 
 function Download.scopeOf(job)
     local spec = job.spec
-    return {kind = spec.kind, volume_id = spec.volume_id, family_key = spec.family_key, profile_key = spec.profile.key}
+    return {kind = spec.kind, volume_id = spec.volume_id, family_key = spec.family_key, profile_key = spec.profile.key,
+        chapter_ids = spec.kind == "range" and spec.chapter_ids or nil}
 end
 
 -- Supply opts.account from the displayed row: job ids are deterministic across accounts.

@@ -882,8 +882,9 @@ function AccountDB:getJob(job_id)
     return job
 end
 
-function AccountDB:listJobs()
-    local rows, e = self.db:queryAll("SELECT " .. JOB_COLS .. " FROM download_jobs ORDER BY created_at, rowid;", {})
+function AccountDB:listJobs(book_key)
+    local filter = book_key and " WHERE book_key = ?" or ""
+    local rows, e = self.db:queryAll("SELECT " .. JOB_COLS .. " FROM download_jobs" .. filter .. " ORDER BY created_at, rowid;", {book_key})
     if e then return nil, e end
     local out = {}
     for i, row in ipairs(rows) do
