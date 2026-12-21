@@ -85,6 +85,9 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.action_buttons.pause)
     assert(not queue.paused and label("排队"):find("下载中 · 0/1") and label("失败任务") == "等待")
     assert(label("延迟"):find("等待重试 · %d+ 秒后") and label("部分") == "已暂停")
+    -- The delayed job must not wake up during the later serial download scenarios.
+    assert(queue:removeJob(delayed.job_id, {account = delayed.account}))
+    assert(not store:getJob(delayed.job_id))
     h.pick("部分"); h.pick("继续")
     finished(pending, "done"); finished(partial, "partial"); finished(failed, "failed")
     assert(label("部分") == "部分失败 · 1 话失败" and label("失败任务") == "失败")
@@ -156,7 +159,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             finished(current, "done")
             local fetched = 0
             for _, req in ipairs(h.log()) do
-                local id = req.path:match("/chapter/(%d+)$")
+                local id = req.method == "GET" and req.path:match("^/api/novel/" .. key .. "/chapter/(%d+)$")
                 if id then
                     assert(n == 20 or tonumber(id) == n, "re-fetched chapter " .. id)
                     fetched = fetched + 1
