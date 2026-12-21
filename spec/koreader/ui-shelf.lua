@@ -152,4 +152,58 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(not screens.root and not screens:hasOpenWindows() and h.top() == h.host)
     print(string.format("PASS shelf: %dx%d account switch during refresh, logout, offline cache and host-safe exit",
         h.screen:getWidth(), h.screen:getHeight()))
+
+    h.plugin:onNetworkConnected()
+    assert(app:setUiPref("prefetch_count", 0))
+    store = app:account()
+    book = h.call(function(cb) app.catalog:freshDetail(book.ref, cb) end)
+    wenku = h.call(function(cb) app.catalog:freshDetail(wenku.ref, cb) end)
+    local function exactResume(work, target, original, other, original_first)
+        local web = work.ref.kind == "web"
+        local function publish(settings)
+            local profile = assert(app.reading:profile(work, target, settings))
+            local method = web and app.reading.openChapter or app.reading.openWenku
+            return h.call(function(cb) method(app.reading, work, target, {profile = profile, refresh = true}, cb) end)
+        end
+        if not original_first then publish(other) end
+        local expected = publish(original)
+        assert(app:setLanguageSettings(original))
+        screens:readTarget(work, target)
+        local ui = ready()
+        assert(ui.document.file == expected.path)
+        local page = original_first and 2 or 3
+        ui.rolling:onGotoPage(page)
+        local xp = assert(h.plugin.port():position().xpointer)
+        assert(ui.document:getCurrentPage() == page)
+        ui:onClose()
+        local saved = assert(store:getProgress(work.ref.key)).position
+        assert(saved.pub_id == expected.pub_id and saved.xpointer == xp)
+        if original_first then publish(other) end
+        assert(app:setLanguageSettings(other))
+        h.plugin:onNetworkDisconnected()
+        local shelf = screens:openShelf("reading")
+        h.wait(function() return h.top() == shelf and not shelf.loading end, "offline shelf")
+        assert(shelf.lead.book.ref.key == work.ref.key and app:isOffline())
+        h.tap(shelf.lead_button)
+        ui = ready()
+        local port = h.plugin.port()
+        local position = port:position()
+        assert(position.pub_id == expected.pub_id and ui.document.file == expected.path, "wrong offline publication: " .. work.ref.kind)
+        assert(port.publication.profile_key == expected.profile_key and port.context.fixed_profile.key == expected.profile_key)
+        assert(port.context.fixed_profile.mode == original.mode and port.context.fixed_profile.translators[1] == original.translators[1])
+        assert((web and position.chapter_id or position.volume_id) == target)
+        assert(ui.document:getCurrentPage() == page and position.xpointer == xp, "lost native position")
+        ui:onClose()
+        h.plugin:onNetworkConnected()
+        print("PASS offline " .. work.ref.kind .. ": exact publication, profile, page and XPointer; original first=" .. tostring(original_first))
+    end
+    local bilingual = {mode = "zh_ja", translators = {"sakura"}}
+    local chinese = {mode = "zh", translators = {"sakura"}}
+    local youdao = {mode = "zh", translators = {"youdao"}}
+    exactResume(book, "1", bilingual, chinese, true)
+    exactResume(book, "2", bilingual, chinese, false)
+    local last = store:getProgress(book.ref.key).updated_at
+    h.wait(function() return os.time() > last end, "distinct shelf order")
+    exactResume(wenku, "第一卷.epub", youdao, chinese, true)
+    exactResume(wenku, "第一卷.epub", youdao, chinese, false)
 end)

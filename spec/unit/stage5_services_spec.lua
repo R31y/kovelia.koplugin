@@ -183,6 +183,31 @@ return function(t)
         app:close()
     end)
 
+    t.test("Reading.offlinePublication: checkpoint coverage, missing files and strict effective-profile fallback", function()
+        local app, store = application()
+        local zh = app:languageSettings()
+        local original = publish(app, store, "a", false)
+        local position = {pub_id=original.pub_id, revision=original.revision}
+        assert(app:setLanguageSettings{mode="zh_ja", translators={"sakura"}})
+        local another = publish(app, store, "a", true)
+        local function resume(id, pos) return app.reading:offlinePublication(store, book, id, pos) end
+        t.eq(resume("a", position).pub_id, original.pub_id)
+        t.eq(resume("a", {pub_id="missing"}).pub_id, another.pub_id)
+        local wrong, e = resume("b", position); t.ok(not wrong); t.eq(e.code, "NOT_CACHED")
+        assert(os.remove(original.path)); t.eq(resume("a", position).pub_id, another.pub_id)
+        assert(app:setLanguageSettings(zh))
+        wrong, e = resume("a", position); t.ok(not wrong); t.eq(e.code, "NOT_CACHED")
+        local wk = {ref=Identity.book("wenku", nil, "w"), detail={volumes={{volume_id="v", counts={sakura=1}}}}}
+        local profile = assert(app.reading:profile(wk, "v"))
+        local volume = assert(app.library:commitPublication(store, {book_key=wk.ref.key, kind="wenku", family_key="v",
+            profile_key=profile.key, title="v", chapters={}, pinned=true}, file(tmp .. "/staged", "v"), Hash.sha256("v"), 1))
+        t.eq(app.reading:offlinePublication(store, wk, "v", {pub_id=another.pub_id}).pub_id, volume.pub_id)
+        assert(app:setLanguageSettings{mode="zh_ja", translators={"sakura"}})
+        wrong, e = app.reading:offlinePublication(store, wk, "v"); t.ok(not wrong); t.eq(e.code, "NOT_CACHED")
+        t.eq(app.reading:offlinePublication(store, wk, "v", {pub_id=volume.pub_id}).pub_id, volume.pub_id)
+        app:close()
+    end)
+
     t.test("Download: growing volumes keep one job and budget full coverage; range removal is family scoped", function()
         local app, store = application()
         local queue, profile = app.download, assert(app.reading:profile(book))

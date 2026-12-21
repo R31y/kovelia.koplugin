@@ -366,6 +366,7 @@ function Screens:bookMenu(book, remove)
     return self:menu(Meta.workTitle(book), items)
 end
 
+-- Shelf rendering needs only the logical target. Check the file on activation.
 function Screens:resumeTarget(progress)
     if not progress then return end
     local position, store = progress.position or {}, self.app:account()
@@ -373,14 +374,7 @@ function Screens:resumeTarget(progress)
     if not target and progress.kind == "wenku" then
         -- Earlier checkpoints only recorded the publication id.
         local pub = position.pub_id and store:getPublication(position.pub_id)
-        target = pub and pub.family_key
-    end
-    if target and self.app:isOffline() then
-        local library = self.app.library
-        local find = progress.kind == "web" and library.findChapter or library.findWenku
-        local pub = find(library, store, progress.book_key, target)
-        if pub then return target, pub end
-        return nil
+        if pub and pub.book_key == progress.book_key and pub.kind == "wenku" then target = pub.family_key end
     end
     return target
 end
@@ -442,7 +436,8 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict)
             -- would rewind it to the start; a different revision only inherits the chapter id.
             local progress = not explicit and account:getProgress(ref.key)
             local position = progress and progress.position
-            local restored = not explicit and position and position.pub_id == pub.pub_id and progress.chapter_id == target and position.xpointer
+            local restored = position and position.pub_id == pub.pub_id and progress.chapter_id == target
+                and (not position.revision or position.revision == pub.revision) and position.xpointer
             if resolving_conflict then
                 if pub.book_key ~= ref.key or not pub.chapter_index[target] or not app.library:exists(pub.path) then
                     return self:error("NOT_CACHED")
@@ -456,28 +451,21 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict)
                 chapter_id = ref.kind == "web" and not restored and target or nil})
             if on_opened then on_opened(pub) end
         end
-        if resolving_conflict and app:isOffline() then
-            local profile = app.reading:profile(detail)
-            local pub = profile and app.library:findChapter(account, ref.key, target, profile.key)
-            return ready(pub, "NOT_CACHED")
+        if not explicit and app:isOffline() then
+            local progress = not resolving_conflict and account:getProgress(ref.key)
+            local pub, e, profile = app.reading:offlinePublication(account, detail, target, progress and progress.position)
+            if not pub and e.code == "NOT_CACHED" then return self:info(Messages.text(e) .. " · 当前语言未下载") end
+            detail.fixed_profile = profile
+            return ready(pub, e)
         end
         if ref.kind == "web" then app.reading:openChapter(detail, target, {}, ready)
         else app.reading:openWenku(detail, target, {foreground = true}, ready) end
     end
     if explicit then return open(book) end
     local cached = app.catalog:cachedDetail(ref)
-    if resolving_conflict then
-        if cached or app:isOffline() then return open(cached or {ref = ref, detail = book.detail or book}) end
-        return app.catalog:webDetail(ref, open, {resolving_conflict = true})
-    end
-    if app:isOffline() then
-        local id, pub = self:resumeTarget(account:getProgress(ref.key))
-        if not pub or id ~= target then return self:error("NOT_CACHED") end
-        cached = cached or {ref = ref, detail = book}
-        cached.fixed_profile = require("kovelia.domain.language").fromKey(ref.kind, pub.profile_key)
-        if not cached.fixed_profile then return self:error("NOT_CACHED") end
-    end
     if cached then return open(cached) end
+    if app:isOffline() then return open({ref = ref, detail = book.detail or book}) end
+    if resolving_conflict then return app.catalog:webDetail(ref, open, {resolving_conflict = true}) end
     app.catalog:freshDetail(ref, open)
 end
 

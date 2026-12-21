@@ -74,6 +74,30 @@ function Reading:profile(book, volume_id, settings)
     return Language.effective(settings or self.settings(), kind, available)
 end
 
+-- Only a checkpoint may override the current settings. Never repeat the lookup by profile after
+-- finding its exact publication: another pinned revision would lose the host's saved position.
+function Reading:offlinePublication(store, book, target, position)
+    local ref, library = book.ref, self.library
+    if position and position.pub_id then
+        local pub, e = store:getPublication(position.pub_id)
+        if e then return nil, e end
+        if pub and pub.book_key == ref.key and pub.path:sub(1, #store.root + 1) == store.root .. "/"
+            and (not position.revision or pub.revision == position.revision)
+            and (ref.kind == "web" and pub.chapter_index[target] or ref.kind == "wenku" and pub.kind == "wenku" and pub.family_key == target)
+            and library:exists(pub.path) then
+            local profile = Language.fromKey(ref.kind, pub.profile_key)
+            if profile then return pub, nil, profile end
+        end
+    end
+    local profile = self:profile(book, target, self.settings())
+    if profile then
+        local find = ref.kind == "web" and library.findChapter or library.findWenku
+        local pub = find(library, store, ref.key, target, profile.key)
+        if pub then return pub, nil, profile end
+    end
+    return nil, Errors.new("NOT_CACHED", "当前语言未下载")
+end
+
 -- The Japanese original as its own profile: reading it once never fills the Chinese profile's files.
 function Reading.originalProfile(kind)
     return Language.original(kind or "web")
