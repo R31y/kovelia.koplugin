@@ -1413,11 +1413,12 @@ local function signed_jumps(app, book, pub, p)
     print("PASS reader: review r9 signed jumps (one outbox and PUT, both revocations, logout during attach)")
 end
 
+-- A changing chapter list may share a slice family only for a named volume.
 local function slice_readback(app, book, profile)
     local store, lib = app:account(), app.library
     local function run(ids, limit, state)
         app.download.limits.max_chapters = limit
-        local job = assert(app.download:enqueue(book, {kind = "range", family_key = "readback", profile = profile, chapter_ids = ids}))
+        local job = assert(app.download:enqueue(book, {kind = "volume", family_key = "readback", profile = profile, chapter_ids = ids}))
         wait_until(function() return store:getJob(job.job_id).state == state end, 30, "slice read-back: " .. state)
         return store:getJob(job.job_id)
     end
@@ -1464,7 +1465,7 @@ end
 
 local function download_cleanup(app, book, profile)
     local store, lib, download = app:account(), app.library, app.download
-    local spec = {kind = "range", family_key = "readback", profile = profile, chapter_ids = {"1", "2"}}
+    local spec = {kind = "volume", family_key = "readback", profile = profile, chapter_ids = {"1", "2"}}
     download.limits.max_chapters = 1
     local function released()
         assert(not download.running and not next(lib.pins) and not next(lib.suspended), "run, pins and family hold released")
@@ -1505,7 +1506,7 @@ local function download_cleanup(app, book, profile)
     local conn = require("lua-ljsqlite3/init").open(store.root .. "/account.sqlite3")
     local stmt = conn:prepare("CREATE TRIGGER keep_old BEFORE DELETE ON publications BEGIN SELECT RAISE(ABORT, 'keep'); END")
     stmt:step(); stmt:close()
-    local scope = {book_key = book.ref.key, spec = {kind = "range", family_key = "readback", profile = profile,
+    local scope = {book_key = book.ref.key, spec = {kind = "volume", family_key = "readback", profile = profile,
         chapter_ids = {"1", "2", "3", "4"}}}
     assert(lib:retireBeyond(store, scope, 1))
     assert(#lib.retire_retry == 2)
@@ -1825,7 +1826,7 @@ local scenario = function()
         local two = {max_chapters = 2, max_xhtml_bytes = 64 * 1024 * 1024, max_asset_bytes = 64 * 1024 * 1024}
         local one = {max_chapters = 3, max_xhtml_bytes = 64 * 1024 * 1024, max_asset_bytes = 64 * 1024 * 1024}
         app.download.limits = two
-        local r8a = assert(app.download:enqueue(book, {kind = "range", title = "恢复二册", chapter_ids = {"1", "2", "3"}, family_key = "r8vol"}))
+        local r8a = assert(app.download:enqueue(book, {kind = "volume", title = "恢复二册", chapter_ids = {"1", "2", "3"}, family_key = "r8vol"}))
         wait_until(function() return app:account():getJob(r8a.job_id).state == "done" end, 60, "r8 two slices")
         local old
         for _, pub in ipairs(app:account():listPublications(book.ref.key, profile.key)) do
@@ -1835,7 +1836,7 @@ local scenario = function()
         on_db("CREATE TRIGGER kvl_r8_keep BEFORE DELETE ON publications WHEN OLD.pub_id = '" .. old.pub_id
             .. "' BEGIN SELECT RAISE(ABORT, 'test: keep A'); END")
         app.download.limits = one
-        local r8b = assert(app.download:enqueue(book, {kind = "range", title = "恢复一册", chapter_ids = {"1", "2", "3"}, family_key = "r8vol"}))
+        local r8b = assert(app.download:enqueue(book, {kind = "volume", title = "恢复一册", chapter_ids = {"1", "2", "3"}, family_key = "r8vol"}))
         wait_until(function() return app:account():getJob(r8b.job_id).state == "done" end, 60, "r8 one slice")
         local waiting = false
         for _, item in ipairs(app.library.retire_retry) do
@@ -1844,7 +1845,7 @@ local scenario = function()
         assert(app:account():getPublication(old.pub_id) and waiting, "A's retirement waits after the blocked run")
         on_db("DROP TRIGGER kvl_r8_keep")
         app.download.limits = two
-        local r8c = assert(app.download:enqueue(book, {kind = "range", title = "恢复二册新", chapter_ids = {"1", "2", "3", "4"}, family_key = "r8vol"}))
+        local r8c = assert(app.download:enqueue(book, {kind = "volume", title = "恢复二册新", chapter_ids = {"1", "2", "3", "4"}, family_key = "r8vol"}))
         wait_until(function() return app:account():getJob(r8c.job_id).state == "done" end, 60, "r8 two slices again")
         app.download.limits = saved
         local kept_a, newer_b = false, nil
@@ -2785,8 +2786,8 @@ local scenario = function()
         assert(none2 == nil and ne2 and ne2.code == "NOT_FOUND", "alice's handle is refused under bob")
         assert(app:account():getJob(bob_job.job_id).state == bob_job.state and chapter_asks("2") == asked2, "bob's job untouched")
 
-        -- (b) A retry of an older job of a family leaves the books of a newer job of that family that hold
-        -- chapters the older one never had.
+        -- (b) An overlapping selection cannot claim the older range's family. Retrying the older
+        -- job must leave the newer selection's extra chapters intact.
         app.download.limits = {max_chapters = 2, max_xhtml_bytes = 64 * 1024 * 1024, max_asset_bytes = 64 * 1024 * 1024}
         assert(app:account():deleteFragments(book.ref.key, profile.key))
         ctl{op = "status", prefix = "/api/novel/hameln/100/chapter/2", status = 500, times = 1}
@@ -2801,9 +2802,11 @@ local scenario = function()
         wait_until(function() return app:account():getJob(old_job.job_id).state == "done" end, 30, "older job retried")
         local second
         for _, pub in ipairs(app:account():listPublications(book.ref.key, profile.key)) do
-            if pub.family_key == "fx#2" then second = pub end
+            if pub.family_key == new_job.spec.family_key .. "#2" then second = pub end
         end
-        assert(second and lfs.attributes(second.path, "mode") == "file", "the newer job's second book (3-4) stays")
+        assert(old_job.spec.family_key ~= new_job.spec.family_key, "overlapping ranges have independent families")
+        assert(second and second.chapter_index["3"] and second.chapter_index["4"] and lfs.attributes(second.path, "mode") == "file",
+            "the newer job's second book (3-4) stays")
         app.download.limits = saved_limits
 
         -- (c) Suspend while a wenku job waits for its retry: nothing runs or is written while suspended;
