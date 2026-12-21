@@ -550,7 +550,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return 200, b"", None
         if path == "/api/user/read-history" and method == "GET":
             items = [dict(outline(k, user), lastReadAt=1700000000) for k in user["history"]]
-            return 200, {"items": items, "pageNumber": 1 if items else 0}, None
+            page, size = int(q["page"]), int(q["pageSize"])
+            return 200, {"items": items[page*size:(page+1)*size], "pageNumber": (len(items)+size-1)//size}, None
         if path == "/api/user/read-history" and method == "DELETE":
             user["history"].clear()
             return 200, b"", None

@@ -153,6 +153,43 @@ return function(t)
         checkpoint(app:account()); t.eq(#listing("site"), 1); app:close()
     end)
 
+    t.test("History.followUpdates: site-only pages, three-source merge, partial failures and guest mode", function()
+        local app, store = application(true)
+        checkpoint(store)
+        local toc = {{chapterId="a"}, {chapterId="b"}}
+        for i = 3, 10 do toc[i] = {chapterId=tostring(i)} end
+        cached(store, "web_detail", {provider_id="syosetu", novel_id="a"}, {toc=toc, sync_at=5})
+        local function item(id, total, updated)
+            local work = Identity.book("web", "syosetu", id)
+            assert(app.history:markSeen(work.key, 10))
+            return {kind="web", provider_id="syosetu", novel_id=id, total=total, updated_at=updated, title_jp=id}
+        end
+        cached(store, "history", {page=0}, {items={item("first", 12, 30), item("a", 12, 40)}, has_more=true})
+        cached(store, "history", {page=1}, {items={item("second", 12, 20)}})
+        cached(store, "folders", {}, {web={{id="one"}}})
+        cached(store, "favorites", {page=0, kind="web", folder_id="one", sort="update"}, {items={item("a", 10, 15)}})
+        local function updates(stale)
+            return result(function(cb)
+                app.history:followUpdates({cache_only=true}, function(items, err, meta)
+                    t.eq(not not meta.stale, stale)
+                    if stale then t.eq(meta.error.code, "NOT_CACHED") end
+                    cb(items, err)
+                end)
+            end)
+        end
+        local list = updates(false)
+        t.eq(#list, 3); t.eq(list[1].ref.key, ref.key); t.eq(list[1].updated_at, 40)
+        t.eq(list[1].ordinal, 2); t.eq(list[1].progress.chapter_id, "b")
+        t.eq(list[2].novel_id, "first"); t.eq(list[3].novel_id, "second")
+        for _, entry in ipairs(list) do t.eq(entry.new_k, 2) end
+        assert(store:invalidateCache{kinds={"history"}})
+        cached(store, "favorites", {page=0, kind="web", folder_id="one", sort="update"}, {items={item("a", 13, 15)}})
+        t.eq(updates(true)[1].new_k, 3)
+        assert(app.session:logout()); store = app:account()
+        checkpoint(store); assert(store:putTocState(ref.key, book.toc.state)); assert(app.history:markSeen(ref.key, 2))
+        t.eq(updates(false)[1].new_k, 2); t.ok(not app.bus:isRunning()); app:close()
+    end)
+
     t.test("Reading: complete fragments, pinned coverage, gaps, cross-profile translators, ranges and prefetch count", function()
         local app, store = application()
         local profile = assert(app.reading:profile(book))

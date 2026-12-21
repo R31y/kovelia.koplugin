@@ -86,6 +86,26 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     view = reopen()
     print("PASS shelf: follow deltas and order, three history modes, ReaderReady and conflict choice")
 
+    for i = 1, 31 do
+        local id = tostring(500 + i)
+        h.ctl{op = "serial", key = "hameln/" .. id, count = 12}
+        h.ctl{op = "set_history", user = "alice", key = "hameln/" .. id, chapter = "1"}
+        if i == 1 or i == 31 then assert(app.history:markSeen(require("kovelia.domain.identity").book("web", "hameln", id).key, 10)) end
+    end
+    h.ctl{op = "clear_log"}
+    h.tap(view.chip_buttons.follow)
+    view = h.page("书架")
+    local requests = 0
+    for _, req in ipairs(h.log()) do
+        if req.path == "/api/user/read-history" then requests = requests + 1 end
+        assert(not req.path:match("^/api/novel/"), "unexpected detail request")
+    end
+    assert(requests == 2 and view.rows[1].book.novel_id == "531" and view.rows[2].book.novel_id == "501")
+    assert(view.rows[1].book.new_k == 2 and view.rows[2].book.new_k == 2)
+    h.tap(view.chip_buttons.reading)
+    view = h.page("书架")
+    print("PASS follow: two history pages include unfavorited works without detail requests")
+
     local wenku = h.call(function(cb) app.catalog:wenkuDetail({novel_id = nid}, cb) end)
     local job = assert(app.download:enqueue(wenku, {kind = "wenku", volume_id = "第一卷.epub"}))
     assert(view.progress_strip and view.progress_strip.text:find("下载中", 1, true))
@@ -144,6 +164,10 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(view.closed)
     view = h.page("书架")
     assert(view.empty_title == "登录 Novelia 后查看收藏" and #view.books == 0)
+    h.ctl{op = "clear_log"}
+    h.tap(view.chip_buttons.follow)
+    view = h.page("书架")
+    assert(#h.log() == 0 and #view.rows == 0, "guest follow requested site history")
     h.plugin:onNetworkDisconnected()
     h.tap(view.nav_buttons[2])
     view = h.page("发现")

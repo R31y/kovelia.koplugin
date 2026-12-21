@@ -252,7 +252,7 @@ function Screens:load(view, request, render, opts)
                 view.empty_title, view.empty_text = "加载失败", Messages.text(err)
                 view:refreshBody()
             end
-        elseif not (failure and view.has_data) then
+        elseif meta.partial or not (failure and view.has_data) then
             render(value, meta)
             view.has_data = not view.books or #view.books > 0
         else view.advance_pending = nil end

@@ -103,7 +103,7 @@ function History:readingList(mode, opts, done)
     app.catalog:history({page = opts.page or 0}, merge, opts)
 end
 
--- All web folders contribute to the same list. Walk their pages sequentially; never issue a
+-- Site history and all web folders contribute. Walk their pages sequentially; never issue a
 -- per-work detail request for a missing field. No prior visit means no known increase yet.
 function History:followUpdates(opts, done)
     opts = opts or {}
@@ -112,25 +112,32 @@ function History:followUpdates(opts, done)
     if not store then return done(nil, e) end
     local candidates, snapshot = {}, {}
     -- The projection is only as fresh as the oldest folder or page it used.
-    local function observe(meta)
-        if not meta then return end
+    local function observe(meta, err)
+        if app:account() ~= store or err and err.code == "ACCOUNT_CHANGED" then
+            done(nil, Errors.new("ACCOUNT_CHANGED", "账号已切换"))
+            return false
+        end
+        meta = meta or {}
         if meta.fetched_at then snapshot.fetched_at = math.min(snapshot.fetched_at or math.huge, meta.fetched_at) end
-        if meta.stale then snapshot.stale, snapshot.error = true, meta.error end
+        if err or meta.stale then snapshot.stale, snapshot.partial, snapshot.error = true, true, err or meta.error or snapshot.error end
+        return true
     end
     local function add(item)
         if item.kind ~= "web" then return end
         item.ref = item.ref or ref_of(item)
         local old = candidates[item.ref.key]
-        if not old or (item.updated_at or 0) >= (old.updated_at or 0) then
-            if old then item.progress, item.ordinal = old.progress, old.ordinal end
-            item.title = item.title or Meta.workTitle(item)
-            candidates[item.ref.key] = item
+        if type(item.total) ~= "number" or item.total < 0 or item.total % 1 ~= 0 then item.total = nil end
+        if not item.progress then item.updated_at = item.updated_at or item.last_read_at end
+        if old then
+            local total = math.max(old.total or -1, item.total or -1)
+            if (old.updated_at or 0) > (item.updated_at or 0) then item = old
+            else item.progress, item.ordinal, item.chapter_id = old.progress, old.ordinal, old.chapter_id end
+            if total >= 0 then item.total = total end
         end
+        item.title = item.title or Meta.workTitle(item)
+        candidates[item.ref.key] = item
     end
-    local function finish(err)
-        if app:account() ~= store or err and err.code == "ACCOUNT_CHANGED" then
-            return done(nil, Errors.new("ACCOUNT_CHANGED", "账号已切换"))
-        end
+    local function finish()
         local seen, se = store:listSeen()
         if not seen then return done(nil, se) end
         local out = {}
@@ -141,29 +148,39 @@ function History:followUpdates(opts, done)
             end
         end
         table.sort(out, newest("updated_at"))
-        if err then snapshot.error, snapshot.stale = err, true end
         done(out, nil, snapshot)
+    end
+    local function pages(request, next_source, limit)
+        local function fetch(page)
+            request(page, function(result, err, meta)
+                if not observe(meta, err) then return end
+                if result then
+                    for _, item in ipairs(result.items) do add(item) end
+                    if result.has_more and (not limit or page + 1 < limit) then return fetch(page + 1) end
+                end
+                next_source()
+            end)
+        end
+        fetch(0)
+    end
+    local function favorites()
+        app.catalog:folders(function(folders, err, meta)
+            if not observe(meta, err) then return end
+            local function folder(i)
+                local f = folders and folders.web[i]
+                if not f then return finish() end
+                pages(function(page, cb)
+                    app.catalog:favorites({kind = "web", folder_id = f.id, sort = "update", page = page}, cb, opts)
+                end, function() folder(i + 1) end)
+            end
+            folder(1)
+        end, opts)
     end
     self:readingList("local", opts, function(items, err)
         if not items then return done(nil, err) end
         for _, item in ipairs(items) do add(item) end
         if not app.session:isSignedIn() then return finish() end
-        app.catalog:folders(function(folders, fe, meta)
-            if not folders then return finish(fe) end
-            observe(meta)
-            local function fetch(i, page)
-                local folder = folders.web[i]
-                if not folder then return finish() end
-                app.catalog:favorites({kind = "web", folder_id = folder.id, sort = "update", page = page}, function(result, re, page_meta)
-                    if not result then return finish(re) end
-                    observe(page_meta)
-                    for _, item in ipairs(result.items) do add(item) end
-                    if result.has_more then return fetch(i, page + 1) end
-                    return fetch(i + 1, 0)
-                end, opts)
-            end
-            fetch(1, 0)
-        end, opts)
+        pages(function(page, cb) app.catalog:history({page = page}, cb, opts) end, favorites, 50)
     end)
 end
 
