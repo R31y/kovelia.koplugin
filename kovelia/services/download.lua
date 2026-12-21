@@ -97,7 +97,10 @@ function Download:enqueue(book, spec)
         if not profile then return nil, pe end
         spec.profile = profile
     end
-    if spec.kind ~= "wenku" and type(spec.chapter_ids) ~= "table" then
+    if spec.kind == "wenku" then
+        if not Identity.validId(spec.volume_id) then return nil, Errors.new("INVALID_REQUEST", "没有要下载的卷") end
+        spec.family_key = spec.volume_id
+    elseif type(spec.chapter_ids) ~= "table" then
         return nil, Errors.new("INVALID_REQUEST", "没有要下载的章节")
     end
     -- The family is fixed before the identity: the same request always names the same job.

@@ -276,6 +276,25 @@ return function(t)
         app:close()
     end)
 
+    t.test("Download.enqueue: wenku downloads and forced updates use one job per volume and profile", function()
+        local app, store = application()
+        local work = {ref=Identity.book("wenku", nil, "w"), detail={volumes={{volume_id="one"}, {volume_id="two"}}}}
+        local function enqueue(volume, refresh, family)
+            return assert(app.download:enqueue(work, {kind="wenku", volume_id=volume, family_key=family, refresh=refresh}))
+        end
+        local first, other = enqueue("one"), enqueue("two")
+        t.eq(first.spec.family_key, "one"); t.eq(other.spec.family_key, "two")
+        for _, family in ipairs({"one", "legacy"}) do
+            first.state = "done"; assert(store:saveJob(first))
+            local update = enqueue("one", true, family)
+            t.eq(update.job_id, first.job_id); t.ok(update.spec.refresh); t.eq(#store:listJobs(), 2)
+            t.eq(store:getJob(other.job_id).spec.volume_id, "two")
+        end
+        assert(app:setLanguageSettings{mode="zh", translators={"youdao"}})
+        t.ok(enqueue("one").job_id ~= first.job_id); t.eq(#store:listJobs(), 3)
+        app:close()
+    end)
+
     t.test("Download: queued, paused, retry delay, running and terminal display states", function()
         local app, store = application()
         local job = assert(app.download:enqueue(book, {kind="range", chapter_ids={"d"}}))

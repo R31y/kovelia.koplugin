@@ -133,7 +133,7 @@ function Detail:volumeMenu(i)
     local screens, book = self.screens, self.book
     local id, profile = book.detail.volumes[i].volume_id, self.profiles[i]
     if not profile then return screens:error(self.errors[i]) end
-    local spec = {kind = "wenku", volume_id = id, title = id, profile = profile}
+    local spec = {kind = "wenku", volume_id = id, family_key = id, title = id, profile = profile}
     if self.downloaded[i] then
         return Downloads.remove(screens, book.ref.key, id, function() self:update(book) end, {volume_id = id, profile_key = profile.key})
     end

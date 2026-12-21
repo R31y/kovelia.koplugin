@@ -111,6 +111,28 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     geometry(view, view.height)
     h.tap(view.preview[2], "hold"); h.confirm(true)
     h.wait(function() return view.downloaded[2] and h.top() == view end, "volume downloaded")
+    local function volumeJob()
+        local found
+        for _, row in ipairs(store:listJobs()) do
+            if row.book_key == wenku.key then
+                assert(not found, "duplicate wenku job")
+                found = row
+            end
+        end
+        return assert(found)
+    end
+    local first = volumeJob()
+    for _ = 1, 2 do
+        h.ctl{op = "clear_log"}
+        h.tap(view.action_buttons.more); h.pick("更新已下载内容")
+        h.wait(function() return h.top() == view and volumeJob().state == "done" end, "wenku update")
+        local updated = volumeJob()
+        assert(updated.job_id == first.job_id and updated.spec.refresh and updated.spec.family_key == "第二卷.txt")
+        local requests = 0
+        for _, req in ipairs(h.log()) do if req.path:find("/files%-temp/wenku/") then requests = requests + 1 end end
+        assert(requests == 1)
+    end
+    print("PASS detail: native wenku download and two forced updates keep one volume job")
     h.tap(view.preview[2], "hold"); h.confirm(true)
     assert(not view.downloaded[2])
     h.tap(view.preview[1]); h.reader()
