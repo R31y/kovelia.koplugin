@@ -147,7 +147,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.plugin:onNetworkDisconnected()
     h.tap(view.nav_buttons[2])
     view = h.page("发现")
-    assert(#view.rows == 3 and view.notice.text:find("离线 · 显示缓存内容 · 更新于", 1, true))
+    assert(#view.books == 3 and #view.cells == 3 and view.notice.text:find("离线 · 显示缓存内容 · 更新于", 1, true))
     h.tap(view.action_buttons.close)
     assert(not screens.root and not screens:hasOpenWindows() and h.top() == h.host)
     print(string.format("PASS shelf: %dx%d account switch during refresh, logout, offline cache and host-safe exit",
