@@ -42,7 +42,7 @@ local function downloads(app, done)
             if counts.archived_count > 0 then parts[#parts+1] = "受保护归档 " .. counts.archived_count end
             if counts.pinned_count > 0 then parts[#parts+1] = "已下载 " .. Downloads.size(counts.downloaded_bytes) end
             books[#books+1] = {kind = ref.kind, ref = ref, provider_id = ref.provider_id, novel_id = ref.novel_id,
-                title = pub.title, meta = table.concat(parts, " · "), pinned = counts.pinned_count > 0}
+                title = pub.title, meta = table.concat(parts, " · "), downloaded = true, pinned = counts.pinned_count > 0}
         end
     end
     local projected, pe = app.history:projectProgress(books)

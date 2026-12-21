@@ -221,17 +221,21 @@ function Detail:read(i, resume)
     if self.conflict and resume then return self.screens:resolveConflict(book, self.conflict) end
     if self.total == 0 then return self.screens:error("NO_CHAPTER") end
     local id = book.toc and book.toc.chapters[i].id or book.detail.volumes[i].volume_id
-    if resume and self.current then return self.screens:resumeBook(book) end
+    if resume and i == self.current then return self.screens:resumeBook(book) end
     self.screens:readTarget(book, id)
 end
 
 function Detail:_primary(w)
-    local mode = self.screens.app:languageSettings().mode
+    local mode = (self.book.fixed_profile or self.screens.app:languageSettings()).mode
     for _, m in ipairs(Meta.modes) do if mode == m[1] then mode = m[2] end end
-    local label = self.current and ("继续阅读 · 第 " .. self.current .. " " .. self.unit)
+    local start = self.current or 1
+    if self.book.downloaded_ordinals and not self.snapshot.downloaded_set[self.book.toc.chapters[start].id] then
+        start = self.book.downloaded_ordinals[1]
+    end
+    local label = start == self.current and ("继续阅读 · 第 " .. self.current .. " " .. self.unit)
         or (self.book.toc and "开始阅读" or "开始阅读 · 第 1 卷")
     self.primary = K.primaryButton{width = w, height = px(56) - 2 * px(2), text = label .. " · " .. mode,
-        show_parent = self, enabled = self.total > 0, callback = function() if not self.closed then self:read(self.current or 1, true) end end}
+        show_parent = self, enabled = self.total > 0, callback = function() if not self.closed then self:read(start, true) end end}
     return self.primary
 end
 
@@ -290,7 +294,10 @@ function Detail:renderBody(width, height)
         self.page = math.min(self.page, self.volume_pages)
         first = (self.page - 1) * capacity + 1
     end
-    for i = first, math.min(first + capacity - 1, self.total) do
+    local ordinals = book.downloaded_ordinals
+    if ordinals then first = 1 end
+    for index = first, math.min(first + capacity - 1, ordinals and #ordinals or self.total) do
+        local i = ordinals and ordinals[index] or index
         local row
         if book.toc then
             row = self:_tocChapter(Catalog.chapterRow(screens, book, self.snapshot, book.toc.chapters[i]), w)
@@ -337,7 +344,7 @@ function Detail:update(book)
             if id == target then self.current = i end
             local profile, err = app.reading:profile(book, id)
             self.profiles[i], self.errors[i] = profile, err
-            if profile and pinned[id .. profile.key] then
+            if profile and (book.offline_fallback or pinned[id .. profile.key]) then
                 self.downloaded[i], self.download_count = true, self.download_count + 1
             end
         end

@@ -13,7 +13,14 @@ function Catalog.snapshot(app, book)
     local store = app:account()
     local profile, err = app.reading:profile(book)
     local snapshot
-    if profile then snapshot, err = app.reading:offlineSummary(store, book, profile) end
+    if book.offline_fallback then
+        snapshot = {downloaded_set = {}, translators_by_chapter = store:fragmentTranslators(book.ref.key) or {},
+            total = #book.toc.chapters, readable = #book.downloaded_ordinals, contiguous_to = 0}
+        for _, ordinal in ipairs(book.downloaded_ordinals) do
+            snapshot.downloaded_set[book.toc.chapters[ordinal].id] = true
+            if ordinal == snapshot.contiguous_to + 1 then snapshot.contiguous_to = ordinal end
+        end
+    elseif profile then snapshot, err = app.reading:offlineSummary(store, book, profile) end
     snapshot = snapshot or {downloaded_set = {}, translators_by_chapter = {}}
     snapshot.profile, snapshot.error = profile, err
     local progress = store:getProgress(book.ref.key)
@@ -101,7 +108,8 @@ end
 function Catalog:_chips(width)
     if not self.book then return end
     local s = self.snapshot
-    local text = s.error and Messages.text(s.error) or string.format("当前语言可读 %d / %d 话 · 连续可读到第 %d 话",
+    local prefix = self.book.offline_fallback and "已下载" or "当前语言可读"
+    local text = s.error and Messages.text(s.error) or string.format(prefix .. " %d / %d 话 · 连续可读到第 %d 话",
         s.readable, s.total, s.contiguous_to)
     local w, h, margin = K.px(132), K.px(48), K.px(18)
     self.fill = self:_button("补齐后续 50 话", w, h, function()
@@ -176,10 +184,10 @@ function Catalog.open(screens, ref, book)
     end)
     screens:showWindow(view)
     if book and book.toc and book.toc.volumes and book.ref.key == ref.key then
-        screens.app.history:markSeen(ref.key, #book.toc.chapters)
+        if not book.offline_fallback then screens.app.history:markSeen(ref.key, #book.toc.chapters) end
         update(book)
         view.has_data = true
-        view:setNotice(screens:offlineNotice())
+        view:setNotice(book.offline_fallback and {text = "离线 · 仅显示已下载内容"} or screens:offlineNotice())
     else screens:loadWork(view, ref, false, update) end
     return view
 end

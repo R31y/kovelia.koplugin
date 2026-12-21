@@ -242,6 +242,7 @@ function Screens:load(view, request, render, opts)
         local failure = err or meta.error
         if probe and failure and failure.code == "NOT_CACHED" then failure = nil end
         local notice = self:offlineNotice(meta.stale and not probe, meta.fetched_at)
+        if value and value.offline_fallback then notice = {text = "离线 · 仅显示已下载内容"} end
         if failure and not notice then notice = {text = Messages.text(failure)} end
         if opts.hint then notice = {text = opts.hint .. (notice and " · " .. notice.text or "")} end
         if not value then
@@ -275,9 +276,17 @@ function Screens:loadWork(view, ref, refresh, render)
     local app, catalog = self.app, self.app.catalog
     self:load(view, function(done, opts)
         opts.max_age = refresh and 0 or catalog.MAX_AGE.detail
-        if ref.kind == "web" then catalog:webDetail(ref, done, opts) else catalog:wenkuDetail(ref, done, opts) end
+        local function loaded(book, err, meta)
+            if not book and err and (err.code == "NETWORK_OFFLINE" or opts.cache_only and err.code == "NOT_CACHED") then
+                local local_book, e = app.reading:offlineBook(app:account(), ref)
+                if local_book then return done(local_book) end
+                if e and e.code ~= "NOT_CACHED" then return done(nil, e) end
+            end
+            done(book, err, meta)
+        end
+        if ref.kind == "web" then catalog:webDetail(ref, loaded, opts) else catalog:wenkuDetail(ref, loaded, opts) end
     end, function(book)
-        if book.toc then app.history:markSeen(ref.key, #book.toc.chapters) end
+        if book.toc and not book.offline_fallback then app.history:markSeen(ref.key, #book.toc.chapters) end
         render(book)
     end, {refresh = refresh, local_only = true, retry = view.reload})
 end
@@ -366,6 +375,9 @@ function Screens:bookMenu(book, remove)
     if self:resumeTarget(progress) then
         items[#items+1] = {text = "继续阅读", callback = function() self:resumeBook(book) end}
     end
+    if book.downloaded then
+        items[#items+1] = {text = "阅读", callback = function() self:readDownloaded(ref) end}
+    end
     items[#items+1] = {text = "详情", callback = function() self:openDetail(ref, book) end}
     if ref.kind == "web" then items[#items+1] = {text = "目录", callback = function() self:openToc(ref, book) end} end
     if remove then items[#items+1] = {text = "移出", callback = remove} end
@@ -401,6 +413,12 @@ function Screens:resolveConflict(book, conflict, on_opened)
             self:_resume(book, conflict.site_chapter, on_opened, false, conflict)
         end},
     })
+end
+
+function Screens:readDownloaded(ref, scope)
+    local book, e = self.app.reading:offlineBook(self.app:account(), ref, scope)
+    if not book then return self:error(e) end
+    return self:readTarget(book, book.first_downloaded)
 end
 
 -- Explicit chapter/volume taps use the displayed catalog, not the shelf's offline resume target.
@@ -456,8 +474,9 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict)
             detail.fixed_profile = profile
             return ready(pub, e)
         end
-        if ref.kind == "web" then app.reading:openChapter(detail, target, {}, ready)
-        else app.reading:openWenku(detail, target, {foreground = true}, ready) end
+        local opts = {foreground = true, downloaded = detail.offline_fallback}
+        if ref.kind == "web" then app.reading:openChapter(detail, target, opts, ready)
+        else app.reading:openWenku(detail, target, opts, ready) end
     end
     if explicit then return open(book) end
     local cached = app.catalog:cachedDetail(ref)

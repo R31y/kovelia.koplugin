@@ -176,6 +176,11 @@ function Downloads.open(screens)
         add("暂停", pause, function(j) return queue:setJobPaused(j, true) end)
         add("继续", resume, function(j) return queue:setJobPaused(j, false) end)
         add("重试", retry, function(j) return queue:retry(nil, j) end)
+        if job and job.state == "done" then
+            choices[#choices + 1] = {text = "阅读", callback = function()
+                screens:readDownloaded(Identity.fromKey(group.key), queue.scopeOf(job))
+            end}
+        end
         choices[#choices + 1] = {text = job and "删除任务及下载" or "删除本书已下载内容", callback = function()
             Downloads.remove(screens, group.key, group.title, view.reload, job and queue.scopeOf(job), job)
         end}
@@ -201,11 +206,14 @@ function Downloads.open(screens)
                 local label = pub.archived and "受保护归档" or "已下载"
                 if not app.library:exists(pub.path) then label = label .. " · 文件不可用" end
                 rows[#rows + 1] = {text = Meta.publicationTitle(pub), size = 14, subtitle = label .. " · " .. Downloads.size(pub.bytes),
-                    callback = not pub.archived and function()
+                    callback = function()
+                        local function read() screens:readDownloaded(Identity.fromKey(g.key), {pub_id = pub.pub_id}) end
+                        if pub.archived then return read() end
                         local scope = {kind = pub.kind, profile_key = pub.profile_key, volume_id = pub.kind == "wenku" and pub.family_key or nil,
                             family_key = pub.family_key:match("^(.*)#%d+$")}
-                        Downloads.remove(screens, g.key, Meta.publicationTitle(pub), reload, scope)
-                    end or nil}
+                        screens:menu(Meta.publicationTitle(pub), {{text = "阅读", callback = read},
+                            {text = "删除", callback = function() Downloads.remove(screens, g.key, Meta.publicationTitle(pub), reload, scope) end}})
+                    end}
             end
         end
         view.rows = rows

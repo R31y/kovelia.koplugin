@@ -270,4 +270,86 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(offline.lead_button)
     assert(not ReaderUI.instance and h.top().text:find("文件不存在", 1, true), tostring(h.top().text))
     print("PASS offline shelf: zero opens and stats, missing file reported only on activation")
+
+    screens:exit()
+    h.plugin:onNetworkConnected()
+    local Identity = require("kovelia.domain.identity")
+    assert(app:setLanguageSettings(chinese))
+    h.ctl{op = "serial", key = "hameln/711", count = 4}
+    h.ctl{op = "paged_catalog"}
+    local function unread(ref, spec)
+        local work = h.call(function(cb) app.catalog:freshDetail(ref, cb) end)
+        local task = assert(app.download:enqueue(work, spec))
+        h.wait(function() return store:getJob(task.job_id).state == "done" end, "unread download")
+        assert(not store:getProgress(ref.key))
+        return assert(store:listPublications(ref.key)[1])
+    end
+    local web_ref = Identity.book("web", "hameln", "711")
+    local epub_ref = Identity.book("wenku", nil, string.format("%024x", 1001))
+    local txt_ref = Identity.book("wenku", nil, string.format("%024x", 1002))
+    local web_pub = unread(web_ref, {kind = "volume", title = "未读卷", chapter_ids = {"3", "4"}})
+    local epub_pub = unread(epub_ref, {kind = "wenku", title = "未读 EPUB", volume_id = "第一卷.epub"})
+    local txt_pub = unread(txt_ref, {kind = "wenku", title = "未读 TXT", volume_id = "第二卷.txt"})
+    assert(app:clearStorage("page_cache"))
+    -- Refill one detail, then apply the same book-scoped invalidation as a sync receipt.
+    h.call(function(cb) app.catalog:freshDetail(web_ref, cb) end)
+    assert(store:invalidateCache{book_key = web_ref.key})
+    assert(not app.catalog:cachedDetail(web_ref) and not app.catalog:cachedDetail(epub_ref) and not app.catalog:cachedDetail(txt_ref))
+    assert(app:setLanguageSettings(bilingual))
+    h.plugin:onNetworkDisconnected()
+    h.ctl{op = "clear_log"}
+    local function card(ref, hold)
+        local shelf = screens:openShelf("downloaded")
+        h.wait(function() return h.top() == shelf and not shelf.loading end, "downloaded shelf")
+        for i, item in ipairs(shelf.books) do
+            if item.ref.key == ref.key then
+                shelf:goToPage(math.ceil(i / shelf.page_size)); h.manager:forceRePaint()
+                h.tap(shelf.cells[(i - 1) % shelf.page_size + 1], hold and "hold" or "tap")
+                if hold then return end
+                local detail = h.page("作品详情")
+                assert(detail.book and detail.book.offline_fallback, "unread download has no offline detail")
+                assert(detail.notice.text == "离线 · 仅显示已下载内容" and detail.download_count > 0)
+                return detail
+            end
+        end
+        error("missing download")
+    end
+    local function opened(pub, chapter)
+        local ui = ready()
+        local port = h.plugin.port()
+        assert(ui.document.file == pub.path and port.publication.pub_id == pub.pub_id)
+        assert(port.context.fixed_profile.key == pub.profile_key)
+        assert((chapter and port:position().chapter_id or port:position().volume_id) == (chapter or pub.family_key))
+        ui:onClose()
+        h.plugin:onNetworkDisconnected()
+        assert(#h.log() == 0, "network access while opening " .. pub.path)
+    end
+    local detail = card(web_ref)
+    assert(detail.total == 4 and #detail.preview == 2 and detail.preview[1].ordinal == 3)
+    h.tap(detail.primary); opened(web_pub, "3")
+    detail = card(epub_ref)
+    assert(detail.book.detail.volumes[1].format == "epub")
+    h.tap(detail.primary); opened(epub_pub)
+    detail = card(txt_ref)
+    assert(detail.book.detail.volumes[1].format == "txt")
+    h.tap(detail.preview[1]); opened(txt_pub)
+    detail = card(web_ref)
+    h.tap(detail.preview[2]); opened(web_pub, "4")
+    card(web_ref, true); h.pick("目录")
+    local toc = h.page("目录")
+    assert(toc.book.offline_fallback and not toc.rows[toc.positions[1]].downloaded and toc.rows[toc.positions[3]].downloaded)
+    h.tap(toc._entry_of[toc.positions[3]].widget); opened(web_pub, "3")
+    -- A menu remains usable even when there is no checkpoint.
+    assert(store:repository().db:run("DELETE FROM progress WHERE book_key = ?;", txt_ref.key))
+    card(txt_ref, true); h.pick("阅读"); opened(txt_pub)
+    local function manage(title, pub, chapter)
+        local shelf = screens:openShelf("downloaded")
+        h.wait(function() return h.top() == shelf end, "manage shelf")
+        h.tap(shelf.filter_buttons.manage); h.page("下载管理")
+        h.pick(title); h.pick("阅读"); opened(pub, chapter)
+    end
+    manage("未读卷", web_pub, "3")
+    manage(epub_pub.title, epub_pub)
+    manage("未读 TXT", txt_pub)
+    print("PASS offline: unread web volume, EPUB and TXT via detail, preview, TOC, hold and downloads; ReaderReady, zero requests")
 end)

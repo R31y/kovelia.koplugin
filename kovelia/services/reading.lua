@@ -56,7 +56,12 @@ end
 -- counts decide). settings: candidate settings instead of the saved ones.
 function Reading:profile(book, volume_id, settings)
     -- A work known only offline from a download: that download's profile, unless settings are given.
-    if book.fixed_profile and not settings then return book.fixed_profile end
+    if book.fixed_profile and not settings then
+        if book.offline_fallback and book.ref.kind == "wenku" and book.downloads[volume_id] then
+            return Language.fromKey("wenku", book.downloads[volume_id].profile_key)
+        end
+        return book.fixed_profile
+    end
     local kind = book.ref.kind
     local available
     if kind == "web" then
@@ -72,6 +77,97 @@ function Reading:profile(book, volume_id, settings)
         end
     end
     return Language.effective(settings or self.settings(), kind, available)
+end
+
+-- Reconstruct a display-only catalog. Never write this partial snapshot back as a site detail
+-- or use its size as a follow baseline. The persistent grouping retains order but not titles.
+function Reading:offlineBook(store, ref, scope)
+    local pubs, err = store:listPublications(ref.key, nil, {include_archived = true})
+    if not pubs then return nil, err end
+    local downloads, ids, titles, profiles = {}, {}, {}, {}
+    local function add(id, pub, title)
+        if downloads[id] then return end
+        downloads[id], ids[#ids + 1], titles[id] = pub, id, title
+    end
+    -- Newest first within each class; a protected archive cannot displace a live download.
+    for _, archived in ipairs({false, true}) do
+        for _, pub in ipairs(pubs) do
+            if pub.archived == archived and (pub.pinned or archived) and self.library.matchesDownload(pub, scope)
+                and pub.path:sub(1, #store.root + 1) == store.root .. "/" and self.library:exists(pub.path) then
+                local key = pub.profile_key
+                profiles[key] = profiles[key] or Language.fromKey(ref.kind, key)
+                if profiles[key] then
+                    if ref.kind == "wenku" then add(pub.family_key, pub, pub.title)
+                    else
+                        for _, c in ipairs(pub.chapters) do add(c.chapter_id, pub, c.title) end
+                    end
+                end
+            end
+        end
+    end
+    if #ids == 0 then return nil, Errors.new("NOT_CACHED", "没有可用的下载文件") end
+    local book = {ref = ref, offline_fallback = true, downloads = downloads}
+    local jobs, je = store:listJobs()
+    if not jobs then return nil, je end
+    local headings, meta = {}, {}
+    for _, job in ipairs(jobs) do
+        local spec = job.spec
+        if job.book_key == ref.key and spec.profile and profiles[spec.profile.key] then
+            meta = spec.meta or meta
+            if spec.kind == "volume" then headings[spec.family_key] = spec.title end
+        end
+    end
+    local detail = {provider_id = ref.provider_id, title_zh = meta.title_zh, title_jp = meta.title_jp,
+        authors = meta.authors, counts = meta.counts}
+    book.detail = detail
+    if ref.kind == "web" then
+        local state, se = store:getTocState(ref.key)
+        if se then return nil, se end
+        local raw = {}
+        for i, v in ipairs(state and state.volumes or {}) do
+            raw[#raw + 1] = {titleZh = headings[v.key] or ("第 " .. i .. " 卷")}
+            for _, id in ipairs(v.chapter_ids) do raw[#raw + 1] = {chapterId = id, titleZh = titles[id]} end
+        end
+        -- Normalize deduplicates ids, so locally retained chapters missing from the latest
+        -- grouping remain reachable even after the author removed them.
+        for _, id in ipairs(ids) do raw[#raw + 1] = {chapterId = id, titleZh = titles[id]} end
+        book.toc = Toc.normalize(raw, state)
+        book.downloaded_ordinals = {}
+        for i, c in ipairs(book.toc.chapters) do
+            if downloads[c.id] then book.downloaded_ordinals[#book.downloaded_ordinals + 1] = i end
+        end
+        local first = book.toc.chapters[book.downloaded_ordinals[1]]
+        if not first then return nil, Errors.new("NOT_CACHED", "没有可用的下载章节") end
+        book.first_downloaded = first.id
+    else
+        table.sort(ids)
+        detail.volumes = {}
+        for i, id in ipairs(ids) do
+            local pub = downloads[id]
+            detail.volumes[i] = {volume_id = id, title = pub.title, profile_key = pub.profile_key, format = pub.format}
+        end
+        book.first_downloaded = ids[1]
+    end
+    local first = downloads[book.first_downloaded]
+    book.fixed_profile = profiles[first.profile_key]
+    if not detail.title_zh and not detail.title_jp then
+        detail.title_zh = (first.title or ref.novel_id):gsub(" — .*$", "")
+    end
+    return book
+end
+
+-- A tap on a local entry names a specific revision, including protected archives. Recheck it
+-- against the current account; a removed file must never trigger a network download.
+local function open_download(self, store, book, target, done)
+    local entry = book.downloads[target]
+    local pub, err
+    if entry then pub, err = store:getPublication(entry.pub_id) end
+    if not pub or pub.book_key ~= book.ref.key or pub.path ~= entry.path or pub.revision ~= entry.revision
+        or not self.library:exists(pub.path) then
+        return done(nil, err or Errors.new("NOT_CACHED", "没有可用的下载文件"))
+    end
+    book.fixed_profile = Language.fromKey(book.ref.kind, pub.profile_key)
+    return done(pub, nil, pub.chapter_index[target])
 end
 
 -- Only a checkpoint may override the current settings. Never repeat the lookup by profile after
@@ -234,6 +330,7 @@ function Reading:openChapter(book, chapter_id, opts, done)
     opts = opts or {}
     local ctx, ce = self:context()
     if not ctx then return done(nil, ce) end
+    if opts.downloaded then return open_download(self, ctx.store, book, chapter_id, done) end
     local profile, pe = opts.profile, nil
     if not profile then profile, pe = self:profile(book) end
     if not profile then return done(nil, pe) end
@@ -363,6 +460,7 @@ function Reading:openWenku(book, volume_id, opts, done)
     local ctx, ce = opts.ctx, nil
     if not ctx then ctx, ce = self:context() end
     if not ctx then return done(nil, ce) end
+    if opts.downloaded then return open_download(self, ctx.store, book, volume_id, done) end
     local profile, pe = opts.profile, nil
     if not profile then profile, pe = self:profile(book, volume_id) end
     if not profile then return done(nil, pe) end
