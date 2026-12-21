@@ -171,15 +171,14 @@ function Sync:resolveUseLocal(ref)
     return id
 end
 
--- "Use the website": the waiting intent is dropped and the caller opens the site's chapter.
-function Sync:resolveUseSite(ref)
+-- The site may have moved while the caller was obtaining the publication.
+function Sync:resolveUseSite(ref, expected_chapter)
     local store = self.account()
     local state = store and store:getSyncState(ref.key)
     if not (state and state.conflict) then return nil, Errors.new("NO_CONFLICT", "没有需要处理的进度差异") end
     local site = state.conflict.site_chapter
-    local ok, e = store:dropIntent("progress", ref.key)
-    if not ok then return nil, e end
-    ok, e = store:setBaseline(ref.key, site)
+    if expected_chapter and site ~= expected_chapter then return nil, Errors.new("NO_CONFLICT", "网站进度已变化") end
+    local ok, e = store:setBaseline(ref.key, site, true)
     if not ok then return nil, e end
     self.on_decision(store.root, ref.key)
     return site

@@ -538,8 +538,14 @@ function AccountDB:getSyncState(book_key)
 end
 
 -- Setting the baseline resolves any conflict on the work.
-function AccountDB:setBaseline(book_key, chapter)
-    return self.db:transaction(function(d) return apply_side_effects(self, d, {baseline = {book_key = book_key, chapter = chapter}}) end)
+function AccountDB:setBaseline(book_key, chapter, drop_progress)
+    return self.db:transaction(function(d)
+        if drop_progress then
+            local ok, e = self:dropIntent("progress", book_key)
+            if not ok then return nil, e end
+        end
+        return apply_side_effects(self, d, {baseline = {book_key = book_key, chapter = chapter}})
+    end)
 end
 
 function AccountDB:setConflict(book_key, site_chapter, local_chapter)

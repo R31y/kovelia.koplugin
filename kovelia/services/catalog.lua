@@ -151,7 +151,8 @@ function Catalog:webDetail(params, done, opts)
         function(detail, err, meta)
             if not detail then return done(nil, err) end
             local toc = self:_withToc(ref, detail)
-            if not meta.cached and self.on_web_detail and self.session:isSignedIn() then
+            -- A detail requested solely to open a conflict target must not settle that conflict.
+            if not meta.cached and not (opts and opts.resolving_conflict) and self.on_web_detail and self.session:isSignedIn() then
                 self.on_web_detail(ref, detail)
             end
             done({ref = ref, detail = detail, toc = toc}, nil, meta)

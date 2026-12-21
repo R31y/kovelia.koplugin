@@ -396,20 +396,18 @@ end
 
 function Screens:resolveConflict(book, conflict, on_opened)
     local ref, sync = book.ref, self.app.sync
-    local function resolve(site)
-        local target, err
-        if site then target, err = sync:resolveUseSite(ref)
-        else
-            local ok
-            ok, err = sync:resolveUseLocal(ref)
-            if ok then target = self:resumeTarget(self.app:account():getProgress(ref.key)) end
-        end
-        if not target then return self:error(err) end
-        self:_resume(book, target, on_opened)
-    end
+    self.open_request = nil
     return self:menu(self:conflictText(ref, conflict), {
-        {text = "用本机进度继续", callback = function() resolve(false) end},
-        {text = "改用网站进度", callback = function() resolve(true) end},
+        {text = "用本机进度继续", callback = function()
+            local ok, err = sync:resolveUseLocal(ref)
+            if not ok then return self:error(err) end
+            local target = self:resumeTarget(self.app:account():getProgress(ref.key))
+            if not target then return self:error("NOT_CACHED") end
+            self:_resume(book, target, on_opened)
+        end},
+        {text = "改用网站进度", callback = function()
+            self:_resume(book, conflict.site_chapter, on_opened, false, conflict)
+        end},
     })
 end
 
@@ -418,9 +416,10 @@ function Screens:readTarget(book, target)
     return self:_resume(book, target, nil, true)
 end
 
-function Screens:_resume(book, target, on_opened, explicit)
+function Screens:_resume(book, target, on_opened, explicit, resolving_conflict)
     local app, ref = self.app, book.ref
     local account, generation, view = app:account(), self.generation, nil
+    local session_generation = app.session.generation
     for i = #UIManager._window_stack, 1, -1 do
         local widget = UIManager._window_stack[i].widget
         if self.windows[widget] and widget._menuZones then view = widget; break end
@@ -429,12 +428,12 @@ function Screens:_resume(book, target, on_opened, explicit)
     self.open_request = request
     local function live()
         return self.open_request == request and generation == self.generation and account == app:account()
-            and (not view or not view.closed)
+            and session_generation == app.session.generation and not app.session:isTransitioning() and (not view or not view.closed)
     end
     local function open(detail, err)
         if not live() then return end
         if not detail then return self:error(err) end
-        local conflict = not explicit and ref.kind == "web" and not app:isOffline() and app.sync:conflict(ref)
+        local conflict = not explicit and not resolving_conflict and ref.kind == "web" and not app:isOffline() and app.sync:conflict(ref)
         if conflict then return self:resolveConflict(book, conflict, on_opened) end
         local function ready(pub, e)
             if not live() then return end
@@ -444,17 +443,33 @@ function Screens:_resume(book, target, on_opened, explicit)
             local progress = not explicit and account:getProgress(ref.key)
             local position = progress and progress.position
             local restored = not explicit and position and position.pub_id == pub.pub_id and progress.chapter_id == target and position.xpointer
+            if resolving_conflict then
+                if pub.book_key ~= ref.key or not pub.chapter_index[target] or not app.library:exists(pub.path) then
+                    return self:error("NOT_CACHED")
+                end
+                local site, se = app.sync:resolveUseSite(ref, target)
+                if not site then return self:error(se) end
+            end
             self:exit()
             require("kovelia.core.koreader.reader_port").open(pub, {user = true,
                 context = (detail.toc or ref.kind == "wenku") and detail or nil,
                 chapter_id = ref.kind == "web" and not restored and target or nil})
             if on_opened then on_opened(pub) end
         end
+        if resolving_conflict and app:isOffline() then
+            local profile = app.reading:profile(detail)
+            local pub = profile and app.library:findChapter(account, ref.key, target, profile.key)
+            return ready(pub, "NOT_CACHED")
+        end
         if ref.kind == "web" then app.reading:openChapter(detail, target, {}, ready)
         else app.reading:openWenku(detail, target, {foreground = true}, ready) end
     end
     if explicit then return open(book) end
     local cached = app.catalog:cachedDetail(ref)
+    if resolving_conflict then
+        if cached or app:isOffline() then return open(cached or {ref = ref, detail = book.detail or book}) end
+        return app.catalog:webDetail(ref, open, {resolving_conflict = true})
+    end
     if app:isOffline() then
         local id, pub = self:resumeTarget(account:getProgress(ref.key))
         if not pub or id ~= target then return self:error("NOT_CACHED") end

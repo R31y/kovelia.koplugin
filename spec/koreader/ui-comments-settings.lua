@@ -78,13 +78,104 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(#store:listOutbox() == 1)
     h.tap(outbox._entry_of[2].widget); h.pick("丢弃"); h.confirm(true)
     assert(#store:listOutbox() == 0)
-    h.plugin:onNetworkConnected()
-    h.tap(outbox._entry_of[2].widget)
-    h.pick("改用网站进度")
-    local reader = h.reader()
-    assert(h.plugin.port():position().chapter_id == "2" and not app.sync:conflict(web))
-    reader:onClose()
-    view = screens:openSettings(); h.wait(function() return h.top() == view end, "reader notices")
+    assert(app:setUiPref("prefetch_count", 0))
+    local function seed(site)
+        h.ctl{op = "clear_log"}
+        h.ctl{op = "set_history", user = "alice", key = "hameln/100", chapter = site}
+        assert(store:setBaseline(web.key, "0"))
+        local intent = assert(store:enqueueIntent("progress", web.key, {provider_id = "hameln", novel_id = "100", chapter_id = "1"}))
+        assert(store:settleIntent("progress", web.key, intent, {state = "conflict"},
+            {conflict = {book_key = web.key, site_chapter = site, local_chapter = "1"}}))
+        return intent
+    end
+    local function snapshot()
+        local db = store:repository().db
+        local state = assert(db:queryOne("SELECT * FROM sync_state WHERE book_key = ?", {web.key}))
+        local row = db:queryOne("SELECT * FROM sync_outbox WHERE kind = 'progress' AND target = ?", {web.key})
+        assert(row, "missing progress intent")
+        return {state, row}
+    end
+    local function chooseSite()
+        outbox.reload(); h.manager:forceRePaint()
+        h.tap(outbox._entry_of[2].widget); h.pick("选择进度"); h.pick("改用网站进度")
+    end
+    local function failure(reason, site)
+        local intent = seed(site)
+        local before = snapshot()
+        local path = "/api/novel/hameln/100/chapter/" .. site
+        local delayed = reason == "cancel" or reason == "switch"
+        if delayed then h.ctl{op = "delay", prefix = path, seconds = 0.8}
+        elseif type(reason) == "number" then h.ctl{op = "status", prefix = path, status = reason} end
+        if reason == "offline" then
+            assert(app:isOffline()); chooseSite()
+        else
+            screens:resumeBook(book); h.manager:forceRePaint(); h.pick("改用网站进度")
+        end
+        if delayed then
+            h.wait(function()
+                for _, req in ipairs(h.log()) do if req.path == path and not req.ts then return true end end
+            end, "website chapter in flight")
+            if reason == "switch" then
+                h.call(function(cb) app.session:login("bob", "pw-b", cb) end)
+                assert(not app.sync:conflict(web))
+                h.call(function(cb) app.session:login("alice", "pw-a", cb) end)
+                store = app:account()
+            else
+                screens:readTarget(book, "untranslated")
+                h.wait(function() return not next(app.reading.inflight) end, "both requests settled")
+            end
+        end
+        if reason ~= "switch" then
+            h.wait(function() return h.top().text ~= nil end, "failed open: " .. reason)
+            if reason == "untranslated" then assert(h.top().text == "本话没有所选译源的译文") end
+            h.manager:close(h.top())
+        end
+        assert(not require("apps/reader/readerui").instance)
+        local after = snapshot()
+        for i, row in ipairs(before) do
+            for k, v in pairs(row) do assert(after[i][k] == v, "changed conflict or intent: " .. reason) end
+            for k, v in pairs(after[i]) do assert(row[k] == v, "added fields: " .. reason) end
+        end
+        if reason == "offline" then h.plugin:onNetworkConnected() end
+        screens:resumeBook(book)
+        assert(h.top().title:find("本机在第 1 话")); h.top():close()
+        -- Even an explicit tap on the old chapter must not roll the site back after a failed choice.
+        screens:readTarget(book, "1")
+        local ui = h.reader()
+        h.wait(function()
+            local row = store:getIntent("progress", web.key)
+            return row and row.intent_id > intent and row.state == "conflict" and not app.sync.running
+        end, "old chapter dwell checked against site")
+        for _, req in ipairs(h.log()) do assert(req.method ~= "PUT" or not req.path:find("read%-history")) end
+        ui:onClose()
+        view = screens:openSettings(); h.wait(function() return h.top() == view end, "settings after checkpoint")
+        print("PASS site choice: " .. reason .. " preserved baseline, conflict and intent; no rollback PUT")
+    end
+    failure("offline", "2")
+    failure(404, "3")
+    failure(500, "4")
+    failure("untranslated", "untranslated")
+    failure("cancel", "5")
+    failure("switch", "3")
+    local function success(site, offline)
+        assert(app.sync:recordReading(web, "1", {}, "测试网络小说", {intent = false}))
+        if offline then
+            h.call(function(cb) app.reading:openChapter(book, site, {}, cb) end)
+            h.plugin:onNetworkDisconnected()
+        end
+        seed(site)
+        h.tap(view.action_buttons.refresh); h.pick("待发送 0 · 冲突 1 · 失败 0")
+        outbox = h.page("同步状态")
+        chooseSite()
+        local reader = h.reader()
+        assert(h.plugin.port():position().chapter_id == site and not app.sync:conflict(web))
+        assert(store:getSyncState(web.key).baseline_chapter == site and not store:getIntent("progress", web.key))
+        reader:onClose()
+        if offline then h.plugin:onNetworkConnected() end
+        view = screens:openSettings(); h.wait(function() return h.top() == view end, "reader notices")
+    end
+    success("2")
+    success("4", true)
     h.pick("已登录 · alice"); h.confirm(true)
     assert(not app.session:isSignedIn() and h.page("我的").rows[2].text == "未登录")
     print("PASS settings: outbox pending/conflict/failed, sync, retry, drop, site selection and confirmed logout")
