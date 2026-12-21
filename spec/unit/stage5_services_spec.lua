@@ -220,6 +220,20 @@ return function(t)
         app:close()
     end)
 
+    t.test("AccountDB.resumeCoverage: match chapter and profile or exact archived revision, without disk checks", function()
+        local app, store = application()
+        checkpoint(store)
+        local pub = publish(app, store, "b", true)
+        local target = {id="b", profile_key=pub.profile_key}
+        local function covered() return store:resumeCoverage({[ref.key]=target})[ref.key] end
+        t.ok(covered()); target.id = "a"; t.ok(not covered()); target.id = "b"
+        target.profile_key = "other"; t.ok(not covered())
+        target.profile_key = pub.profile_key; assert(store:archivePublication(pub.pub_id)); t.ok(not covered())
+        target.position = {pub_id=pub.pub_id, revision="other"}; t.ok(not covered())
+        target.position.revision = pub.revision; assert(os.remove(pub.path)); t.ok(covered())
+        app:close()
+    end)
+
     t.test("Reading.offlinePublication: checkpoint coverage, missing files and strict effective-profile fallback", function()
         local app, store = application()
         local zh = app:languageSettings()

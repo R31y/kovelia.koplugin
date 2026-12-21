@@ -64,6 +64,10 @@ local function local_item(history, store, p, site)
     item.title = (item.title_zh or item.title_jp) and Meta.workTitle(item) or p.title
     item.cover, item.type = item.cover or d.cover, item.type or d.type
     item.target = history:resumeTarget(p)
+    if item.target and history.app:isOffline() then
+        local profile = history.app.reading:profile(cached or {ref = ref, detail = item}, item.target)
+        item.resume_profile_key = profile and profile.key
+    end
     item.last_read_at = math.max(p.updated_at, item.last_read_at or 0)
     item.updated_at = item.updated_at or toc and toc.updated_at or d.sync_at
     if toc then
@@ -121,6 +125,17 @@ function History:readingList(mode, opts, done)
             for _, p in ipairs(recent) do
                 if not seen[p.book_key] then items[#items + 1] = local_item(self, store, p) end
             end
+        end
+        if app:isOffline() then
+            local targets = {}
+            for _, item in ipairs(items) do
+                if item.target then
+                    targets[item.ref.key] = {id = item.target, position = item.progress.position, profile_key = item.resume_profile_key}
+                end
+            end
+            local covered, ce = store:resumeCoverage(targets)
+            if not covered then return done(nil, ce) end
+            for _, item in ipairs(items) do item.resume_covered = covered[item.ref.key] end
         end
         table.sort(items, newest("last_read_at"))
         meta = meta or {}

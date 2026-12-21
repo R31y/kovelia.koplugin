@@ -254,4 +254,20 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.wait(function() return os.time() > last end, "distinct shelf order")
     exactResume(wenku, "第一卷.epub", youdao, chinese, true)
     exactResume(wenku, "第一卷.epub", youdao, chinese, false)
+
+    local checkpoint = assert(store:getProgress(wenku.ref.key))
+    local missing = assert(store:getPublication(checkpoint.position.pub_id))
+    assert(app:setLanguageSettings(youdao))
+    for _, pub in ipairs(store:listPublications(wenku.ref.key, missing.profile_key)) do
+        if pub.family_key == missing.family_key then assert(os.remove(pub.path)) end
+    end
+    h.plugin:onNetworkDisconnected()
+    local check_io = h.measureShelf()
+    local offline = screens:openShelf("reading")
+    h.wait(function() return h.top() == offline and not offline.loading end, "missing-file shelf")
+    check_io()
+    assert(offline.lead.book.ref.key == wenku.ref.key and offline.lead.book.resume_covered)
+    h.tap(offline.lead_button)
+    assert(not ReaderUI.instance and h.top().text:find("文件不存在", 1, true), tostring(h.top().text))
+    print("PASS offline shelf: zero opens and stats, missing file reported only on activation")
 end)

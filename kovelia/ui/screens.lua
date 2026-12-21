@@ -452,7 +452,7 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict)
         if not explicit and app:isOffline() then
             local progress = not resolving_conflict and account:getProgress(ref.key)
             local pub, e, profile = app.reading:offlinePublication(account, detail, target, progress and progress.position)
-            if not pub and e.code == "NOT_CACHED" then return self:info(Messages.text(e) .. " · 当前语言未下载") end
+            if not pub and e.code == "NOT_CACHED" then return self:info(Messages.text(e) .. " · 当前语言未下载或文件不存在") end
             detail.fixed_profile = profile
             return ready(pub, e)
         end

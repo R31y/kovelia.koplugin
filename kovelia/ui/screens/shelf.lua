@@ -107,7 +107,7 @@ local function reading(screens, view, mode)
         view.lead = nil
         for _, book in ipairs(books) do
             local subtitle = progress_line(book, seen, badges[book.ref.key])
-            if not view.lead and subtitle then
+            if not view.lead and subtitle and (not app:isOffline() or book.resume_covered) then
                 local conflict = book.kind == "web" and not app:isOffline() and app.sync:conflict(book.ref)
                 local function resume() screens:resumeBook(book) end
                 view.lead = {book = book, subtitle = subtitle .. " · " .. language, callback = resume,

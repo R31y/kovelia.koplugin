@@ -22,7 +22,7 @@ AccountDB.STATES = {pending = true, in_flight = true, uncertain = true, retry_wa
 AccountDB.STORE_METHODS = {
     integrityCheck = true, accountKey = true,
     getCache = true, putCache = true, invalidateCache = true, clearCache = true, cacheStats = true,
-    getSeen = true, putSeen = true, listSeen = true, shelfStatus = true, progressOfBooks = true, deleteSearchHistory = true,
+    getSeen = true, putSeen = true, listSeen = true, shelfStatus = true, resumeCoverage = true, progressOfBooks = true, deleteSearchHistory = true,
     fragmentTranslators = true, listArchivedPublications = true, storageSummary = true,
     getTocState = true, putTocState = true,
     getProgress = true, recordProgress = true, listRecentProgress = true,
@@ -263,6 +263,33 @@ function AccountDB:shelfStatus()
     local out = {}
     for _, row in ipairs(rows) do out[row[1]] = {downloaded = row[2] == 1, has_protected_archive = row[3] == 1} end
     return out
+end
+
+-- Version 1 stores chapter membership as JSON in publications. Read it in bulk; only activation
+-- checks the file. Archived revisions are eligible solely for an exact checkpoint match.
+function AccountDB:resumeCoverage(targets)
+    local rows, e = self.db:queryAll([[SELECT p.book_key, p.pub_id, p.revision, p.profile_key, p.archived,
+        p.kind, p.family_key, p.chapters FROM publications p JOIN progress USING(book_key);]], {})
+    if not rows then return nil, e end
+    local covered = {}
+    for _, row in ipairs(rows) do
+        local key = row[1]
+        local target = targets[key]
+        if target and not covered[key] then
+            local pos = target.position or {}
+            local exact = row[2] == pos.pub_id and (not pos.revision or row[3] == pos.revision)
+            if exact or row[4] == target.profile_key and row[5] == 0 then
+                if row[6] == "wenku" then
+                    covered[key] = row[7] == target.id
+                else
+                    for _, chapter in ipairs(decode(row[8]) or {}) do
+                        if chapter.chapter_id == target.id then covered[key] = true; break end
+                    end
+                end
+            end
+        end
+    end
+    return covered
 end
 
 function AccountDB:listSeen()
