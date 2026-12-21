@@ -5,14 +5,14 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local view = h.page("发现")
     assert(view.tab == "web" and view.__kovelia_grid and view.hide_progress and #view.filters == 5 and not view.dithered)
     assert(view.cols == 3 and view.rows == 3 and #view.cells >= 1 and not view.cover_widgets[1].widget.has_real_cover)
-    assert(view.books[1].meta == "哈梅尔 · Sakura 8/8", "expected source + primary coverage: " .. tostring(view.books[1].meta))
+    assert(view.books[1].meta == "Hameln · Sakura 8/8", "expected source + primary coverage: " .. tostring(view.books[1].meta))
     -- Confirm no progress bar is rendered inside grid cells when hide_progress is set.
     local cell_content = view.cells[1].child[1]
     assert(#cell_content == 5, "expected vspace + cover + vspace + title + meta without progress bar, got " .. #cell_content)
     h.choose(view, "level", "R18")
     assert(h.top().text == Meta.filters.web.guest_note and view.filters[3].text == "一般向")
     h.manager:close(h.top())
-    for _, option in ipairs({{"providers", "哈梅尔"}, {"type", "连载中"}, {"translate", "Sakura"}, {"sort", "点击"}}) do
+    for _, option in ipairs({{"providers", "Hameln"}, {"type", "连载中"}, {"translate", "Sakura"}, {"sort", "点击"}}) do
         h.choose(view, option[1], option[2])
         view = h.page("发现")
         assert(view.filter_buttons[option[1]].child.bordersize == K.px(3))
@@ -54,7 +54,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.chip_buttons.rank)
     view = h.page("发现")
     assert(view.__kovelia_grid and view.hide_progress and not view.dithered)
-    assert(view.books[1].rank_index == 1 and view.books[1].meta == "#1 · 成为小说家")
+    assert(view.books[1].rank_index == 1 and view.books[1].meta == "#1 · 成为小说家吧")
     assert(not (TitlePage.footer(view.books[1]) or ""):find("0 话", 1, true))
     assert(not view.books[1].meta:find("0 话", 1, true))
     h.choose(view, "type", "异世界转生/转移")
@@ -67,7 +67,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.next_button)
     view = h.page("发现")
     assert(#view.books == 20 and view.books[11].rank_index == 11 and view.books[11].novel_id == "n10" and not view.on_next)
-    assert(view.books[11].meta == "#11 · 成为小说家")
+    assert(view.books[11].meta == "#11 · 成为小说家吧")
     assert(view.page == 2, "explicit next page should advance to page 2 with newly appended books")
     -- Turning back to page 1 must hit TitlePage cache with zero re-layout and zero re-raster.
     local layouts_before, rasters_before = TitlePage.stats.layouts, TitlePage.stats.rasters
@@ -77,11 +77,11 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.action_buttons.refresh)
     view = h.page("发现")
     assert(#view.books == 20 and view.page == 2, "refresh discarded appended pages")
-    h.choose(view, "provider_id", "角川读写")
+    h.choose(view, "provider_id", "Kakuyomu")
     view = h.page("发现")
     assert(not view.filter_buttons.type and view.filters[2].text == "综合" and not view.on_next)
     view:onNextPage()
-    assert(view.page == 1 and #view.books == 1 and view.books[1].meta == "#1 · 角川读写")
+    assert(view.page == 1 and #view.books == 1 and view.books[1].meta == "#1 · Kakuyomu")
     local count = 0
     for _, request in ipairs(h.log()) do if request.path == "/api/novel/rank/kakuyomu" then count = count + 1 end end
     assert(count == 1)

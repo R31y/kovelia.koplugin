@@ -27,7 +27,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.submit("测试")
     view = h.page("测试")
     assert(view.__kovelia_grid and view.hide_progress and not view.dithered and #view.cells == 1 and view.filters[5].text == "相关")
-    assert(#view.cells[1].child[1] == 5 and view.books[1].meta == "哈梅尔 · Sakura 8/8")
+    assert(#view.cells[1].child[1] == 5 and view.books[1].meta == "Hameln · Sakura 8/8")
     h.choose(view, "sort", "点击")
     view = h.page("测试")
     h.tap(view.chip_buttons.wenku)

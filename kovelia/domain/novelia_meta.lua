@@ -8,12 +8,12 @@ local function source(id, name, label, mark, bg, band, band_ink, ink)
         band_ink = band_ink or "black", ink = ink or "black", rule = not band}
 end
 Meta.sources = {
-    syosetu = source("syosetu", "小説家になろう", "成为小说家", "な", "white", "black", "white"),
-    kakuyomu = source("kakuyomu", "カクヨム", "角川读写", "カ", "dark", "white", "black", "white"),
-    hameln = source("hameln", "ハーメルン", "哈梅尔", "ハ", "gray"),
-    novelup = source("novelup", "ノベルアップ+", "小说更新+", "ノ"),
-    pixiv = source("pixiv", "pixiv", "插画社区", "P"),
-    alphapolis = source("alphapolis", "アルファポリス", "阿尔法城", "ア"),
+    syosetu = source("syosetu", "小説家になろう", "成为小说家吧", "な", "white", "black", "white"),
+    kakuyomu = source("kakuyomu", "カクヨム", "Kakuyomu", "カ", "dark", "white", "black", "white"),
+    hameln = source("hameln", "ハーメルン", "Hameln", "ハ", "gray"),
+    novelup = source("novelup", "ノベルアップ+", "Novelup", "ノ"),
+    pixiv = source("pixiv", "pixiv", "Pixiv", "P"),
+    alphapolis = source("alphapolis", "アルファポリス", "Alphapolis", "ア"),
 }
 Meta.wenku = source("wenku", "文库", "文库", "文")
 Meta.filters = {
