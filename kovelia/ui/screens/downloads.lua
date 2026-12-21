@@ -52,11 +52,6 @@ local function status(job, now)
     return text
 end
 
-local function scopeOf(job)
-    local spec = job.spec
-    return {kind = spec.kind, volume_id = spec.volume_id, family_key = spec.family_key, profile_key = spec.profile.key}
-end
-
 -- Preview and commit have identical scope. Protection is checked again at the actual retirement.
 function Downloads.remove(screens, key, title, reload, scope, job)
     local app, store = screens.app, screens.app:account()
@@ -72,7 +67,7 @@ function Downloads.remove(screens, key, title, reload, scope, job)
     local function commit()
         local result, e
         if job then
-            result, e = app.download:removeJob(job.job_id, {account = job.account, scope = scope, remove_files = true})
+            result, e = app.download:removeJob(job.job_id, {account = job.account, remove_files = true})
         else result, e = app.library:removeBookDownloads(store, key, scope) end
         if not result then screens:error(e) end
         reload()
@@ -182,7 +177,7 @@ function Downloads.open(screens)
         add("继续", resume, function(j) return queue:setJobPaused(j, false) end)
         add("重试", retry, function(j) return queue:retry(nil, j) end)
         choices[#choices + 1] = {text = job and "删除任务及下载" or "删除本书已下载内容", callback = function()
-            Downloads.remove(screens, group.key, group.title, view.reload, job and scopeOf(job), job)
+            Downloads.remove(screens, group.key, group.title, view.reload, job and queue.scopeOf(job), job)
         end}
         screens:menu(group.title, choices)
     end

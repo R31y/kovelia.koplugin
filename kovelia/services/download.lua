@@ -68,9 +68,10 @@ local function job_book(job)
     return ref and {ref = ref, detail = job.spec.meta or {}} or nil
 end
 
--- The identity of a job: work, kind, volume, chapters, profile and family.
+-- A named volume grows in place. Anonymous requests still need the chapter list to derive a family.
 function Download.jobId(book_key, spec)
-    return Hash.sha256(table.concat({book_key, spec.kind, spec.volume_id or "", encode_ids(spec.chapter_ids),
+    return Hash.sha256(table.concat({book_key, spec.kind, spec.volume_id or "",
+        spec.kind == "volume" and spec.family_key and "" or encode_ids(spec.chapter_ids),
         spec.profile and spec.profile.key or "", spec.family_key or ""}, "\0")):sub(1, 24)
 end
 
@@ -104,13 +105,14 @@ function Download:enqueue(book, spec)
     spec.meta = book_meta(book, spec.volume_id)
     local id = Download.jobId(book.ref.key, spec)
     local existing = ctx.store:getJob(id)
-    if existing and not FINISHED[existing.state] then
+    local changed = existing and spec.kind == "volume" and encode_ids(existing.spec.chapter_ids) ~= encode_ids(spec.chapter_ids)
+    if existing and not changed and not FINISHED[existing.state] then
         self:pump()
         return existing
     end
     local job = {job_id = id, account = ctx.store:accountKey(), book_key = book.ref.key, spec = spec, state = "queued",
         created_at = self.clock(),
-        progress = {done = not spec.refresh and existing and existing.progress.done or {}, failed = {}, files = 0, attempts = 0,
+        progress = {done = not spec.refresh and not changed and existing and existing.progress.done or {}, failed = {}, files = 0, attempts = 0,
             total = spec.kind == "wenku" and 1 or #spec.chapter_ids}}
     local ok, e = ctx.store:saveJob(job)
     if not ok then
@@ -118,6 +120,8 @@ function Download:enqueue(book, spec)
         self.on_change(job, e)
         return nil, e
     end
+    -- Only invalidate the superseded run after its replacement is durable.
+    if self.running and self.running.job.job_id == id then self:_release(self.running) end
     self:pump()
     return job
 end
@@ -423,6 +427,11 @@ function Download:viewJobs()
     return jobs
 end
 
+function Download.scopeOf(job)
+    local spec = job.spec
+    return {kind = spec.kind, volume_id = spec.volume_id, family_key = spec.family_key, profile_key = spec.profile.key}
+end
+
 -- Supply opts.account from the displayed row: job ids are deterministic across accounts.
 function Download:removeJob(job_id, opts)
     opts = opts or {}
@@ -438,32 +447,33 @@ function Download:removeJob(job_id, opts)
     if self.running and self.running.job.job_id == job_id then self:_release(self.running) end
     self:_disarm()
     local result, err = true, nil
-    if opts.remove_files then result, err = self.library:removeBookDownloads(ctx.store, job.book_key, opts.scope) end
+    if opts.remove_files then result, err = self.library:removeBookDownloads(ctx.store, job.book_key, Download.scopeOf(job)) end
     self:pump()
     return result, err
 end
 
 -- A pre-download estimate. Unknown sizes may split a planned volume further when packing.
-function Download:planSummary(book, chapter_ids, profile)
+function Download:planSummary(book, chapter_ids, profile, whole_volume)
     local ctx, e = self.reading:context()
     if not ctx then return nil, e end
     local pubs, pe = ctx.store:listPublications(book.ref.key, profile.key)
     if not pubs then return nil, pe end
     local stats, se = ctx.store:fragmentStats(book.ref.key, profile.key)
     if not stats then return nil, se end
-    local downloaded, items = {}, {}
+    local downloaded, items, coverage = {}, {}, {}
     for _, pub in ipairs(pubs) do
         if pub.pinned then for _, c in ipairs(pub.chapters) do downloaded[c.chapter_id] = true end end
     end
     for _, id in ipairs(chapter_ids) do
-        if not downloaded[id] then
-            local f = stats[id] or {}
-            items[#items + 1] = {entry = id, xhtml_bytes = f.bytes, assets = f.assets}
-        end
+        local f = stats[id] or {}
+        local item = {entry = id, xhtml_bytes = f.bytes, assets = f.assets}
+        if whole_volume then coverage[#coverage + 1] = item end
+        if not downloaded[id] then items[#items + 1] = item end
     end
     local slices = Packaging.slice(items, self.limits)
+    local count = whole_volume and #Packaging.slice(coverage, self.limits) or #slices
     return {selected = #chapter_ids, skipped_downloaded = #chapter_ids - #items, to_download = #items,
-        slices = slices, packaging_desc = #items == 0 and "已全部下载" or string.format("预计合并为 %d 册 EPUB", #slices)}
+        slices = slices, packaging_desc = #items == 0 and "已全部下载" or string.format("预计合并为 %d 册 EPUB", count)}
 end
 
 function Download:setJobPaused(job, paused)

@@ -183,6 +183,39 @@ return function(t)
         app:close()
     end)
 
+    t.test("Download: growing volumes keep one job and budget full coverage; range removal is family scoped", function()
+        local app, store = application()
+        local queue, profile = app.download, assert(app.reading:profile(book))
+        queue.limits.max_chapters = 8
+        local ids, first = {}, nil
+        for n = 1, 22 do
+            ids[n] = tostring(n)
+            if n >= 20 then
+                local plan = assert(queue:planSummary(book, ids, profile, true))
+                t.eq(plan.to_download, n == 20 and n or 1); t.ok(plan.packaging_desc:find("3 册"))
+                local job = assert(queue:enqueue(book, {kind="volume", family_key="V", chapter_ids=ids}))
+                first = first or job.job_id
+                t.eq(job.job_id, first); t.eq(#store:listJobs(), 1); t.eq(store:getJob(first).progress.total, n)
+                for i = n == 20 and 1 or n, n do publish(app, store, tostring(i), true) end
+            end
+        end
+        t.eq(queue:planSummary(book, ids, profile, true).to_download, 0)
+        local function range(id)
+            local job = assert(queue:enqueue(book, {kind="range", chapter_ids={id}}))
+            local pub = assert(app.library:commitPublication(store, {book_key=ref.key, kind="range",
+                family_key=job.spec.family_key .. "#1", profile_key=profile.key, title=id, chapters={{chapter_id=id}}, pinned=true},
+                file(tmp .. "/staged", id), Hash.sha256(id), #id))
+            return job, pub
+        end
+        local a, pa = range("a")
+        local b, pb = range("b")
+        t.ok(a.spec.family_key ~= b.spec.family_key and a.spec.family_key ~= "V")
+        t.eq(queue:removeJob(a.job_id, {remove_files=true}).deleted, 1)
+        t.ok(not store:getPublication(pa.pub_id) and app.library:exists(pb.path) and store:getJob(b.job_id))
+        t.eq(#store:listPublications(ref.key), 23)
+        app:close()
+    end)
+
     t.test("Library/Download: retire pinned files, preserve annotated archives and progress, reclaim prefetch and orphans", function()
         local app, store = application()
         local a, b, c = publish(app, store, "a", true), publish(app, store, "b", true), publish(app, store, "c", false)
@@ -200,7 +233,9 @@ return function(t)
         t.eq(app.download:viewJobs()[1].display_state, "offline_paused")
         local ok, e = app.download:removeJob(job.job_id, {account="other", remove_files=true}); t.ok(not ok); t.eq(e.code, "ACCOUNT_CHANGED")
         local removed = assert(app.download:removeJob(job.job_id, {account=job.account, remove_files=true}))
-        t.eq(removed.deleted, 1); t.eq(removed.archived, 1); t.eq(#store:listJobs(), 0)
+        t.eq(removed.deleted, 0); t.eq(removed.archived, 0); t.eq(#store:listJobs(), 0)
+        removed = assert(app.library:removeBookDownloads(store, ref.key))
+        t.eq(removed.deleted, 1); t.eq(removed.archived, 1)
         t.ok(lfs.attributes(notes) and lfs.attributes(a.path) and not lfs.attributes(b.path))
         t.eq(#store:listPublications(ref.key), 1); t.eq(#store:listPublications(ref.key, nil, {include_archived=true}), 2)
         t.eq(store:listArchivedPublications(ref.key)[1].path, a.path)

@@ -292,6 +292,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 state["limit"] = c.get("limit", 90)
             elif op == "ui_catalog":
                 state["ui_catalog"] = True
+            elif op == "serial":
+                WEB[c["key"]] = {"title": "连载", "chapters": [str(i + 1) for i in range(c["count"])]}
             elif op == "clear_log":
                 state["log"] = []
             elif op in ("status", "drop", "delay"):

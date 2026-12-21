@@ -109,4 +109,86 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(store:getProgress(wenku.key) and store:getPublication(first.pub_id).archived and app.library:exists(first.path))
     assert(DocSettings:findSidecarFile(first.path) and not store:getPublication(nextvol.pub_id) and not app.library:exists(nextvol.path))
     print("PASS downloads: bookmark sidecar and progress survive; only unprotected revision deleted")
+
+    assert(app:setUiPref("prefetch_count", 0))
+    local function offlineRead(work, id)
+        h.plugin:onNetworkDisconnected()
+        assert(app:isOffline())
+        screens:readTarget(work, id)
+        local ui = h.reader()
+        local port = h.plugin.port()
+        assert(port.publication.pinned and port:position().chapter_id == id, "offline chapter " .. id)
+        ui:onClose()
+    end
+    offlineRead(book, "2")
+    h.plugin:onNetworkConnected()
+    print("PASS downloads: the surviving range opens in flight mode after deleting its sibling")
+
+    local function serial(name, limit, retry, bookmark)
+        local ref = Identity.book("web", "hameln", name)
+        local key, first_job, marked, work = "hameln/" .. name
+        queue.limits.max_chapters = limit
+        for n = 20, 22 do
+            h.ctl{op = "serial", key = key, count = n}
+            work = h.call(function(done) app.catalog:freshDetail(ref, done) end)
+            local toc = screens:openToc(ref, work)
+            h.wait(function() return h.top() == toc end, "serial catalog")
+            h.ctl{op = "clear_log"}
+            local fail = retry and n == 21
+            if fail then h.ctl{op = "status", prefix = "/api/novel/" .. key .. "/chapter/21", status = 500} end
+            h.tap(toc.toolbar_buttons.download); h.pick("本卷")
+            local estimate = h.top().text
+            assert(estimate:find("已选 " .. n .. " 话") and estimate:find("跳过已下载 " .. (n == 20 and 0 or n - 1) .. " 话")
+                and estimate:find("实际下载 " .. (n == 20 and 20 or 1) .. " 话") and estimate:find("预计合并为 " .. math.ceil(n / limit) .. " 册"), estimate)
+            h.confirm(true)
+            if h.top().text == "已加入下载队列" then h.manager:close(h.top()) end
+            local current
+            for _, row in ipairs(store:listJobs()) do
+                if row.book_key == ref.key then assert(not current); current = row end
+            end
+            first_job = first_job or current.job_id
+            assert(first_job == current.job_id)
+            if fail then
+                finished(current, "partial")
+                assert(store:getJob(first_job).progress.failed["21"])
+                assert(queue:retry(nil, current))
+            end
+            finished(current, "done")
+            local fetched = 0
+            for _, req in ipairs(h.log()) do
+                local id = req.path:match("/chapter/(%d+)$")
+                if id then
+                    assert(n == 20 or tonumber(id) == n, "re-fetched chapter " .. id)
+                    fetched = fetched + 1
+                end
+            end
+            assert(fetched == (n == 20 and 20 or fail and 2 or 1))
+            if n == 22 then
+                local summary = assert(app.reading:offlineSummary(store, work, current.spec.profile))
+                for i = 1, n do assert(summary.downloaded_set[tostring(i)], "lost downloaded chapter " .. i) end
+                assert(#current.spec.chapter_ids == n and store:getJob(first_job).progress.files == math.ceil(n / limit))
+                h.tap(toc.toolbar_buttons.download); h.pick("本卷")
+                assert(h.top().text:find("已全部下载") and not h.top().ok_callback)
+                h.manager:close(h.top())
+            end
+            toc:close()
+            if bookmark and n == 20 then
+                screens:readTarget(work, "1")
+                local ui = h.reader()
+                marked = h.plugin.port().publication
+                ui.bookmark:toggleBookmark(2); ui:onClose()
+                assert(h.plugin.isProtected(marked.path))
+            end
+        end
+        if marked then
+            assert(store:getPublication(marked.pub_id).archived and app.library:exists(marked.path) and h.plugin.isProtected(marked.path))
+        end
+        for _, id in ipairs({"1", "20", "21", "22"}) do offlineRead(work, id) end
+        h.plugin:onNetworkConnected()
+        print("PASS serial " .. name .. ": 20 -> 21 -> 22, full pinned coverage, incremental GETs and real offline ReaderReady")
+    end
+    serial("plain", 128)
+    serial("sliced", 8)
+    serial("retry", 128, true)
+    serial("marked", 128, false, true)
 end)

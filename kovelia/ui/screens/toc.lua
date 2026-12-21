@@ -29,7 +29,7 @@ end
 
 local function confirm(screens, book, snapshot, ids, volume, manual)
     local download = screens.app.download
-    local plan, err = download:planSummary(book, ids, snapshot.profile)
+    local plan, err = download:planSummary(book, ids, snapshot.profile, volume ~= nil)
     if not plan then return screens:error(err) end
     local text = string.format("已选 %d 话 · 跳过已下载 %d 话 · 实际下载 %d 话\n%s · 每册最多 %d 话",
         plan.selected, plan.skipped_downloaded, plan.to_download, plan.packaging_desc, download.limits.max_chapters)
@@ -41,7 +41,7 @@ local function confirm(screens, book, snapshot, ids, volume, manual)
         end
         local job, e = download:enqueue(book, {kind = volume and "volume" or "range", profile = snapshot.profile,
             title = volume and volume.title or ("自选 " .. #selected .. " 话"), family_key = volume and volume.key,
-            chapter_ids = selected})
+            chapter_ids = volume and ids or selected})
         if not job then return screens:error(e) end
         if manual then manual:close() end
         screens:notify("已加入下载队列")
