@@ -114,6 +114,31 @@ function H.submit(text)
     UIManager:forceRePaint()
 end
 
+-- Count real account-file operations, excluding KOReader's own resources and native SQLite I/O.
+function H.measureShelf()
+    local data_dir = H.app.data_dir
+    local function count(api, name)
+        local original, calls = api[name], 0
+        api[name] = function(path, ...)
+            if type(path) == "string" and path:sub(1, #data_dir) == data_dir then calls = calls + 1 end
+            return original(path, ...)
+        end
+        return function() api[name] = original; return calls end
+    end
+    local stat, open = count(H.app.library.lfs, "attributes"), count(io, "open")
+    return function()
+        local stats, opens = stat(), open()
+        assert(stats == 0 and opens == 0, string.format("shelf stats=%d opens=%d", stats, opens))
+    end
+end
+
+function H.shelfRatio(view, ref)
+    for _, book in ipairs(view.books) do
+        if book.ref.key == ref.key then return book.ratio or 0 end
+    end
+    error("missing shelf card: " .. ref.key)
+end
+
 function H.run(scenario)
     local port_file = evidence .. "/novelia.port"
     local proc = assert(io.popen(string.format("python3 %q %q >%q 2>&1 & echo $!", root .. "/spec/helpers/novelia_server.py",

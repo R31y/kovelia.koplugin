@@ -43,24 +43,59 @@ local function newest(field)
     end
 end
 
-local function local_item(app, store, p, site)
+function History:resumeTarget(progress)
+    if not progress then return end
+    if progress.kind == "web" then return progress.chapter_id end
+    local position = progress.position or {}
+    if position.volume_id then return position.volume_id end
+    -- Earlier checkpoints only recorded the publication id.
+    local pub = position.pub_id and self.app:account():getPublication(position.pub_id)
+    if pub and pub.book_key == progress.book_key and pub.kind == "wenku" then return pub.family_key end
+end
+
+local function local_item(history, store, p, site)
     local ref = ref_of(p)
-    local cached = app.catalog:cachedDetail(ref)
+    local cached = history.app.catalog:cachedDetail(ref)
     local d = cached and cached.detail or {}
-    local toc = cached and cached.toc or store:getTocState(ref.key)
+    local toc = cached and cached.toc or p.kind == "web" and store:getTocState(ref.key)
     local item = site or {kind = p.kind, provider_id = p.provider_id, novel_id = p.novel_id}
     item.ref, item.progress, item.chapter_id = ref, p, p.chapter_id
     item.title_zh, item.title_jp = item.title_zh or d.title_zh, item.title_jp or d.title_jp
     item.title = (item.title_zh or item.title_jp) and Meta.workTitle(item) or p.title
     item.cover, item.type = item.cover or d.cover, item.type or d.type
-    item.ordinal = toc and Toc.ordinalOf(toc, p.chapter_id)
+    item.target = history:resumeTarget(p)
     item.last_read_at = math.max(p.updated_at, item.last_read_at or 0)
     item.updated_at = item.updated_at or toc and toc.updated_at or d.sync_at
-    if not item.total and toc then
+    if toc then
+        item.ordinal = Toc.ordinalOf(toc, p.chapter_id)
         item.total = 0
         for _, v in ipairs(toc.volumes) do item.total = item.total + #v.chapter_ids end
+        if item.ordinal then item.ratio = item.ordinal / item.total end
+    elseif p.kind == "wenku" then
+        for i, volume in ipairs(d.volumes or {}) do
+            if volume.volume_id == item.target then
+                item.volume_index, item.volumes_count, item.ratio = i, #d.volumes, i / #d.volumes
+                break
+            end
+        end
     end
     return item
+end
+
+-- Favorite and downloaded cards use the same checkpoint projection as local and merged history.
+function History:projectProgress(books)
+    local store, keys = self.app:account(), {}
+    for i, item in ipairs(books) do
+        item.ref = item.ref or ref_of(item)
+        keys[i] = item.ref.key
+    end
+    local progress, e = store:progressOfBooks(keys)
+    if not progress then return nil, e end
+    for _, item in ipairs(books) do
+        local p = progress[item.ref.key]
+        if p then local_item(self, store, p, item) end
+    end
+    return books
 end
 
 -- done(items, error, meta); opts.page selects the site page, opts.limit bounds local history.
@@ -73,25 +108,18 @@ function History:readingList(mode, opts, done)
     local function merge(page, err, meta)
         if store ~= app:account() then return done(nil, Errors.new("ACCOUNT_CHANGED", "账号已切换")) end
         if err and (mode == "site" or err.code == "ACCOUNT_CHANGED") then return done(nil, err) end
-        local items, keys, seen = {}, {}, {}
-        local remote = page and page.items or {}
-        for i, item in ipairs(remote) do
-            item.ref = ref_of(item)
-            keys[i] = item.ref.key
-        end
-        local progress, pe = store:progressOfBooks(keys)
-        if not progress then return done(nil, pe) end
-        for _, item in ipairs(remote) do
-            local key = item.ref.key
-            if progress[key] then local_item(app, store, progress[key], item)
-            else item.site_only, item.title = true, Meta.workTitle(item) end
-            items[#items + 1], seen[key] = item, true
+        local items, pe = self:projectProgress(page and page.items or {})
+        if not items then return done(nil, pe) end
+        local seen = {}
+        for _, item in ipairs(items) do
+            if not item.progress then item.site_only, item.title = true, Meta.workTitle(item) end
+            seen[item.ref.key] = true
         end
         if mode ~= "site" then
             local recent, re = store:listRecentProgress(opts.limit or -1)
             if not recent then return done(nil, re) end
             for _, p in ipairs(recent) do
-                if not seen[p.book_key] then items[#items + 1] = local_item(app, store, p) end
+                if not seen[p.book_key] then items[#items + 1] = local_item(self, store, p) end
             end
         end
         table.sort(items, newest("last_read_at"))

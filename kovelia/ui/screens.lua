@@ -374,15 +374,7 @@ end
 
 -- Shelf rendering needs only the logical target. Check the file on activation.
 function Screens:resumeTarget(progress)
-    if not progress then return end
-    local position, store = progress.position or {}, self.app:account()
-    local target = progress.kind == "web" and progress.chapter_id or position.volume_id
-    if not target and progress.kind == "wenku" then
-        -- Earlier checkpoints only recorded the publication id.
-        local pub = position.pub_id and store:getPublication(position.pub_id)
-        if pub and pub.book_key == progress.book_key and pub.kind == "wenku" then target = pub.family_key end
-    end
-    return target
+    return self.app.history:resumeTarget(progress)
 end
 
 function Screens:conflictText(ref, conflict)

@@ -365,6 +365,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return 200, {"items": [dict(b, total=0) for b in catalog["web"][:10]], "pageNumber": 1}, None
             if user and path.startswith("/api/user/favored-web/"):
                 items = catalog["web"][:9] if parts[3] != "fb" else []
+                items.extend(outline(k, user) for k, folder in user["fav_web"].items() if parts[3] in ("all", folder))
                 return 200, {"items": items, "pageNumber": 1}, None
         # Forum.
         if path.startswith("/api/v1/external/comment/novel/"):

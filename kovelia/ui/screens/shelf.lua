@@ -38,26 +38,30 @@ local function downloads(app, done)
         if not seen[key] and (pub.archived or pub.pinned) then
             seen[key] = true
             local counts, ref = summary.by_book[key], Identity.fromKey(key)
-            local cached, progress = app.catalog:cachedDetail(ref), store:getProgress(key)
-            local d = cached and cached.detail or {}
             local parts = {}
             if counts.archived_count > 0 then parts[#parts+1] = "受保护归档 " .. counts.archived_count end
             if counts.pinned_count > 0 then parts[#parts+1] = "已下载 " .. Downloads.size(counts.downloaded_bytes) end
-            if not progress then parts[#parts+1] = "未读" end
-            local title = d.title_zh
-            if not title and not d.title_jp then title = fallback(progress and progress.title or pub.title) end
             books[#books+1] = {kind = ref.kind, ref = ref, provider_id = ref.provider_id, novel_id = ref.novel_id,
-                title_zh = title,
-                title_jp = d.title_jp, cover = d.cover, type = d.type, total = cached and cached.toc and #cached.toc.chapters,
-                meta = table.concat(parts, " · "), pinned = counts.pinned_count > 0, progress = progress}
+                title = pub.title, meta = table.concat(parts, " · "), pinned = counts.pinned_count > 0}
         end
+    end
+    local projected, pe = app.history:projectProgress(books)
+    if not projected then return done(nil, pe) end
+    for _, book in ipairs(books) do
+        if not book.progress then
+            local cached = app.catalog:cachedDetail(book.ref)
+            local d = cached and cached.detail or {}
+            book.title_zh, book.title_jp, book.cover, book.type = d.title_zh, d.title_jp, d.cover, d.type
+            book.total = cached and cached.toc and #cached.toc.chapters
+            book.meta = book.meta .. " · 未读"
+        end
+        if not book.title_zh and not book.title_jp then book.title_zh = fallback(book.title) end
     end
     done(books)
 end
 
-local function progress_line(screens, book, seen, status)
-    local app, ref = screens.app, book.ref
-    local target = screens:resumeTarget(book.progress)
+local function progress_line(book, seen, status)
+    local ref, target = book.ref, book.target
     local parts, subtitle = {}, nil
     if status then
         if status.has_protected_archive then parts[#parts+1] = "受保护归档"
@@ -65,15 +69,7 @@ local function progress_line(screens, book, seen, status)
     end
     if book.site_only then parts[#parts+1] = "网站记录"
     elseif book.kind == "wenku" then
-        local cached = app.catalog:cachedDetail(ref)
-        local volumes = cached and cached.detail.volumes or {}
-        for i, volume in ipairs(volumes) do
-            if volume.volume_id == target then
-                book.volume_index, book.volumes_count = i, #volumes
-                book.ratio = i / #volumes
-            end
-        end
-        subtitle = book.volume_index and string.format("文库 · 第 %d / %d 卷", book.volume_index, #volumes)
+        subtitle = book.volume_index and string.format("文库 · 第 %d / %d 卷", book.volume_index, book.volumes_count)
             or ("文库 · " .. (target or "卷次未知"))
         parts[#parts+1] = subtitle
     else
@@ -84,8 +80,7 @@ local function progress_line(screens, book, seen, status)
             book.new_k = total - seen[ref.key]
             parts[#parts+1] = "新 " .. book.new_k
         end
-        if n and total and total > 0 then
-            book.ratio = n / total
+        if book.ratio then
             parts[#parts+1] = math.floor(book.ratio * 100) .. "%"
         end
     end
@@ -111,7 +106,7 @@ local function reading(screens, view, mode)
         for _, pair in ipairs(Meta.modes) do if pair[1] == language then language = pair[2] end end
         view.lead = nil
         for _, book in ipairs(books) do
-            local subtitle = progress_line(screens, book, seen, badges[book.ref.key])
+            local subtitle = progress_line(book, seen, badges[book.ref.key])
             if not view.lead and subtitle then
                 local conflict = book.kind == "web" and not app:isOffline() and app.sync:conflict(book.ref)
                 local function resume() screens:resumeBook(book) end
@@ -201,7 +196,12 @@ function Shelf.open(screens, tab)
     end
     if tab == "favorites" then
         return screens:bookList(view, function(page, done, opts)
-            app.catalog:favorites({kind = kind, folder_id = folder, sort = sort, page = page}, done, opts)
+            app.catalog:favorites({kind = kind, folder_id = folder, sort = sort, page = page}, function(result, err, meta)
+                if not result then return done(nil, err) end
+                local items, e = app.history:projectProgress(result.items)
+                if not items then return done(nil, e) end
+                done(result, nil, meta)
+            end, opts)
         end, {empty = "暂无收藏", include = function(book)
             local pending = app.sync:pendingFavorite(book.ref)
             return not pending or pending.folder_id and (folder == "all" or pending.folder_id == folder)
