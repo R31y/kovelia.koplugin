@@ -361,7 +361,7 @@ function Library:commitPublication(store, meta, staged, sha256, bytes)
     end
     local res, e = store:commitPublication({pub_id = pub_id, book_key = meta.book_key, kind = meta.kind,
         family_key = meta.family_key, profile_key = meta.profile_key, revision = sha256, path = path, format = format,
-        bytes = bytes, title = meta.title, chapters = meta.chapters, pinned = meta.pinned}, Library.KEEP_REVISIONS)
+        bytes = bytes, title = meta.title, work_title = meta.work_title, chapters = meta.chapters, pinned = meta.pinned}, Library.KEEP_REVISIONS)
     if not res then
         if created then os.remove(path) end
         self.budget_pending[acct_key(store)] = true

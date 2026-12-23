@@ -145,11 +145,12 @@ local function groupData(app)
     local pubs, pe = store:allPublications()
     if not pubs then return nil, pe end
     local groups, index = {}, {}
-    local function group(key, meta)
+    local function group(key, meta, work_title)
         if not index[key] then
             local ref = Identity.fromKey(key)
             local detail = app.catalog:cachedDetail(ref)
-            local g = {key = key, title = Meta.workTitle(detail or meta or {title_jp = ref.novel_id}),
+            local title = (detail or meta) and Meta.workTitle(detail or meta) or work_title
+            local g = {key = key, title = title or ref.novel_id,
                 jobs = {}, pubs = {}, usage = usage.by_book[key]}
             groups[#groups + 1], index[key] = g, g
         end
@@ -161,7 +162,7 @@ local function groupData(app)
     end
     for _, pub in ipairs(pubs) do
         if pub.pinned or pub.archived then
-            local list = group(pub.book_key).pubs
+            local list = group(pub.book_key, nil, pub.work_title).pubs
             list[#list + 1] = pub
         end
     end

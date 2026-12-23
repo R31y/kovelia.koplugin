@@ -425,10 +425,10 @@ function Application:checkpoint(pub, position, kind, entered)
     if not ref then return nil end
     local chapter = position.chapter_id or (ref.kind == "web" and pub.chapters[1] and pub.chapters[1].chapter_id) or nil
     if kind == "chapter_intent" then
-        local res, e = self.sync:recordReading(ref, chapter, position, pub.title, {intent = true, intent_only = true})
+        local res, e = self.sync:recordReading(ref, chapter, position, pub.work_title, {intent = true, intent_only = true})
         return res ~= nil, e
     end
-    local res, e = self.sync:recordReading(ref, chapter, position, pub.title, {intent = entered and kind == "chapter"})
+    local res, e = self.sync:recordReading(ref, chapter, position, pub.work_title, {intent = entered and kind == "chapter"})
     return res ~= nil, e, res and res.intent_id
 end
 

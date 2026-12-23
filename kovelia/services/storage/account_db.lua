@@ -129,6 +129,7 @@ CREATE TABLE publications (
     format      TEXT NOT NULL,
     bytes       INTEGER NOT NULL,
     title       TEXT,
+    work_title  TEXT,
     chapters    TEXT NOT NULL,
     pinned      INTEGER NOT NULL,
     archived    INTEGER NOT NULL DEFAULT 0,
@@ -691,7 +692,7 @@ end
 
 -- Publications -----------------------------------------------------------------------------------
 
-local PUB_COLS = "pub_id, book_key, kind, family_key, profile_key, revision, path, format, bytes, title, chapters, pinned, archived, created_at, accessed_at"
+local PUB_COLS = "pub_id, book_key, kind, family_key, profile_key, revision, path, format, bytes, title, chapters, pinned, archived, created_at, accessed_at, work_title"
 local function pub_row(row)
     if not row then return nil end
     local chapters = decode(row[11]) or {}
@@ -699,7 +700,7 @@ local function pub_row(row)
     for i, c in ipairs(chapters) do index[c.chapter_id] = i end
     return {pub_id = row[1], book_key = row[2], kind = row[3], family_key = row[4], profile_key = row[5], revision = row[6],
         path = row[7], format = row[8], bytes = row[9], title = row[10], chapters = chapters, chapter_index = index,
-        pinned = row[12] == 1, archived = row[13] == 1, created_at = row[14], accessed_at = row[15]}
+        pinned = row[12] == 1, archived = row[13] == 1, created_at = row[14], accessed_at = row[15], work_title = row[16]}
 end
 local function pub_rows(rows)
     local out = {}
@@ -715,11 +716,11 @@ function AccountDB:commitPublication(p, keep)
         local now = self.clock()
         -- seq orders commits, re-commits included: second-resolution times and rowids cannot.
         local ok, e = d:run([[INSERT INTO publications(pub_id, book_key, kind, family_key, profile_key, revision, path, format,
-                bytes, title, chapters, pinned, archived, created_at, accessed_at, seq)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM publications))
+                bytes, title, work_title, chapters, pinned, archived, created_at, accessed_at, seq)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM publications))
             ON CONFLICT(pub_id) DO UPDATE SET pinned = MAX(pinned, excluded.pinned), archived = 0,
-                accessed_at = excluded.accessed_at, created_at = excluded.created_at, seq = excluded.seq;]],
-            p.pub_id, p.book_key, p.kind, p.family_key, p.profile_key, p.revision, p.path, p.format, p.bytes, p.title,
+                work_title = COALESCE(excluded.work_title, work_title), accessed_at = excluded.accessed_at, created_at = excluded.created_at, seq = excluded.seq;]],
+            p.pub_id, p.book_key, p.kind, p.family_key, p.profile_key, p.revision, p.path, p.format, p.bytes, p.title, p.work_title,
             encode(p.chapters or {}), p.pinned and 1 or 0, now, now)
         if not ok then return nil, e end
         local rows, re = d:queryAll("SELECT " .. PUB_COLS .. [[ FROM publications
@@ -824,9 +825,9 @@ end
 
 function AccountDB:restoreArchivedPublication(p)
     return self.db:run([[INSERT INTO publications(pub_id, book_key, kind, family_key, profile_key, revision, path, format,
-            bytes, title, chapters, pinned, archived, created_at, accessed_at, seq)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM publications));]],
-        p.pub_id, p.book_key, p.kind, p.family_key, p.profile_key, p.revision, p.path, p.format, p.bytes, p.title,
+            bytes, title, work_title, chapters, pinned, archived, created_at, accessed_at, seq)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM publications));]],
+        p.pub_id, p.book_key, p.kind, p.family_key, p.profile_key, p.revision, p.path, p.format, p.bytes, p.title, p.work_title,
         encode(p.chapters), p.pinned and 1 or 0, p.created_at, p.accessed_at)
 end
 

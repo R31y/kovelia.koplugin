@@ -181,7 +181,7 @@ function Reading:offlineBook(store, ref, scope)
     local first = downloads[book.first_downloaded]
     book.fixed_profile = profiles[first.profile_key]
     if not detail.title_zh and not detail.title_jp then
-        detail.title_zh = (first.title or ref.novel_id):gsub(" — .*$", "")
+        detail.title_zh = first.work_title or ref.novel_id
     end
     return book
 end
@@ -344,7 +344,7 @@ function Reading:pack(ctx, book, profile, fragments, meta, done)
         if not res then return done(nil, err) end
         local list = {}
         for i, f in ipairs(fragments) do list[i] = {chapter_id = f.chapter_id, title = f.title} end
-        local pub, ce = self.library:commitPublication(ctx.store, {book_key = book.ref.key, kind = meta.kind,
+        local pub, ce = self.library:commitPublication(ctx.store, {book_key = book.ref.key, work_title = title_of(book), kind = meta.kind,
             family_key = meta.family_key, profile_key = profile.key, title = meta.title, chapters = list, pinned = meta.pinned,
             format = "epub", beyond = meta.beyond}, res.path, res.sha256, res.bytes)
         if not pub then return done(nil, ce) end
@@ -398,7 +398,7 @@ function Reading:openChapter(book, chapter_id, opts, done)
         local meta = {kind = "chapter", family_key = chapter_id, pinned = false, foreground = entry.foreground,
             title = title_of(book) .. " — " .. (f.title or chapter_id), on_job = on_job}
         if not packed then return self:pack(ctx, book, profile, {f}, meta, finish) end
-        local committed, me = self.library:commitPublication(ctx.store, {book_key = book.ref.key, kind = meta.kind,
+        local committed, me = self.library:commitPublication(ctx.store, {book_key = book.ref.key, work_title = title_of(book), kind = meta.kind,
             family_key = chapter_id, profile_key = profile.key, title = meta.title,
             chapters = {{chapter_id = f.chapter_id, title = f.title}}, pinned = false, format = "epub"},
             packed.path, packed.sha256, packed.bytes)
@@ -499,7 +499,7 @@ function Reading:openWenku(book, volume_id, opts, done)
     local job = self:_submit(ctx, "wenku_volume", {novel_id = book.ref.novel_id, volume_id = volume_id, profile = profile}, function(res, err)
         if not self:valid(ctx) then return done(nil, changed()) end
         if not res then return done(nil, err) end
-        local committed, me = self.library:commitPublication(ctx.store, {book_key = book.ref.key, kind = "wenku",
+        local committed, me = self.library:commitPublication(ctx.store, {book_key = book.ref.key, work_title = title_of(book), kind = "wenku",
             family_key = volume_id, profile_key = profile.key, title = title_of(book) .. " — " .. volume_id, chapters = {},
             pinned = true, format = res.format}, res.path, res.sha256, res.bytes)
         if not committed then return done(nil, me) end

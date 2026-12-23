@@ -430,7 +430,13 @@ function Sync:outboxView()
         local ref = Identity.fromKey(row.target)
         local cached = ref and self.catalog:cachedDetail(ref)
         local p = progress[row.target]
-        row.title = cached and Meta.workTitle(cached) or p and p.title or row.target
+        row.title = cached and Meta.workTitle(cached) or p and p.title
+        if not row.title then
+            local jobs, err = store:listJobs(row.target)
+            if not jobs then return nil, err end
+            local meta = jobs[1] and jobs[1].spec.meta
+            row.title = meta and Meta.workTitle(meta) or row.target
+        end
         row.error = row.last_error and JsonFast.decode(row.last_error) or nil
         local group = row.state == "conflict" and view.conflicts or row.state == "failed" and view.failed or view.pending
         group[#group + 1] = row

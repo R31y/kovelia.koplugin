@@ -22,11 +22,6 @@ local function remove_favorite(screens, view, book)
     end, {ok_text = "取消收藏"})
 end
 
--- Older checkpoints may contain the publication caption instead of the work title.
-local function fallback(text)
-    return text and (text:match("^(.*) — .*$") or text)
-end
-
 local function downloads(app, done)
     local store = app:account()
     local summary, err = store:storageSummary()
@@ -43,7 +38,7 @@ local function downloads(app, done)
             if counts.archived_count > 0 then parts[#parts+1] = "受保护归档 " .. counts.archived_count end
             if counts.pinned_count > 0 then parts[#parts+1] = "已下载 " .. Downloads.size(counts.downloaded_bytes) end
             books[#books+1] = {kind = ref.kind, ref = ref, provider_id = ref.provider_id, novel_id = ref.novel_id,
-                title = pub.title, meta = table.concat(parts, " · "), downloaded = true, pinned = counts.pinned_count > 0}
+                title = pub.work_title, meta = table.concat(parts, " · "), downloaded = true, pinned = counts.pinned_count > 0}
         end
     end
     local projected, pe = app.history:projectProgress(books)
@@ -56,7 +51,7 @@ local function downloads(app, done)
             book.total = cached and cached.toc and #cached.toc.chapters
             book.meta = book.meta .. " · 未读"
         end
-        if not book.title_zh and not book.title_jp then book.title_zh = fallback(book.title) end
+        if not book.title_zh and not book.title_jp then book.title_zh = book.title end
     end
     done(books)
 end
@@ -85,7 +80,7 @@ local function progress_line(book, seen, status)
             parts[#parts+1] = math.floor(book.ratio * 100) .. "%"
         end
     end
-    if not book.title_zh and not book.title_jp then book.title_zh = fallback(book.title) end
+    if not book.title_zh and not book.title_jp then book.title_zh = book.title end
     book.meta = table.concat(parts, " · ")
     if not target then return end
     return subtitle

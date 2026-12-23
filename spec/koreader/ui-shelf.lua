@@ -468,4 +468,45 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         print("PASS wenku fallback: GPT=0 from jobs, zero opens/stats across pages, default ReaderReady and wrong profile refused")
     end
     missingRevision()
+
+    local function workTitles()
+        screens:exit(); h.plugin:onNetworkConnected()
+        local ref = Identity.book("web", "hameln", "titles")
+        local title, chapter = "作品 — 副题", "一话 — 后篇"
+        h.ctl{op = "serial", key = "hameln/titles", count = 2, title = title, chapter_title = chapter}
+        local work = h.call(function(cb) app.catalog:freshDetail(ref, cb) end)
+        local single = h.call(function(cb) app.reading:openChapter(work, "1", {}, cb) end)
+        assert(single.title == title .. " — " .. chapter, single.title)
+        local task = assert(app.download:enqueue(work, {kind = "range", title = chapter, chapter_ids = {"1"}}))
+        h.wait(function() return store:getJob(task.job_id).state == "done" end, "work title download")
+        h.plugin:onNetworkDisconnected()
+        assert(app:clearStorage("page_cache")); assert(not app.catalog:cachedDetail(ref))
+        local function checkShelf(tab)
+            local shelf = screens:openShelf(tab)
+            h.wait(function() return h.top() == shelf and not shelf.loading end, "title on shelf")
+            for _, item in ipairs(shelf.books) do
+                if item.ref.key == ref.key then return assert(K.bookTitle(item) == title, "wrong work title: " .. K.bookTitle(item)) end
+            end
+            error("work missing from " .. tab)
+        end
+        checkShelf("downloaded")
+        assert(app:checkpoint(store:getPublication(single.pub_id), {pub_id = single.pub_id, chapter_id = "1"}, "close"))
+        assert(store:getProgress(ref.key).title == title)
+        checkShelf("reading")
+        local manage = screens:openDownloads()
+        local group, publication
+        for _, row in ipairs(manage.rows) do
+            if row.bold and row.text == title then group = true end
+            if row.text == single.title then publication = true end
+        end
+        assert(group and publication); manage:close()
+        assert(store:setConflict(ref.key, "2", "1"))
+        local settings = screens:openSettings()
+        for _, row in ipairs(settings.rows) do if row.text:match("^待发送 ") then h.pick(row.text); break end end
+        for _, row in ipairs(h.page("同步状态").rows) do
+            if row.text == title then return print("PASS titles: work and chapter separators survive cache eviction on all three screens") end
+        end
+        error("wrong sync title")
+    end
+    workTitles()
 end)
