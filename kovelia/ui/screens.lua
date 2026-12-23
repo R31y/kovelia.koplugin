@@ -282,10 +282,11 @@ end
 
 function Screens:loadWork(view, ref, refresh, render, summary)
     local app, catalog = self.app, self.app.catalog
+    local total = summary and (summary.required_total or summary.total)
     self:load(view, function(done, opts)
         opts.max_age = refresh and 0 or catalog.MAX_AGE.detail
         local function loaded(book, err, meta)
-            if not opts.cache_only and shortCatalog(book, summary and summary.total) then
+            if not opts.cache_only and shortCatalog(book, total) then
                 if meta.cached and not meta.stale and opts.max_age > 0 then
                     opts.max_age = 0
                     return catalog:webDetail(ref, loaded, opts)
@@ -301,7 +302,9 @@ function Screens:loadWork(view, ref, refresh, render, summary)
         end
         if ref.kind == "web" then catalog:webDetail(ref, loaded, opts) else catalog:wenkuDetail(ref, loaded, opts) end
     end, function(book)
-        if book.toc and not book.offline_fallback then app.history:markSeen(ref.key, #book.toc.chapters) end
+        -- An offline snapshot can still be read, but cannot define a download or a new follow baseline.
+        if shortCatalog(book, total) then book.required_total = total
+        elseif book.toc and not book.offline_fallback then app.history:markSeen(ref.key, #book.toc.chapters) end
         render(book)
     end, {refresh = refresh, local_only = true, retry = view.reload})
 end
