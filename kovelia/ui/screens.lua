@@ -60,7 +60,19 @@ function Screens:progressStrip(job)
 end
 
 function Screens:showWindow(view)
+    self.download_request = nil
     self.windows[view] = true
+    if view.__kovelia_grid then
+        -- Child controls can consume input before it reaches the grid's own handlers.
+        local handle = view.handleEvent
+        view.handleEvent = function(grid, event)
+            local name = event.handler
+            if name == "onGesture" or name == "onKeyPress" or name == "onKeyRepeat" or name == "onShowingReader" then
+                self.download_request = nil
+            end
+            return handle(grid, event)
+        end
+    end
     if view._menuZones then
         view.open_window = function(widget) return self:showWindow(widget) end
         view.show_menu = function(ges, swipe)
@@ -69,6 +81,7 @@ function Screens:showWindow(view)
             if not menu or not menu.onShowMenu then return false end
             if swipe and (menu.activation_menu == "tap" or ges.direction ~= "south")
                 or not swipe and menu.activation_menu == "swipe" then return false end
+            self.download_request = nil
             menu:onShowMenu(menu._getTabIndexFromLocation and menu:_getTabIndexFromLocation(ges))
             return true
         end
@@ -503,7 +516,7 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, 
         if self.windows[widget] and widget._menuZones then view = widget; break end
     end
     local request = {}
-    self.open_request = request
+    self.open_request, self.download_request = request, nil
     local function live()
         return self.open_request == request and generation == self.generation and account == app:account()
             and session_generation == app.session.generation and not app.session:isTransitioning() and (not view or not view.closed)

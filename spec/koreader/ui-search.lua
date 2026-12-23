@@ -148,6 +148,45 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.page("下载范围 · 并发8"):close()
     h.wait(arrived(1), "superseded detail")
     assert(h.top() == view, "cache hit failed to supersede pending download")
+    local function covered(action)
+        local a, b = view.books[1].ref, view.books[8].ref
+        assert(app:account():invalidateCache{book_key = a.key})
+        delay(1)
+        local got_a = arrived(1)
+        assert(not got_a() and app.catalog:cachedDetail(b), "ownership fixtures")
+        if action == "menu" then
+            h.tap(view.cells[8], "hold"); h.page("并发8"):close()
+        elseif action == "reader" then
+            local pub = assert(app:account():listPublications(b.key)[1])
+            local ReaderUI = require("apps/reader/readerui")
+            ReaderUI:showReader(pub.path)
+            h.wait(function() return ReaderUI.instance and h.plugin.port().ready end, "B over search")
+            assert(h.plugin.port().publication.book_key == b.key)
+            ReaderUI.instance:onClose()
+        else
+            h.tap(view.cells[8]); local detail = h.page("作品详情")
+            if action == "toc" then
+                h.tap(detail.buttons.toc); local toc = h.page("目录")
+                h.tap(toc.fill); assert(h.top().text:find("并发8")); h.confirm(false); toc:close()
+            else
+                h.tap(detail.buttons.download); h.page("下载范围 · 并发8")
+                if action == "confirm" then h.pick("本卷"); h.confirm(true) else h.top():close() end
+            end
+            detail:close()
+        end
+        h.wait(got_a, "late detail after " .. action)
+        if action == "confirm" then
+            h.wait(function()
+                local job = app:account():listJobs(b.key)[1]
+                return job and job.state == "done" and h.top() == view
+            end, "B download")
+            assert(#app:account():listJobs() == 2 and #app:account():listJobs(b.key) == 1, "wrong B job")
+        end
+        if action == "reader" then h.wait(function() return h.top() == view end, "reader notifications dismissed") end
+        assert(h.top() == view and #app:account():listJobs(a.key) == 0, "download resurfaced after " .. action)
+    end
+    for _, action in ipairs({"detail", "toc", "menu", "confirm", "reader"}) do covered(action) end
+    print("PASS download ownership: cached detail, TOC, cancelled menu, B-only enqueue and reader return")
     delay(3); h.tap(view.next_button); h.tap(view.prev_button)
     h.wait(arrived(3), "page turn")
     assert(view.page == 1 and h.top() == view, "returned to stale download")
@@ -157,6 +196,16 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(h.top() == view, "query reused stale download")
     search("并发"); delay(6); local done = arrived(6); view:close()
     h.wait(done, "closed view"); assert(h.top() == root)
+    h.tap(root.action_buttons.search); h.submit("并发"); view = h.page("并发")
+    assert(app:account():invalidateCache{book_key = view.books[1].ref.key})
+    delay(1); done = arrived(1)
+    h.tap(view.cells[8]); h.tap(h.page("作品详情").primary)
+    local reader = h.reader()
+    assert(h.plugin.port().publication.book_key == view.books[8].ref.key and view.closed)
+    reader:onClose(); h.wait(done, "late detail after B reading")
+    h.plugin:onKoveliaOpen()
+    h.wait(function() return h.top() == h.screens.root and not h.top().loading end, "return from B reading")
+    assert(#app:account():listJobs(view.books[1].ref.key) == 0)
     for _, user in ipairs({"alice", "bob", "logout"}) do
         h.tap(h.screens.root.action_buttons.search); h.submit("并发"); view = h.page("并发")
         delay(7)
