@@ -7,7 +7,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local story = {}
     for i = 1, 40 do story[i] = "　第" .. i .. "段，这是一段用来测试排版的简介文字，长度足够占满一行还要多一些。" end
     h.ctl{op = "serial", key = "hameln/a", count = 30, title = "甲", tags = {"戦国", "異世界転生", "長い タグ"}, intro = table.concat(story, "\n\n")}
-    h.ctl{op = "serial", key = "hameln/b", count = 3, title = "乙", tags = {"戦国"}, intro = "短简介"}
+    h.ctl{op = "serial", key = "hameln/b", count = 3, title = "乙", tags = {"戦国"}, intro = "短简介。　第二段！　还是第二段"}
     h.ctl{op = "serial", key = "syosetu/c", count = 3, title = "丙", tags = {"異世界転生"}}
     local a = Identity.book("web", "hameln", "a")
     local function detail(ref)
@@ -27,11 +27,13 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(view.preview[1].child[2].text == "2023-11-14", view.preview[1].child[2].text)
     assert(top(view.intro) > top(view.primary) and top(chip(view, "戦国")) > top(view.intro) and top(view.preview[1]) > top(chip(view, "戦国")))
     h.tap(view.intro); assert(h.top().text:find("第40段", 1, true) and not h.top().text:find("\n\n", 1, true)); h.manager:close(h.top())
+    assert(top(view.all) >= top(view.primary) + view.primary.dimen.h + K.px(52), "the list heading covers the rule above it")
     assert(not chip(view, "長い タグ"), "a tag the site cannot search is not tappable")
     view:close()
 
     view = detail(Identity.book("web", "hameln", "b"))
     assert(not view.intro_cut and #view.preview == 3 and view.preview[3].ordinal == 1, "a short story leaves room for chapters")
+    h.tap(view.intro); assert(h.top().text == "　　短简介。\n　　第二段！ 还是第二段", h.top().text); h.manager:close(h.top())
     view:close()
 
     assert(app.sync:recordReading(a, "12", {}, "甲", {intent = false}))

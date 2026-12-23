@@ -62,7 +62,9 @@ local function siteTags(d)
 end
 local function introText(d)
     local out = {}
-    for text in (d.intro_zh or d.intro_jp or d.intro or ""):gsub("　", " "):gmatch("[^\r\n]+") do
+    -- Some sources lost their line breaks; a gap after a full stop is where one was.
+    local source = (d.intro_zh or d.intro_jp or d.intro or ""):gsub("　", " "):gsub("。 +", "。\n")
+    for text in source:gmatch("[^\r\n]+") do
         text = text:match("^%s*(.-)%s*$")
         if text ~= "" then out[#out + 1] = "　　" .. text end
     end
@@ -115,7 +117,7 @@ function Detail:_statistics()
     local chars = d.total_characters
     if updated then
         local days = math.floor((now - updated) / 86400)
-        updated = (days < 1 and "今天" or days < 30 and days .. " 天前" or os.date("%Y-%m-%d", updated)) .. "更新"
+        updated = (days < 1 and "今天" or days < 30 and days .. " 天前" or os.date("%Y-%m-%d ", updated)) .. "更新"
     end
     return join(d.type, self.total .. " " .. self.unit,
         chars and (chars >= 10000 and "约 " .. math.floor(chars / 10000 + 0.5) .. " 万字" or chars .. " 字"), updated)
@@ -477,7 +479,7 @@ function Detail:renderBody(width, height)
     group[#group + 1] = self:_actions(w)
 
     local listed = book.downloaded_ordinals and #book.downloaded_ordinals or self.total
-    local rest = height - group:getSize().h - (book.toc and hit or 0)
+    local rest = height - group:getSize().h - (book.toc and hit + px(1) or 0)
     -- Rows that must stay come first, then the story in the space left, then more rows.
     local rows = math.min(listed, self.current and 3 or book.toc and 2 or 4)
     local spare = rest - rows * hit
@@ -496,7 +498,7 @@ function Detail:renderBody(width, height)
     local list_focus = {}
     if book.toc then
         self.all = self:_button("全部目录 ›", px(96), hit, function() screens:openToc(book.ref, book) end, {size = 14, bold = true})
-        local d = Geom:new{w = w, h = hit - px(1)}
+        local d = Geom:new{w = w, h = hit}
         list[1] = V:new{align = "left", Overlap:new{dimen = d, allow_mirroring = false,
             Left:new{dimen = d:copy(), K.text(book.downloaded_ordinals and "已下载" or self.current and "目录" or "最近更新", {size = 15, bold = true})},
             Right:new{dimen = d:copy(), self.all}}, K.rule(w, {color = K.BLACK})}
