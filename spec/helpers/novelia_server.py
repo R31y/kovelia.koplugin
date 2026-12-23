@@ -345,6 +345,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     state["users"][c["user"]]["history"].pop(c["key"], None)
                 else:
                     state["users"][c["user"]]["history"][c["key"]] = c["chapter"]
+                    if "at" in c:
+                        state["users"][c["user"]].setdefault("history_at", {})[c["key"]] = c["at"]
             elif op == "set_favorite":
                 favs = state["users"][c["user"]]["fav_" + c["kind"]]
                 if c.get("folder") is None:
@@ -597,7 +599,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 favs.pop(key, None)
             return 200, b"", None
         if path == "/api/user/read-history" and method == "GET":
-            items = [dict(outline(k, user), lastReadAt=1700000000) for k in user["history"]]
+            items = [dict(outline(k, user), lastReadAt=user.get("history_at", {}).get(k, 1700000000)) for k in user["history"]]
             page, size = int(q["page"]), int(q["pageSize"])
             return 200, {"items": items[page*size:(page+1)*size], "pageNumber": (len(items)+size-1)//size}, None
         if path == "/api/user/read-history" and method == "DELETE":

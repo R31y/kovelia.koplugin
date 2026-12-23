@@ -44,6 +44,11 @@ function Grid:_pageOf(id)
         if book_id(book) == id then return math.ceil((n+self.offset) / self.page_size) end
     end
 end
+function Grid:_anchor()
+    if self.page == 1 and self.lead then return book_id(self.lead.book) end
+    local first = self:_range(self.page)
+    return book_id(self.books[first])
+end
 -- After a repack (notice strip, rotation): bring the given book back on screen.
 function Grid:_restoreAnchor(id)
     local page = self:_pageOf(id)
@@ -52,7 +57,7 @@ function Grid:_restoreAnchor(id)
 end
 -- The notice strip changes the grid height, and with it the rows per page.
 function Grid:setNotice(notice)
-    local first = book_id(self:visibleBooks()[1])
+    local first = self:_anchor()
     local page, size = self.page, self.page_size
     Shell.setNotice(self, notice)
     self:_restoreAnchor(first)
@@ -60,7 +65,7 @@ function Grid:setNotice(notice)
 end
 -- The background download strip also changes the grid height when it appears or disappears.
 function Grid:setProgressStrip(strip)
-    local first = book_id(self:visibleBooks()[1])
+    local first = self:_anchor()
     local page, size = self.page, self.page_size
     Shell.setProgressStrip(self, strip)
     self:_restoreAnchor(first)
@@ -209,7 +214,7 @@ function Grid:updateBooks(books, anchor, reset_missing, changed, lead)
     if self.closed then return false end
     local old_page, old_lead = self.page, self.lead
     local shown = self:visibleBooks()
-    local first = anchor or book_id(shown[1])
+    local first = anchor or self:_anchor()
     local was_partial = #shown + (self.page == 1 and self.offset or 0) < self.page_size
     self:_setBooks(books or {}, lead)
     if self.defer_layout and not self._viewport then return true end
@@ -241,7 +246,7 @@ function Grid:updateBooks(books, anchor, reset_missing, changed, lead)
 end
 -- Rotation or a DPI change repacks the grid: keep the first visible book on screen.
 function Grid:onSetDimensions()
-    local first = book_id(self:visibleBooks()[1])
+    local first = self:_anchor()
     self:refresh()
     self:_restoreAnchor(first)
     self:queueCovers()

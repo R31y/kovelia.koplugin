@@ -414,6 +414,16 @@ do
     grid.on_next = nil
     grid:updateBooks({books[2]}, nil, true, true, lead); paint()
     assert(grid.lead_widget and #grid.cells == 0 and grid:pageCount() == 1)
+    grid:updateBooks({books[2], books[11]}, nil, true, true, lead)
+    grid:updateBooks({unpack(books, 1, 11)}, nil, true, true, lead); paint()
+    assert(grid.page == 1 and grid.lead_widget and grid:pageCount() == 2, "lead lost on history backfill")
+    grid:goToPage(2); grid:updateBooks(books, nil, true, true, lead); paint()
+    assert(grid.page == 2 and grid.cells[1].book == books[10], "backfill ignored explicit turn")
+    grid:goToPage(1); grid.filters = {{text="本机"}}
+    grid:setNotice({text="离线"}); grid:setProgressStrip({text="下载中"}); grid:onSetDimensions(); paint()
+    assert(grid.page_size < 10 and grid.lead_widget, "combined strips did not repack the lead page")
+    grid:setNotice(nil); grid:setProgressStrip(nil); paint()
+    assert(grid.page_size == 10 and grid.lead_widget and grid.cells[1].book == books[1])
     grid:close(); paint(); db:close()
     print("PASS lead deduplication, conflict, cover-only refresh, page offset and trailing partial anchor")
 end
