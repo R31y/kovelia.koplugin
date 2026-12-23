@@ -23,7 +23,6 @@ function Catalog.snapshot(app, book)
     elseif profile then snapshot, err = app.reading:offlineSummary(store, book, profile) end
     snapshot = snapshot or {downloaded_set = {}, translators_by_chapter = {}}
     snapshot.profile, snapshot.error = profile, err
-    if book.toc_stale then snapshot.error = {code = "TOC_REFRESH_FAILED"} end
     local progress = store:getProgress(book.ref.key)
     snapshot.current = progress and Toc.ordinalOf(book.toc, progress.chapter_id)
     return snapshot
@@ -98,7 +97,7 @@ end
 function Catalog.downloadMenu(screens, book, snapshot)
     if snapshot.error then return screens:error(snapshot.error) end
     local function range(kind, n) return function() selectRange(screens, book, snapshot, kind, n) end end
-    screens:menu("下载范围 · " .. screens:downloadTitle(book), {
+    return screens:menu("下载范围 · " .. screens:downloadTitle(book), {
         {text = "本卷", callback = range("volume")},
         {text = "从当前章起 20 话", callback = range("next_n", 20)},
         {text = "从当前章起 50 话", callback = range("next_n", 50)},
@@ -185,12 +184,7 @@ function Catalog.open(screens, ref, book)
         end
     end)
     screens:showWindow(view)
-    if book and book.toc and book.toc.volumes and book.ref.key == ref.key then
-        screens.app.history:markCatalogSeen(book)
-        update(book)
-        view.has_data = true
-        view:setNotice(book.offline_fallback and {text = "离线 · 仅显示已下载内容"} or screens:offlineNotice())
-    else screens:loadWork(view, ref, false, update) end
+    screens:loadWork(view, ref, false, update, book)
     return view
 end
 

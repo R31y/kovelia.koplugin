@@ -187,7 +187,7 @@ function Reading:offlineBook(store, ref, scope)
             detail.title_zh = progress and Meta.realTitle(progress.title)
         end
     end
-    return self.catalog:checkToc(book)
+    return book
 end
 
 -- A tap on a local entry names a specific revision, including protected archives. Recheck it

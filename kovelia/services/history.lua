@@ -10,17 +10,11 @@ History.__index = History
 
 function History.new(app) return setmetatable({app = app}, History) end
 
-function History:markSeen(book_key, total)
+function History:markSeen(book_key, total, from_site)
     local store, e = self.app:account()
     if not store then return nil, e end
     if type(total) ~= "number" or total < 0 or total % 1 ~= 0 then return nil, Errors.new("INVALID_REQUEST", "话数无效") end
-    return store:putSeen(book_key, total, self.app.clock(), self.app:isOffline())
-end
-
-function History:markCatalogSeen(book)
-    if book.toc and not book.toc_stale and not book.offline_fallback then
-        return self:markSeen(book.ref.key, #book.toc.chapters)
-    end
+    return store:putSeen(book_key, total, self.app.clock(), from_site)
 end
 
 function History:bookStatus(store, book_key)

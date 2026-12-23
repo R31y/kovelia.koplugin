@@ -187,16 +187,16 @@ local function volumePicker(screens, book, profiles, downloaded, detail)
             end}
         end
     end
-    if #choices > 0 then return function() screens:menu("选择卷 · " .. screens:downloadTitle(book), choices) end end
+    if #choices > 0 then return screens:menu("选择卷 · " .. screens:downloadTitle(book), choices) end
 end
 
-function Detail.downloadAction(screens, book)
+function Detail.openDownload(screens, book)
     if book.toc then
         local snapshot = Catalog.snapshot(screens.app, book)
         if snapshot.error then return end
         for _, chapter in ipairs(book.toc.chapters) do
             if not snapshot.downloaded_set[chapter.id] then
-                return function() Catalog.downloadMenu(screens, book, snapshot) end
+                return Catalog.downloadMenu(screens, book, snapshot)
             end
         end
     else
@@ -230,8 +230,7 @@ function Detail:_actions(w)
     if book.toc then add("toc", "目录", self.total .. " 话", function() screens:openToc(ref, book) end) end
     add("download", "下载", "已下 " .. self.download_count .. " " .. self.unit, function()
         if book.toc then return Catalog.downloadMenu(screens, book, self.snapshot) end
-        local pick = volumePicker(screens, book, self.profiles, self.downloaded, self)
-        if pick then pick() end
+        return volumePicker(screens, book, self.profiles, self.downloaded, self)
     end)
     local pending, folder = app.sync:pendingFavorite(ref), book.detail.favored
     if pending then folder = pending.folder_id end
@@ -404,7 +403,7 @@ function Detail:update(book)
     self:queueCovers()
 end
 
-function Detail.open(screens, ref)
+function Detail.open(screens, ref, context)
     local view
     local function render(book) view:update(book) end
     local function reload() screens:loadWork(view, ref, true, render) end
@@ -416,7 +415,7 @@ function Detail.open(screens, ref)
     end)
     view.on_close = function() unsubscribe(); screens.app.covers:drop(view) end
     screens:showWindow(view)
-    screens:loadWork(view, ref, false, render)
+    screens:loadWork(view, ref, false, render, context)
     return view
 end
 

@@ -19,7 +19,6 @@ M.BY_CODE = {
     TLS_UNAVAILABLE = "无法建立安全连接", TLS_VERIFY_FAILED = "网站证书校验失败，请检查系统时间",
     UNSUPPORTED_PROXY = "不支持当前代理设置", UNSUPPORTED_ENCODING = "网站返回的编码不受支持",
     RESPONSE_TOO_LARGE = "网站返回的数据过大", JSON_TOO_LARGE = "网站返回的数据过大",
-    TOC_REFRESH_FAILED = "目录刷新失败，请重试",
     NO_CHAPTER = "没有可用章节", EMPTY_CHAPTER = "本话正文为空", CHAPTER_TOO_LARGE = "章节内容过大",
     BOOK_TOO_LARGE = "电子书过大", PUBLICATION_EXISTS = "离线文件已存在", INVALID_FILE = "文件格式或校验有误",
     EPUB_BUILD_FAILED = "制作电子书失败", DOWNLOAD_FAILED = "下载失败，请重试", ASSET_FAILED = "插图下载失败",

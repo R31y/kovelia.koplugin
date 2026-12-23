@@ -242,6 +242,10 @@ function Screens:loginDialog(on_done)
     end, {submit = "登录", fields = {{text = "", hint = "用户名"}, {text = "", hint = "密码", text_type = "password"}}})
 end
 
+local function cachedTocNotice(book)
+    return {text = string.format("目录未能更新，当前显示已缓存的 %d 话", #book.toc.chapters)}
+end
+
 -- Catalog cache probes are synchronous. A later request (including a page append) owns the viewport;
 -- the earlier request can still populate the account cache but must not rewind the page.
 function Screens:load(view, request, render, opts)
@@ -260,6 +264,7 @@ function Screens:load(view, request, render, opts)
         local failure = err or meta.error
         if probe and failure and failure.code == "NOT_CACHED" then failure = nil end
         local notice = self:offlineNotice(meta.stale and not probe, meta.fetched_at)
+        if value and value.toc and meta.stale and not self.app:isOffline() then notice = cachedTocNotice(value) end
         if value and value.offline_fallback then notice = {text = "离线 · 仅显示已下载内容"} end
         if failure and not notice then notice = {text = Messages.text(failure)} end
         if opts.hint then notice = {text = opts.hint .. (notice and " · " .. notice.text or "")} end
@@ -271,7 +276,7 @@ function Screens:load(view, request, render, opts)
                 view.empty_title, view.empty_text = "加载失败", Messages.text(err)
                 view:refreshBody()
             end
-        elseif meta.partial or not (failure and view.has_data) then
+        elseif value.toc or meta.partial or not (failure and view.has_data) then
             render(value, meta)
             view.has_data = not view.books or #view.books > 0 or view.lead ~= nil
         else view.advance_pending = nil end
@@ -290,24 +295,25 @@ function Screens:load(view, request, render, opts)
     if live() then request(deliver, {cache_only = self.app:isOffline()}) end
 end
 
-function Screens:loadWork(view, ref, refresh, render)
+function Screens:loadWork(view, ref, refresh, render, context)
     local app, catalog = self.app, self.app.catalog
     self:load(view, function(done, opts)
         opts.max_age = refresh and 0 or catalog.MAX_AGE.detail
         local function loaded(book, err, meta)
-            if book and book.toc_stale and meta.stale then
-                return done(book, nil, {partial = true, error = {code = "TOC_REFRESH_FAILED"}})
-            end
             if not book and err and (err.code == "NETWORK_OFFLINE" or opts.cache_only and err.code == "NOT_CACHED") then
                 local local_book, e = app.reading:offlineBook(app:account(), ref)
-                if local_book then return done(local_book) end
+                if local_book then return done(local_book, nil, {cached = true}) end
                 if e and e.code ~= "NOT_CACHED" then return done(nil, e) end
             end
             done(book, err, meta)
         end
-        if ref.kind == "web" then catalog:webDetail(ref, loaded, opts) else catalog:wenkuDetail(ref, loaded, opts) end
-    end, function(book)
-        app.history:markCatalogSeen(book)
+        if context and context.detail and context.ref.key == ref.key and (context.toc and context.toc.volumes or context.detail.volumes)
+            and (opts.cache_only or not catalog:needsRefresh(context)) then
+            return done(context, nil, {cached = true})
+        end
+        catalog:freshDetail(ref, loaded, opts)
+    end, function(book, meta)
+        if book.toc then app.history:markSeen(ref.key, #book.toc.chapters, not meta.cached) end
         render(book)
     end, {refresh = refresh, local_only = true, retry = view.reload})
 end
@@ -383,16 +389,7 @@ end
 
 function Screens:cardDownload(book)
     local app, ref = self.app, book.ref
-    if app:isOffline() then return end
-    local Detail = require("kovelia.ui.screens.detail")
-    local cached = app.catalog:cachedDetail(ref)
-    local action
-    if cached then
-        if not cached.toc_stale then
-            action = Detail.downloadAction(self, cached)
-            if not action then return end
-        end
-    elseif ref.kind == "web" and book.total == 0 or ref.kind == "wenku" and book.volumes_count == 0 then return end
+    if app:isOffline() or ref.kind == "web" and book.total == 0 or ref.kind == "wenku" and book.volumes_count == 0 then return end
     local owner = UIManager._window_stack[#UIManager._window_stack].widget
     return function()
         local request, account, generation = {}, app:account(), app.session.generation
@@ -405,14 +402,17 @@ function Screens:cardDownload(book)
                 and not owner.closed and list == owner.request_id and page == owner.page and turn == owner.page_generation
         end
         if not live() then return end
-        if action then return action() end
-        app.catalog:freshDetail(ref, function(detail, err)
+        local function loaded(detail, err, meta)
             if not live() then return end
-            if detail and detail.toc_stale then return self:error("TOC_REFRESH_FAILED") end
             if not detail then return self:error(err) end
-            local open = Detail.downloadAction(self, detail)
-            if open then open() else self:notify("没有可下载的内容") end
-        end)
+            local picker = require("kovelia.ui.screens.detail").openDownload(self, detail)
+            local notice = detail.toc and meta and meta.stale and cachedTocNotice(detail)
+            if not picker then return self:notify(notice and notice.text or "没有可下载的内容") end
+            if notice then picker:setNotice(notice) end
+        end
+        local cached = app.catalog:cachedDetail(ref)
+        if cached and not app.catalog:needsRefresh(cached) then return loaded(cached) end
+        app.catalog:freshDetail(ref, loaded)
     end
 end
 
@@ -584,7 +584,7 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, 
     end
     if explicit then return open(book) end
     local cached = app.catalog:cachedDetail(ref)
-    if cached and (app:isOffline() or not cached.toc_stale) then return open(cached) end
+    if cached then return open(cached) end
     if app:isOffline() then return open({ref = ref, detail = book.detail or book}) end
     if resolving_conflict then return app.catalog:webDetail(ref, open, {resolving_conflict = true}) end
     app.catalog:freshDetail(ref, open)

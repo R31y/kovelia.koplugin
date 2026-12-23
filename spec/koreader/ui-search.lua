@@ -117,6 +117,49 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         h.tap(view.title_button); h.submit(term)
         return h.page(term)
     end
+    local function menuRefresh(initial, latest)
+        local id = "menu" .. latest
+        local ref = require("kovelia.domain.identity").book("web", "hameln", id)
+        local function serial(n) h.ctl{op = "serial", key = "hameln/" .. id, title = id, count = n} end
+        serial(initial); search(id)
+        serial(10); h.call(function(cb) app.catalog:freshDetail(ref, cb) end)
+        serial(latest); h.ctl{op = "clear_log"}
+        h.ctl{op = "delay", prefix = "/api/novel", seconds = 0.4}
+        h.tap(view.title_button); h.submit(id)
+        assert(view.loading and view.books[1].total == initial, "missing cached list")
+        h.tap(view.cells[1], "hold")
+        h.wait(function() return not view.loading end, "list under menu")
+        assert(view.books[1].total == latest and #h.log() == 1, "menu fetched detail")
+        h.pick("下载")
+        h.wait(function() return h.top() ~= view end, "updated menu picker")
+        assert(#h.log() == 2 and h.log()[2].path == "/api/novel/hameln/" .. id, "menu reused earlier catalog")
+        h.pick("手动勾选")
+        assert(#h.top().rows == latest and h.top().rows[latest].title == "话" .. latest, "manual range omitted latest chapter")
+        h.top():close()
+        print("PASS search: list " .. initial .. ", detail 10, menu sees " .. latest .. " after one refresh")
+    end
+    menuRefresh(12, 13); menuRefresh(10, 12)
+    local function overlappingDownloads()
+        local path = "/api/novel/hameln/twice"
+        h.ctl{op = "serial", key = "hameln/twice", title = "连续下载", count = 10}
+        search("连续下载")
+        local ref = view.books[1].ref
+        h.call(function(cb) app.catalog:freshDetail(ref, cb) end)
+        h.ctl{op = "serial", key = "hameln/twice", title = "连续下载", count = 12}
+        search("连续下载"); h.ctl{op = "clear_log"}
+        h.ctl{op = "delay", prefix = path, seconds = 0.4, times = 2}
+        for i = 1, 2 do
+            h.tap(view.cells[1], "hold"); h.pick("下载")
+            h.wait(function() return #h.log() == i end, "download in flight")
+        end
+        h.ctl{op = "status", prefix = path, status = 500}
+        h.wait(function() return h.top() ~= view end, "second download response")
+        assert(h.top().notice.text == "目录未能更新，当前显示已缓存的 12 话", "older download catalog resurrected")
+        h.pick("手动勾选"); assert(#h.top().rows == 12); h.top():close()
+        assert(h.top() == view, "duplicate download picker")
+        print("PASS search: overlapping downloads keep the first successful 12 after the second fails")
+    end
+    overlappingDownloads()
     for i = 1, 11 do h.ctl{op = "serial", key = "hameln/pick" .. i, title = "并发" .. i, count = 2} end
     h.ctl{op = "serial", key = "hameln/pick9", title = "并发9", count = 1}
     local ninth = require("kovelia.domain.identity").book("web", "hameln", "pick9")

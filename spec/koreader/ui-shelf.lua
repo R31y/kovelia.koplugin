@@ -147,10 +147,11 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             h.pick("下载")
             h.wait(function() return h.top() ~= view end, "fresh range")
             assert(#h.log() == 1 and h.log()[1].path == "/api/novel/hameln/501", "short catalog used for download")
+            local range = h.page("下载范围 · 连载")
             if failure then
-                assert(h.top().text == "目录刷新失败，请重试", "stale fallback accepted")
-                h.manager:close(h.top())
-            else h.page("下载范围 · 连载") end
+                assert(range.notice.text == "目录未能更新，当前显示已缓存的 10 话", "missing cached range notice")
+                h.pick("手动勾选"); assert(#h.top().rows == 10); h.top():close()
+            end
         end
         h.ctl{op = "status", status = 500, prefix = "/api/novel/hameln/501"}
         pick(view.lead_widget, true)
@@ -159,14 +160,15 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         for _, row in ipairs(h.top().rows) do assert(row.text ~= "下载") end
         h.pick("详情")
         local local_detail = h.page("作品详情")
-        assert(local_detail.total == 10 and local_detail.snapshot.error, "offline short catalog allowed downloads")
-        local function blocked()
-            assert(h.top().text == "目录刷新失败，请重试"); h.manager:close(h.top())
-        end
-        h.tap(local_detail.buttons.download); blocked()
-        h.tap(local_detail.action_buttons.more); h.pick("更新已下载内容"); blocked()
+        assert(local_detail.total == 10 and not local_detail.snapshot.error, "offline short catalog")
+        h.tap(local_detail.buttons.download); h.pick("本卷")
+        assert(h.top().text:find("已选 10 话")); h.confirm(false)
+        h.tap(local_detail.action_buttons.more); h.pick("更新已下载内容")
+        assert(h.top().text == "暂无可更新的已下载内容"); h.manager:close(h.top())
         h.tap(local_detail.buttons.toc); local local_toc = h.page("目录")
-        h.tap(local_toc.toolbar_buttons.download); blocked(); h.tap(local_toc.fill); blocked()
+        h.tap(local_toc.toolbar_buttons.download); h.pick("手动勾选"); assert(#h.top().rows == 10); h.top():close()
+        h.tap(local_toc.fill); assert(h.top().text:find("已选 1 话")); h.confirm(false)
+        assert(#h.log() == 1, "offline download controls sent requests")
         local_toc:close(); local_detail:close(); h.plugin:onNetworkConnected()
         pick(view.lead_widget)
         h.pick("手动勾选"); local manual = h.page("手动勾选 · 连载")

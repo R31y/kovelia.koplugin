@@ -82,22 +82,35 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         assert(app.history:markSeen(ref.key, 7))
         h.ctl{op = "serial", key = "hameln/offline", title = "离线续读", count = 12}
         h.call(function(cb) app.catalog:webList({query = "离线续读"}, cb) end)
-        assert(app.reading:offlineBook(store, ref).toc_stale, "offline reconstruction lost list count")
         h.plugin:onNetworkDisconnected(); h.ctl{op = "clear_log"}
         app.catalog:resetTotals()
-        assert(not app.catalog:cachedDetail(ref).toc_stale)
         local function check(path)
             local opened = h.reader(); idle(opened)
             -- ReaderUI initialization reconciles the emulator network state with the bus.
             h.plugin:onNetworkDisconnected()
             assert(h.plugin.port():position().chapter_id == "10" and opened.document.file == pub.path, path)
-            if path == "history" then assert(not h.plugin.port().context) end
-            choose(opened, "目录"); local page = h.page("目录")
-            assert(page.positions[10] and page.snapshot.error and page.snapshot.error.code == "TOC_REFRESH_FAILED", "stale TOC via " .. path)
-            for _, button in ipairs({page.toolbar_buttons.download, page.fill}) do
-                h.tap(button); assert(h.top().text == "目录刷新失败，请重试"); h.manager:close(h.top())
+            if path == "history" then
+                assert(not h.plugin.port().context)
+                choose(opened, "返回详情"); local detail = h.page("作品详情")
+                assert(detail.total == 10 and store:getSeen(ref.key) == 10, "cold cached detail baseline")
+                h.tap(detail.buttons.download); h.pick("手动勾选"); assert(#h.top().rows == 10); h.top():close()
+                h.tap(detail.buttons.toc); assert(h.page("目录").positions[10]); h.top():close(); detail:close()
             end
-            assert(store:getSeen(ref.key) == 7 and #store:listJobs(ref.key) == 1 and #h.log() == 0, "offline changes via " .. path)
+            choose(opened, "目录"); local page = h.page("目录")
+            assert(page.positions[10] and not page.positions[11] and not page.snapshot.error, "offline TOC via " .. path)
+            h.tap(page.toolbar_buttons.download); h.pick("本卷")
+            assert(h.top().text:find("已选 10 话")); h.confirm(false)
+            if path == "lead" then
+                h.tap(page.toolbar_buttons.download); h.pick("手动勾选")
+                local manual = h.page("手动勾选 · 离线续读")
+                h.tap(manual._entry_of[1].widget); h.tap(manual.footer_button); h.confirm(true)
+                local queued
+                for _, row in ipairs(store:listJobs(ref.key)) do if row.job_id ~= job.job_id then queued = row end end
+                assert(queued and queued.state == "queued" and table.concat(queued.spec.chapter_ids, ",") == "1", "offline enqueue")
+                assert(app.download:removeJob(queued.job_id))
+                h.wait(function() return h.top() == page end, "offline queued notice")
+            end
+            assert(store:getSeen(ref.key) == 10 and #h.log() == 0, "offline changes via " .. path)
             page:close()
             return opened
         end
@@ -105,6 +118,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         local opened = check("history")
         opened.rolling:onGotoPage(2); opened:onClose()
         local position = assert(store:getProgress(ref.key).position.xpointer)
+        h.call(function(cb) app.catalog:webList({query = "离线续读"}, cb, {cache_only = true}) end)
         local detail = h.screens:openDetail(ref); h.page("作品详情")
         h.tap(detail.primary); opened = check("detail")
         assert(h.plugin.port():position().xpointer == position, "detail position")
@@ -121,8 +135,13 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         for _, row in ipairs(store:listJobs(ref.key)) do if row.job_id ~= job.job_id then added = row end end
         assert(added and table.concat(added.spec.chapter_ids, ",") == "11,12", "wrong reconnected range")
         h.wait(function() return h.top() == page and store:getJob(added.job_id).state == "done" end, "reconnected download")
-        page:close(); opened:onClose()
-        print("PASS offline TOC: host history, detail resume and lead preserve position and seen, reconnect queues 11,12")
+        page:close(); h.plugin:onNetworkDisconnected(); h.ctl{op = "clear_log"}
+        dispatch("toc"); page = h.page("目录")
+        assert(page.positions[11] and page.positions[12] and store:getSeen(ref.key) == 12, "older reader context replaced cache")
+        page:close(); choose(opened, "返回详情"); detail = h.page("作品详情")
+        assert(detail.total == 12 and #h.log() == 0 and h.plugin.port():position().xpointer == position, "offline after refresh")
+        detail:close(); opened:onClose(); h.plugin:onNetworkConnected()
+        print("PASS offline TOC: history, detail, lead, offline enqueue and position, reconnect queues 11,12, offline again keeps 12")
     end
     offlineCatalog()
     local function nativeHistory()

@@ -24,12 +24,12 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         local id = "changed" .. count
         local ref = Identity.book("web", "hameln", id)
         local function serial(n) h.ctl{op = "serial", key = "hameln/" .. id, count = n, title = id} end
-        serial(9)
+        serial(10)
         h.call(function(cb) app.catalog:freshDetail(ref, cb) end)
         serial(12)
         local function list(opts) return h.call(function(cb) app.catalog:webList({query = id}, cb, opts) end).items[1] end
         local item = list()
-        assert(item.total == 12 and app.catalog:cachedDetail(ref).toc_stale, "new list was ignored")
+        assert(item.total == 12 and app.catalog:needsRefresh(app.catalog:cachedDetail(ref)), "new list was ignored")
         assert(app.history:markSeen(ref.key, 12))
         serial(count)
         h.ctl{op = "clear_log"}
@@ -39,10 +39,11 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         end
         h.ctl{op = "status", status = 500, prefix = "/api/novel/hameln/" .. id}
         local failed = open()
-        assert(failed.total == 9 and failed.preview[1] and failed.notice.text == "目录刷新失败，请重试", "refresh lost readable cache")
-        h.tap(failed.buttons.download)
-        assert(h.top().text == "目录刷新失败，请重试" and #app:account():listJobs(ref.key) == 0, "stale range")
-        h.manager:close(h.top()); failed:close()
+        assert(failed.total == 10 and failed.preview[1] and failed.notice.text == "目录未能更新，当前显示已缓存的 10 话",
+            "refresh lost readable cache")
+        h.tap(failed.buttons.download); h.pick("手动勾选")
+        assert(#h.top().rows == 10, "fallback range")
+        h.top():close(); failed:close()
         assert(#h.log() == 1 and app:account():getSeen(ref.key) == 12, "failed refresh changed baseline")
         h.ctl{op = "clear_log"}
         for _ = 1, 2 do
@@ -57,11 +58,46 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             end
             detail:close()
             item = list({cache_only = true})
-            assert(#h.log() == 1 and not app.catalog:cachedDetail(ref).toc_stale, "confirmed count refreshed again")
+            assert(#h.log() == 1, "confirmed count refreshed again")
         end
-        print("PASS catalog: readable 500 fallback, blocked download, list 12 to site " .. count .. ", two opens one request")
+        print("PASS catalog: 500 fallback with ten downloadable chapters, list 12 to site " .. count .. ", two opens one request")
     end
     changedCount(10); changedCount(0)
+    local function overlappingRefresh()
+        local ref = Identity.book("web", "hameln", "overlap")
+        local store, path = app:account(), "/api/novel/hameln/overlap"
+        h.ctl{op = "serial", key = "hameln/overlap", title = "交错", count = 10}
+        h.call(function(cb) app.catalog:freshDetail(ref, cb) end)
+        assert(app.sync:recordReading(ref, "10", {}, "交错", {intent = false}))
+        h.ctl{op = "serial", key = "hameln/overlap", title = "交错", count = 12}
+        h.call(function(cb) app.catalog:webList({query = "交错"}, cb) end)
+        h.ctl{op = "clear_log"}
+        h.ctl{op = "delay", prefix = path, seconds = 0.4, times = 2}
+        local detail = screens:openDetail(ref)
+        h.wait(function() return #h.log() == 1 end, "first detail in flight")
+        h.tap(detail.action_buttons.refresh)
+        h.wait(function() return #h.log() == 2 end, "second detail in flight")
+        h.ctl{op = "status", prefix = path, status = 500}
+        h.page("作品详情")
+        assert(detail.total == 12 and detail.notice.text == "目录未能更新，当前显示已缓存的 12 话", "older detail resurrected")
+        assert(#app.catalog:cachedDetail(ref).toc.chapters == 12 and store:getSeen(ref.key) == 12, "overlapping seen count")
+        assert(require("kovelia.domain.toc").ordinalOf(store:getTocState(ref.key), "12") == 12, "overlapping volume state")
+        h.tap(detail.buttons.download); h.pick("全部未读")
+        assert(h.top().text:find("已选 2 话"), "overlapping unread range"); h.confirm(false); detail:close()
+        print("PASS catalog: overlapping 12 then 500 keeps detail, grouping and seen at 12, two unread")
+        h.ctl{op = "clear_log"}
+        h.ctl{op = "delay", prefix = "/api/novel", seconds = 0.4}
+        h.ctl{op = "status", prefix = "/api/novel", status = 500}
+        local value, failure
+        app.catalog:webList({query = "交错"}, function(page, err) value, failure = page, err end)
+        h.wait(function() return #h.log() == 1 end, "list in flight")
+        assert(app:clearStorage("page_cache"))
+        h.wait(function() return value or failure end, "failed list")
+        assert(not value and failure.code == "SERVER_ERROR" and not app.catalog.totals[ref.key], "cleared list resurrected")
+        assert(not store:getCache(app.catalog.cacheKey("web_list", {query = "交错"})))
+        print("PASS catalog: clear during list refresh followed by 500 leaves no cache or observation")
+    end
+    overlappingRefresh()
     h.tap(screens.root.cells[1])
     local view = h.page("作品详情")
     geometry(view, view.height)

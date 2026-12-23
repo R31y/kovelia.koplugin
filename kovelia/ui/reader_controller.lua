@@ -350,13 +350,7 @@ function Controller:openPage(method)
     if not ref then return end
     local screens = self.open_screens()
     local book = self.port.context
-    if ref.kind == "web" and method == "openToc" then
-        local catalog = self.app.catalog
-        local offline = self.app:isOffline()
-        if offline then catalog:restoreTotals() end
-        if book and not book.toc_stale then catalog:checkToc(book) end
-        if book and book.toc_stale and not offline then book = nil end
-    end
+    if method == "openToc" or method == "openDetail" then book = self.app.catalog:cachedDetail(ref) or book end
     screens[method](screens, ref, book)
 end
 
