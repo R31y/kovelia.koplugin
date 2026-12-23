@@ -24,6 +24,7 @@ local VerticalGroup = require("ui/widget/verticalgroup")
 local Config = require("kovelia.core.config")
 local Messages = require("kovelia.core.ui.messages")
 local K = require("kovelia.core.ui.kit")
+local BB = require("ffi/blitbuffer")
 local T = require("kovelia.core.ui.tokens")
 
 -- The body viewport only receives gestures that start inside its painted rectangle (bottom edge
@@ -79,6 +80,25 @@ function Shell:_button(label, width, height, callback, o)
     end
     return button
 end
+local function segments(view, focus)
+    local line, h = HorizontalGroup:new{align="center"}, K.px(T.HIT)
+    view.chip_buttons = {}
+    for i, item in ipairs(view.segments) do
+        local label = K.text(item.text, {size=21, bold=item.active, color=item.active and K.BLACK or BB.COLOR_GRAY_6})
+        local w = math.max(K.px(T.HIT_MIN), label:getWidth())
+        local underline = K.px(3)
+        local content = VerticalGroup:new{align="left",
+            LeftContainer:new{dimen=Geom:new{w=w, h=h-underline}, label},
+            K.rule(label:getWidth(), {h=underline, color=item.active and K.BLACK or K.WHITE})}
+        local tap = K.tap(content, function() if not view.closed then item.callback() end end)
+        view.chip_buttons[item.key] = tap
+        if i > 1 then line[#line+1] = K.hspace(K.px(20)) end
+        line[#line+1] = tap
+        table.insert(focus, i, tap)
+    end
+    return line
+end
+
 function Shell:_header(width)
     local margin = K.px(T.MARGIN)
     local inner = width - 2 * margin
@@ -105,13 +125,21 @@ function Shell:_header(width)
         if action.key then self.action_buttons[action.key] = button end
         actions[#actions+1] = button; focus[#focus+1] = button
     end
+    if self.segments then
+        local tabs = segments(self, focus)
+        self.layout[#self.layout+1] = focus
+        local d = Geom:new{w=inner, h=K.px(54)}
+        return FrameContainer:new{padding=0, padding_left=margin, padding_top=K.px(13), margin=0, bordersize=0,
+            OverlapGroup:new{dimen=d, allow_mirroring=false,
+                LeftContainer:new{dimen=d:copy(), tabs}, RightContainer:new{dimen=d:copy(), actions}}}
+    end
     local back
     if self.back then
         back = self:_button("‹", hit, hit, function() self:close() end, {size=26})
         table.insert(focus, 1, back)
     end
     local title_width = inner - actions:getSize().w - (back and back:getSize().w or 0)
-    self.title_widget = K.text(self.title or Config.display_name, {size=T.FONT.title, bold=true, title=true, width=title_width})
+    self.title_widget = K.text(self.title or Config.display_name, {size=self.edit_title and self.filters and 19 or T.FONT.title, bold=true, title=true, width=title_width})
     local titles = VerticalGroup:new{align="left", self.title_widget}
     self.caption_widget = nil
     if self.caption and self.caption ~= "" then
@@ -122,10 +150,14 @@ function Shell:_header(width)
     local left = HorizontalGroup:new{align="center"}
     if back then left[#left+1] = back end
     if self.edit_title then
-        self.title_button = K.tap(LeftContainer:new{dimen=Geom:new{w=title_width, h=hit}, titles},
+        local content = LeftContainer:new{dimen=Geom:new{w=title_width, h=hit}, titles}
+        if self.filters then
+            content = VerticalGroup:new{align="left", content, K.rule(title_width, {color=K.BLACK})}
+        end
+        self.title_button = K.tap(content,
             function() if not self.closed then self.edit_title() end end)
         left[#left+1] = self.title_button
-        focus[#focus+1] = self.title_button
+        table.insert(focus, back and 2 or 1, self.title_button)
     else
         left[#left+1] = titles
     end
@@ -143,46 +175,53 @@ function Shell:_header(width)
     local height = math.max(K.px(56), titles:getSize().h + K.px(10))
     if #focus > 0 then self.layout[#self.layout+1] = focus end
     return FrameContainer:new{padding=0, padding_left=margin, padding_right=margin, margin=0, bordersize=0,
+        padding_top=self.edit_title and self.filters and K.px(11) or 0,
         OverlapGroup:new{dimen=Geom:new{w=inner, h=height}, allow_mirroring=false,
             LeftContainer:new{dimen=Geom:new{w=inner, h=height}, left},
             RightContainer:new{dimen=Geom:new{w=inner, h=height}, actions}}}
 end
--- One compact filter row: dropdown selectors on the left, a short note on the right
--- (UX_SPEC §3.3). Each selector is a 44 px target that opens a choice sheet.
+-- Fit the whole set before assigning hit boxes. A custom folder name can be arbitrarily long.
 function Shell:_filterBar(width)
-    local margin, gap = K.px(T.MARGIN), K.px(T.SPACE.s)
-    local inner = width - 2 * margin
-    local h = K.px(T.HIT_MIN)
+    local margin, h = K.px(T.MARGIN), K.px(T.HIT_MIN)
+    local inner, labels, total = width - 2 * margin, {}, 0
+    local size, short = T.FONT.body, false
+    local function measure()
+        total = 0
+        for i, item in ipairs(self.filters) do
+            if labels[i] then labels[i]:free() end
+            local text = short and item.short or item.text
+            local bold = item.emphasis or item.non_default
+            if item.max_width then
+                local fitted = K.text(text, {size=size, bold=bold, width=K.px(item.max_width)})
+                if fitted:isTruncated() then text = fitted:getFittedText() .. "…" end
+                fitted:free()
+            end
+            local label = K.text(text .. (item.action and "" or " ▾"),
+                {size=size, bold=bold, color=bold and K.BLACK or BB.COLOR_GRAY_4})
+            labels[i] = label
+            total = total + math.max(h, label:getWidth())
+        end
+    end
+    measure()
+    if total > inner then short = true; measure() end
+    local gap = math.min(K.px(22), math.floor((inner-total) / math.max(1, #labels-1)))
     local left, right, focus = HorizontalGroup:new{align="center"}, HorizontalGroup:new{align="center"}, {}
     self.filter_buttons = {}
-    for _, item in ipairs(self.filters) do
-        local line = item.right and right or left
+    for i, item in ipairs(self.filters) do
+        local line, label = item.right and right or left, labels[i]
         if #line > 0 then line[#line+1] = K.hspace(gap) end
-        local border = K.px(item.non_default and 3 or 1)
-        local max_w = math.floor((inner - (#self.filters - 1) * gap) / #self.filters) - 2 * (border + K.px(10))
-        local label = K.text(item.text .. (item.action and "" or " ▾"), {size=T.FONT.body, bold=true, width=max_w})
-        local frame = FrameContainer:new{padding=0, padding_left=K.px(10), padding_right=K.px(10), margin=0,
-            bordersize=border, color=K.BLACK, radius=K.px(4),
-            CenterContainer:new{dimen=Geom:new{w=math.max(K.px(24), label:getSize().w), h=h - 2 * border}, label}}
-        local button = K.tap(frame, function() if not self.closed and item.callback then item.callback() end end)
-        button.filter_key = item.key
+        local container = item.right and RightContainer or LeftContainer
+        local button = K.tap(container:new{dimen=Geom:new{w=math.max(h, label:getWidth()), h=h}, label},
+            function() if not self.closed and item.callback then item.callback() end end)
+        button.filter_key, button.label = item.key, label
         if item.key then self.filter_buttons[item.key] = button end
         line[#line+1] = button; focus[#focus+1] = button
     end
-    self.filter_note_widget = #right == 0 and K.text(self.filter_note or "", {size=T.FONT.meta, color=K.MUTED,
-        width=math.max(K.px(40), inner - left:getSize().w - gap)}) or nil
     self.layout[#self.layout+1] = focus
-    return FrameContainer:new{padding=0, padding_left=margin, padding_bottom=K.px(T.SPACE.xs), margin=0, bordersize=0,
+    return FrameContainer:new{padding=0, padding_left=margin, margin=0, bordersize=0,
         OverlapGroup:new{dimen=Geom:new{w=inner, h=h}, allow_mirroring=false,
             LeftContainer:new{dimen=Geom:new{w=inner, h=h}, left},
-            RightContainer:new{dimen=Geom:new{w=inner, h=h}, #right > 0 and right or self.filter_note_widget}}}
-end
-function Shell:setFilterNote(text)
-    self.filter_note = text
-    local widget = self.filter_note_widget
-    if self.closed or not widget then return end
-    widget:setText(text or "")
-    UIManager:setDirty(self, "ui", Geom:new{x=0, y=0, w=self.width, h=self._top_h})
+            RightContainer:new{dimen=Geom:new{w=inner, h=h}, right}}}
 end
 -- A one-line, non-modal status strip (offline snapshot, failed refresh) with an optional action.
 function Shell:_notice(width)
@@ -343,7 +382,7 @@ function Shell:_hasPager()
 end
 function Shell:_pagerLabel()
     local pages = self:pageCount()
-    local total = self.total_books and math.max(pages, math.ceil(self.total_books / (self.page_size or 1)))
+    local total = self.total_books and math.max(pages, math.ceil((self.total_books + (self.offset or 0)) / (self.page_size or 1)))
     return self.page .. " / " .. (total or (pages .. (self.on_next and "+" or "")))
 end
 function Shell:_pager(width)
@@ -473,7 +512,10 @@ function Shell:rebuild()
     local chips = self:_chips(width)
     if chips then top[#top+1] = chips end
     if self.filters then top[#top+1] = self:_filterBar(width) end
-    top[#top+1] = K.rule(width)
+    if self.filters or self.segments then
+        local margin = K.px(T.MARGIN)
+        top[#top+1] = HorizontalGroup:new{K.hspace(margin), K.rule(width-2*margin, {color=K.BLACK})}
+    else top[#top+1] = K.rule(width) end
     self.notice_widget = nil
     if self.notice then top[#top+1] = self:_notice(width) end
     self._chrome_top = copy_list(self.layout)
