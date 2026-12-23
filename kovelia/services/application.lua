@@ -436,20 +436,20 @@ end
 function Application:onNetworkConnected()
     self.sync:resetNetworkSession()
     self.sync:flush()
-    self.download:resume()
+    self.download:wake()
     self.covers:resume()
 end
 
 function Application:onResume()
     self.sync:flush()
-    self.download:resume()
+    self.download:wake()
     self.covers:resume()
 end
 
 -- Suspend: the bus drops cover and prefetch jobs; the cover and download queues wait for resume().
 function Application:onSuspend()
     self.covers:pause()
-    self.download:pause()
+    self.download:suspend()
 end
 function Application:onOpened() self.sync:flush() end
 

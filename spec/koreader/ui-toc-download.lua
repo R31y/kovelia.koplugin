@@ -10,6 +10,52 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local function finished(job, state)
         h.wait(function() return store:getJob(job.job_id).state == state end, job.job_id .. " " .. state)
     end
+    local function pauseTransfer(ref, spec, prefix, single)
+        local work = h.call(function(cb) app.catalog:freshDetail(ref, cb) end)
+        h.ctl{op = "clear_log"}
+        h.ctl{op = "slow_transfer", prefix = prefix}
+        local task = assert(queue:enqueue(work, spec))
+        local function transfer()
+            for _, item in ipairs(h.log()) do if item.sent then return item end end
+            return {}
+        end
+        h.wait(function() return transfer().sent end, "transfer started")
+        if single then assert(queue:setJobPaused(task, true)) else queue:pause() end
+        local socket = require("socket")
+        local until_time = socket.gettime() + 0.5
+        h.wait(function() return socket.gettime() >= until_time end, "cancel delivery")
+        local stopped = transfer()
+        assert(stopped.disconnected, "worker did not disconnect " .. spec.kind)
+        h.plugin:onSuspend(); h.plugin:onResume()
+        assert(not queue.running and store:getJob(task.job_id).state == "queued", "wake resumed manual pause")
+        h.plugin:onNetworkDisconnected(); h.plugin:onNetworkConnected()
+        until_time = socket.gettime() + 0.3
+        h.wait(function() return socket.gettime() >= until_time end, "reconnect")
+        local held = store:getJob(task.job_id)
+        assert(not queue.running and held.state == "queued" and not held.error and not next(held.progress.failed))
+        assert(transfer().sent == stopped.sent, "server kept sending")
+        if single then
+            assert(held.progress.done["1"])
+            queue:pause(); assert(queue:setJobPaused(task, false)); assert(not queue.running)
+        end
+        queue:resume(); finished(task, "done")
+        local first, attempts = 0, 0
+        for _, item in ipairs(h.log()) do
+            if item.path:find("/chapter/1$") then first = first + 1 end
+            if item.path:sub(1, #prefix) == prefix then attempts = attempts + 1 end
+        end
+        assert(attempts == 2 and (not single or first == 1))
+        if not single then assert(store:listPublications(ref.key)[1].bytes > 32 * 1024 * 1024) end
+        assert(queue:removeJob(task.job_id, {account = task.account, remove_files = true}))
+        print("PASS pause " .. spec.kind .. ": disconnected at " .. stopped.sent .. " bytes, no restart until manual resume")
+    end
+    pauseTransfer(wenku, {kind = "wenku", volume_id = "第一卷.epub"}, "/files-temp/wenku/")
+    pauseTransfer(web, {kind = "range", chapter_ids = {"1", "2"}}, "/api/novel/hameln/100/chapter/2", true)
+    h.plugin:onSuspend()
+    local auto = assert(queue:enqueue(h.app.catalog:cachedDetail(web), {kind = "range", chapter_ids = {"5"}}))
+    assert(not queue.running); h.plugin:onResume(); finished(auto, "done")
+    assert(queue:removeJob(auto.job_id, {account = auto.account, remove_files = true}))
+    print("PASS pause: lifecycle-only suspension resumed automatically")
     assert(app.sync:recordReading(long, "a25", {}, "第二部", {intent = false}))
     local book = h.call(function(done) app.catalog:freshDetail(long, done) end)
     local lookups = 0
@@ -67,7 +113,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.pick("首批"); h.pick("删除任务及下载")
     assert(h.top().text:find("删除 1 个修订")); h.confirm(true)
     assert(not store:getJob(job.job_id) and #store:listPublications(web.key) == 1)
-    h.tap(view.action_buttons.pause); assert(queue.paused)
+    h.tap(view.action_buttons.pause); assert(queue.manual_paused)
     local pending = assert(queue:enqueue(book, {kind = "range", title = "排队", chapter_ids = {"4"}}))
     local partial = assert(queue:enqueue(book, {kind = "range", title = "部分", chapter_ids = {"5", "untranslated"}}))
     local failed = assert(queue:enqueue(book, {kind = "range", title = "失败任务", chapter_ids = {"untranslated"}}))
@@ -83,7 +129,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     app.bus:onNetworkConnected()
     h.ctl{op = "delay", prefix = "/api/novel/hameln/100/chapter/4", seconds = 0.5}
     h.tap(view.action_buttons.pause)
-    assert(not queue.paused and label("排队"):find("下载中 · 0/1") and label("失败任务") == "等待")
+    assert(not queue.manual_paused and label("排队"):find("下载中 · 0/1") and label("失败任务") == "等待")
     assert(label("延迟"):find("等待重试 · %d+ 秒后") and label("部分") == "已暂停")
     -- The delayed job must not wake up during the later serial download scenarios.
     assert(queue:removeJob(delayed.job_id, {account = delayed.account}))

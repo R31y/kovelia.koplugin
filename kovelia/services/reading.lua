@@ -496,7 +496,7 @@ function Reading:openWenku(book, volume_id, opts, done)
     if not profile then return done(nil, pe) end
     local pub = not opts.refresh and self.library:findWenku(ctx.store, book.ref.key, volume_id, profile.key)
     if pub then return done(pub) end
-    self:_submit(ctx, "wenku_volume", {novel_id = book.ref.novel_id, volume_id = volume_id, profile = profile}, function(res, err)
+    local job = self:_submit(ctx, "wenku_volume", {novel_id = book.ref.novel_id, volume_id = volume_id, profile = profile}, function(res, err)
         if not self:valid(ctx) then return done(nil, changed()) end
         if not res then return done(nil, err) end
         local committed, me = self.library:commitPublication(ctx.store, {book_key = book.ref.key, kind = "wenku",
@@ -505,6 +505,7 @@ function Reading:openWenku(book, volume_id, opts, done)
         if not committed then return done(nil, me) end
         done(committed)
     end, opts.foreground)
+    if opts.on_job and job then opts.on_job(job) end
 end
 
 -- After a language or translator change: other profiles' prefetched files go first.

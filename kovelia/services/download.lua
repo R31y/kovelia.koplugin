@@ -33,7 +33,7 @@ function Download.new(opts)
         schedule = opts.schedule or function(_, fn) fn() end, unschedule = opts.unschedule or function() end,
         limits = Packaging.limits(opts.mem_mib),
         on_change = opts.on_change or function() end, clock = opts.clock or os.time,
-        epoch = 0, running = nil, paused = false, halted = false, late_restarts = 0}, Download)
+        epoch = 0, running = nil, paused = false, manual_paused = false, halted = false, late_restarts = 0}, Download)
 end
 
 -- Length-prefixed, so no two chapter lists encode alike whatever characters their IDs contain.
@@ -204,6 +204,7 @@ function Download:_release(run)
     if not run or self.running ~= run then return end
     self.running = nil
     run.ctx.cancelled = true
+    if run.transfer then self.bus:cancel(run.transfer) end
     if run.beyond then
         self.library:releaseBeyond(run.beyond, run.beyond_done == true)
         run.beyond = nil
@@ -235,9 +236,12 @@ function Download:_disarm()
     self._timer, self._timer_due = nil, nil
 end
 
+function Download:isPaused()
+    return self.manual_paused or self.paused or self.halted or self.bus and self.bus:isPaused()
+end
+
 function Download:pump()
-    if self.running or self.paused or self.halted then return end
-    if self.bus and self.bus:isPaused() then return end
+    if self.running or self:isPaused() then return end
     local ctx = self.reading:context()
     if not ctx then return end
     local now, wait = self.clock(), nil
@@ -298,7 +302,7 @@ function Download:_requeue(run)
         self.late_restarts = self.late_restarts + 1
         self:_later(1)
     else
-        self.paused = true
+        self.halted = true
     end
 end
 
@@ -362,8 +366,13 @@ end
 function Download:_run(run, book)
     local job, spec, ctx = run.job, run.job.spec, run.ctx
     local profile = spec.profile
+    local function track(id)
+        if self:_current(run) then run.transfer = id else self.bus:cancel(id) end
+    end
     if spec.kind == "wenku" then
-        return self.reading:openWenku(book, spec.volume_id, {profile = profile, ctx = ctx, refresh = spec.refresh}, function(pub, err)
+        local opts = {profile = profile, ctx = ctx, refresh = spec.refresh, on_job = track}
+        return self.reading:openWenku(book, spec.volume_id, opts, function(pub, err)
+            run.transfer = nil
             if not self:_current(run) then return end
             if not pub then return self:_wenkuFailed(run, err) end
             job.progress.files = 1
@@ -419,7 +428,9 @@ function Download:_run(run, book)
         i = i + 1
         local id = ids[i]
         if not id then return pack_all() end
-        self.reading:fragment(ctx, book, id, profile, {accept_incomplete = false, refresh = spec.refresh and not job.progress.done[id]}, function(f, err)
+        local opts = {accept_incomplete = false, refresh = spec.refresh and not job.progress.done[id], on_job = track}
+        self.reading:fragment(ctx, book, id, profile, opts, function(f, err)
+            run.transfer = nil
             if not self:_current(run) then return end
             if not f then
                 local code = err and err.code
@@ -458,7 +469,7 @@ function Download:viewJobs()
         job.display_state = job.state
         if not FINISHED[job.state] then
             if self.bus and self.bus:isNetworkDown() then job.display_state = "offline_paused"
-            elseif job.progress.paused or self.halted or self.paused or self.bus and self.bus:isPaused() then job.display_state = "paused"
+            elseif job.progress.paused or self:isPaused() then job.display_state = "paused"
             elseif retry_at(job) > self.clock() then job.display_state = "retry_wait" end
         end
     end
@@ -532,7 +543,16 @@ function Download:setJobPaused(job, paused)
 end
 
 function Download:pause()
+    self.manual_paused = true
+    self:_stopQueue()
+end
+
+function Download:suspend()
     self.paused = true
+    self:_stopQueue()
+end
+
+function Download:_stopQueue()
     self:_disarm()
     local run = self.running
     if run then
@@ -542,8 +562,12 @@ function Download:pause()
     end
 end
 
--- Lifecycle: a paused or halted queue resumes on wake-up or reconnect.
 function Download:resume()
+    self.manual_paused, self.halted, self.late_restarts = false, false, 0
+    self:pump()
+end
+
+function Download:wake()
     self.paused, self.halted, self.late_restarts = false, false, 0
     self:pump()
 end

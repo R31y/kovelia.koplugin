@@ -80,11 +80,13 @@ def chapter_dto(cid, base):
             "prevId": str(n - 1) if n > 1 else None, "nextId": str(n + 1) if n < 5 else None}
 
 
-def small_epub():
+def small_epub(padding=0):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip")
         z.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        if padding:
+            z.writestr("OEBPS/padding.bin", bytes(padding))
         z.writestr("OEBPS/stored.txt", "STORED-MEMBER " * 50)
         z.writestr("OEBPS/content.opf", '<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" '
                    'version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
@@ -254,12 +256,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if delay:
                 time.sleep(delay)
-            self.respond(method, path, q, body)
+            self.respond(method, path, q, body, entry)
+        except (BrokenPipeError, ConnectionResetError):
+            entry["disconnected"] = True
+            self.close_connection = True
         finally:
             with lock:
                 entry["ts"] = time.monotonic()
 
-    def respond(self, method, path, q, body):
+    def respond(self, method, path, q, body, entry):
         with lock:
             name, sent_bearer = self.user_name()
             f = self.fault(method, path)
@@ -274,6 +279,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.close_connection = True
                 self.connection.shutdown(2)
                 return
+            prefix = state.get("slow_prefix")
+            slow = prefix and path.startswith(prefix)
+            if slow:
+                state.pop("slow_prefix")
+            elif path == state.get("retry_path"):
+                state.pop("retry_path")
+                out = state.pop("retry_body")
+        if slow:
+            chapter = isinstance(out, dict)
+            data = json.dumps(out).encode() + b" " * (512 << 10) if chapter else small_epub(32 << 20)
+            with lock:
+                state.update(retry_path=path, retry_body=data)
+            step = 4096 if chapter else 131072
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json" if chapter else "application/epub+zip")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            for start in range(0, len(data), step):
+                chunk = data[start:start + step]
+                self.wfile.write(chunk)
+                entry["sent"] = start + len(chunk)
+                time.sleep(0.02)
+            return
         if status == "stream":
             return self.stream_file(out)
         self.reply(status, out, headers=extra)
@@ -322,6 +350,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     favs.pop(c["key"], None)
                 else:
                     favs[c["key"]] = c["folder"]
+            elif op == "slow_transfer":
+                state["slow_prefix"] = c["prefix"]
             elif op == "volume_file":
                 VOLUME_FILES[c["volume"]] = c["path"]
                 state["chunk_delay"] = c.get("chunk_delay", 0)

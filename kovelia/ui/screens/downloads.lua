@@ -233,13 +233,13 @@ function Downloads.open(screens)
         end
         view.rows = rows
         view:setCaption("已下载 " .. Downloads.size(usage.downloaded_bytes) .. " · 归档 " .. Downloads.size(usage.archived_bytes))
-        view:setActionText("pause", (queue.paused or queue.halted) and "继续全部" or "暂停全部")
+        view:setActionText("pause", (queue.manual_paused or queue.halted) and "继续全部" or "暂停全部")
         view:refreshBody()
         UIManager:unschedule(view.tick)
         if waiting then UIManager:scheduleIn(1, view.tick) end
     end
     local function toggle()
-        if queue.paused or queue.halted then queue:resume() else queue:pause() end
+        if queue.manual_paused or queue.halted then queue:resume() else queue:pause() end
         reload()
     end
     view = Downloads:new{title = "下载管理", back = true, no_progress_strip = true, empty_text = "暂无下载", reload = reload,

@@ -46,7 +46,7 @@ function Screens:rootState(key)
 end
 
 function Screens:progressStrip(job)
-    if self.app.download.paused or self.app.download.halted or job and job.progress.paused then return end
+    if self.app.download:isPaused() or job and job.progress.paused then return end
     if not job or (job.state ~= "running" and job.state ~= "queued") then
         local run = self.app.download.running
         job = run and run.job
