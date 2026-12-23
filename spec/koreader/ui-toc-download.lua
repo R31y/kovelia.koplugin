@@ -10,6 +10,10 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local function finished(job, state)
         h.wait(function() return store:getJob(job.job_id).state == state end, job.job_id .. " " .. state)
     end
+    local function released()
+        assert(not next(app.library.pins) and not next(app.library.suspended) and not next(app.reading.pack_pins),
+            "download references leaked")
+    end
     local function pauseTransfer(ref, spec, prefix, single)
         local work = h.call(function(cb) app.catalog:freshDetail(ref, cb) end)
         h.ctl{op = "clear_log"}
@@ -24,6 +28,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         local socket = require("socket")
         local until_time = socket.gettime() + 0.5
         h.wait(function() return socket.gettime() >= until_time end, "cancel delivery")
+        released()
         local stopped = transfer()
         assert(stopped.disconnected, "worker did not disconnect " .. spec.kind)
         h.plugin:onSuspend(); h.plugin:onResume()
@@ -38,7 +43,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             assert(held.progress.done["1"])
             queue:pause(); assert(queue:setJobPaused(task, false)); assert(not queue.running)
         end
-        queue:resume(); finished(task, "done")
+        queue:resume(); finished(task, "done"); released()
         local first, attempts = 0, 0
         for _, item in ipairs(h.log()) do
             if item.path:find("/chapter/1$") then first = first + 1 end
@@ -51,6 +56,64 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     end
     pauseTransfer(wenku, {kind = "wenku", volume_id = "第一卷.epub"}, "/files-temp/wenku/")
     pauseTransfer(web, {kind = "range", chapter_ids = {"1", "2"}}, "/api/novel/hameln/100/chapter/2", true)
+    local function cancelInFlight(remove)
+        local key = remove and "removed" or "continued"
+        local ref = Identity.book("web", "hameln", key)
+        h.ctl{op = "serial", key = "hameln/" .. key, count = 2, title = key}
+        local work = h.call(function(cb) app.catalog:freshDetail(ref, cb) end)
+        h.ctl{op = "clear_log"}
+        h.ctl{op = "slow_transfer", prefix = "/api/novel/hameln/" .. key .. "/chapter/2"}
+        local task = assert(queue:enqueue(work, {kind = "range", title = "两话", chapter_ids = {"1", "2"}}))
+        h.wait(function() local req = h.log()[2]; return req and req.sent end, "second chapter in flight")
+        local run, bus = queue.running, app.bus
+        local transfer = assert(run.transfer)
+        local dir = assert(bus:jobDir(bus:epoch(), transfer))
+        local management = screens:openDownloads(); h.page("下载管理")
+        -- A new submission may drain the old receipt synchronously in Bus:_probeRunning.
+        local settle, receipt, replacement = bus._settleFrame
+        bus._settleFrame = function(self, msg, ...)
+            if msg.kind == "res" and msg.job_id == transfer then
+                receipt, replacement = self._cancelled_acks[transfer], queue.running
+            end
+            return settle(self, msg, ...)
+        end
+        if remove then
+            h.pick("两话"); h.pick("删除任务及下载"); h.confirm(true)
+            assert(not store:getJob(task.job_id) and not queue.running)
+        else
+            h.pick(key); h.pick("暂停"); released()
+            assert(store:getJob(task.job_id).progress.done["1"])
+            assert(bus._cancelled_acks[transfer], "cancel receipt must still be pending")
+            h.pick(key); h.pick("继续")
+            assert(queue.running and queue.running ~= run and queue.running.transfer ~= transfer)
+        end
+        h.wait(function() return not bus._cancelled_acks[transfer] and h.log()[2].disconnected end, "late cancel acknowledgement")
+        bus._settleFrame = nil
+        assert(receipt and (remove and not replacement or not remove and replacement and replacement ~= run), "late cancellation ownership")
+        assert(not app.library.lfs.attributes(dir), "staging directory leaked")
+        if remove then
+            assert(not store:getJob(task.job_id) and #store:listPublications(ref.key) == 0 and #h.log() == 2)
+        else
+            finished(task, "done")
+            local log = h.log()
+            assert(#log == 3 and log[1].path:match("/1$") and log[2].path == log[3].path)
+            assert(#store:listPublications(ref.key)[1].chapters == 2)
+            assert(queue:removeJob(task.job_id, {account = task.account, remove_files = true}))
+        end
+        management:close(); released()
+    end
+    cancelInFlight(false); cancelInFlight(true)
+    for _, resume_first in ipairs({true, false}) do
+        h.plugin:onSuspend(); h.plugin:onNetworkDisconnected(); queue:pause()
+        local task = assert(queue:enqueue(app.catalog:cachedDetail(web), {kind = "range", chapter_ids = {"5"}}))
+        if resume_first then h.plugin:onResume() else h.plugin:onNetworkConnected() end
+        queue:resume()
+        assert(not queue.running and store:getJob(task.job_id).state == "queued" and app.bus:isPaused(), "partial wake started job")
+        if resume_first then h.plugin:onNetworkConnected() else h.plugin:onResume() end
+        finished(task, "done"); released()
+        assert(queue:removeJob(task.job_id, {account = task.account, remove_files = true}))
+    end
+    print("PASS pause: resume before cancellation receipt, removal, crossed lifecycle events and released references")
     h.plugin:onSuspend()
     local auto = assert(queue:enqueue(h.app.catalog:cachedDetail(web), {kind = "range", chapter_ids = {"5"}}))
     assert(not queue.running); h.plugin:onResume(); finished(auto, "done")
@@ -69,6 +132,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(lookups == 0 and view.snapshot.readable == 0 and view.snapshot.total == 80 and store:getSeen(long.key) == 80)
     assert(view.fill.dimen.h >= K.px(44) and not view.dithered)
     h.tap(view.fill)
+    assert(h.top().text:find("第二部") and h.top().text:find("…\n"))
     assert(h.top().text:find("已选 50 话") and h.top().text:find("预计合并为 1 册")); h.confirm(false)
     h.tap(view.toolbar_buttons.sort); assert(view.rows[2].ordinal == 80)
     h.tap(view.toolbar_buttons.locate); assert(view.page == view._page_of[view.positions[25]] and view.page > 1)
@@ -87,7 +151,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(view.snapshot.readable == 2 and view.snapshot.contiguous_to == 1 and view.rows[2].downloaded)
     h.tap(view.toolbar_buttons.download); h.pick("手动勾选")
     local manual = h.page("手动勾选 · " .. screens:downloadTitle(book))
-    assert(manual.title:sub(-3) == "…")
+    assert(manual.title == "手动勾选 · 测试网络小说")
     local group = manual._group
     assert(not manual.footer_button.enabled and manual.footer_button.dimen.h >= K.px(52))
     h.tap(manual._entry_of[1].widget); h.tap(manual._entry_of[2].widget)

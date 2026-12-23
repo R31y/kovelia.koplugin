@@ -197,12 +197,12 @@ end
 
 do
     local Cell = require("kovelia.core.ui.book_cell")
-    local function wrapped(title, fit)
+    local function wrapped(value, fit)
         local probe_text = K.text(fit, {size=15, bold=true})
         local width = probe_text:getWidth()
         probe_text:free()
         local cell = Cell:new{}
-        cell:titles(title, 0, 0, width, 15, K.px(20), 3)
+        cell:titles(value, 0, 0, width, 15, K.px(20), 3)
         local parts = {}
         for i, line in ipairs(cell.lines) do
             assert(line:getWidth() <= width, "wrapped line overflow")

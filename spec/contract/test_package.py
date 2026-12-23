@@ -26,7 +26,14 @@ class InstalledPackageContract(unittest.TestCase):
     def test_only_plugin_source_and_user_docs_are_included(self):
         with zipfile.ZipFile(PACKAGE) as archive:
             names = archive.namelist()
-            self.assertGreater(len(names), 20)
+            files = [ROOT / name for name in ("main.lua", "_meta.lua", "LICENSE", "README.md", "CHANGELOG.md",
+                                                "THIRD_PARTY_NOTICES.md", "versions.lock")]
+            for suffix in ("*.lua", "*.svg"):
+                files.extend((ROOT / "kovelia").rglob(suffix))
+            expected = {"kovelia.koplugin/" + path.relative_to(ROOT).as_posix(): path for path in files}
+            self.assertCountEqual(names, expected.keys())
+            for name, path in expected.items():
+                self.assertEqual(archive.read(name), path.read_bytes(), name)
             self.assertFalse(any(n.startswith("kovelia.koplugin/novelia/") for n in names))
             self.assertEqual(archive.testzip(), None)
             for name in names:
