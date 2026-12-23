@@ -63,9 +63,9 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     view:updateBooks({x, y}, nil, true, true)
     h.wait(function() return covers:inFlight() == 2 end, "X and Y started")
     h.tap(view.cells[1])
-    local detail = h.page("作品详情")
-    assert(covers._target.id == detail)
-    h.wait(function() return detail.cover_slot.has_real_cover and covers:inFlight() == 0 end, "covered grid")
+    local covered_detail = h.page("作品详情")
+    assert(covers._target.id == covered_detail)
+    h.wait(function() return covered_detail.cover_slot.has_real_cover and covers:inFlight() == 0 end, "covered grid")
     assert(not view.cover_widgets[2].widget.has_real_cover and covers:has(covers:coverKey(y.cover)))
     local updates = {}
     h.manager.setDirty = function(manager, widget, mode, region, dither)
@@ -75,7 +75,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         end
         return previous(manager, widget, mode, region, dither)
     end
-    detail:close()
+    covered_detail:close()
     h.manager.setDirty = previous
     for _, slot in ipairs(view.cover_widgets) do
         assert(slot.widget.has_real_cover, "cached cover missing on return")

@@ -493,13 +493,13 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         assert(app:checkpoint(store:getPublication(single.pub_id), {pub_id = single.pub_id, chapter_id = "1"}, "close"))
         assert(store:getProgress(ref.key).title == title)
         checkShelf("reading")
-        local manage = screens:openDownloads()
+        local downloads_view = screens:openDownloads()
         local group, publication
-        for _, row in ipairs(manage.rows) do
+        for _, row in ipairs(downloads_view.rows) do
             if row.bold and row.text == title then group = true end
             if row.text == single.title then publication = true end
         end
-        assert(group and publication); manage:close()
+        assert(group and publication); downloads_view:close()
         assert(store:setConflict(ref.key, "2", "1"))
         local settings = screens:openSettings()
         for _, row in ipairs(settings.rows) do if row.text:match("^待发送 ") then h.pick(row.text); break end end
