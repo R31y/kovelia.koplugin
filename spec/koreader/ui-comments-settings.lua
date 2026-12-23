@@ -104,7 +104,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     for _, item in ipairs({{"封面缓存", "cover_bytes"}, {"页面缓存", "page_cache_bytes"}, {"预取章节", "prefetch_bytes"},
         {"已下载", "downloaded_bytes"}}) do
         h.pick(item[1])
-        if item[1] == "已下载" then assert(h.top().text:find("受保护修订") and h.top().text:find("阅读进度")) end
+        if item[1] == "已下载" then assert(h.top().text:find("受保护修订将归档保留") and h.top().text:find("阅读进度")) end
         h.confirm(true)
         assert(app:storageUsage()[item[2]] == 0 and h.top() == view, item[1] .. " bytes=" .. app:storageUsage()[item[2]] .. " top=" .. tostring(h.top().text))
     end

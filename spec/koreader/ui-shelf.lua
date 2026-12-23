@@ -211,6 +211,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local confirmation = h.top()
     assert(confirmation.text:find("删除 1 个修订", 1, true) and confirmation.text:find("受保护修订 1 个", 1, true)
         and confirmation.text:find("阅读进度", 1, true))
+    assert(confirmation.text:find(second.revision:sub(1, 10), 1, true)
+        and not confirmation.text:find(first.revision:sub(1, 10), 1, true), "wrong deletion preview")
     confirmation.ok_callback()
     h.manager:close(confirmation)
     view = h.page("书架")
