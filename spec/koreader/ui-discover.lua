@@ -51,6 +51,38 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(view.books[1].meta:find("2 卷", 1, true) and not view.books[2].volumes_count)
     print("PASS discovery: 3x3 wenku grid without progress bar, nine real cover-only refreshes, cached volume counts only")
 
+    local covers = h.app.covers
+    assert(covers:clear(covers.COVER))
+    h.ctl{op = "clear_log"}
+    local x, y = view.books[1], view.books[2]
+    x.cover = h.app.catalog:cachedDetail(x.ref).detail.cover
+    h.ctl{op = "delay", prefix = "/img/i10.png", seconds = 0.8}
+    h.ctl{op = "delay", prefix = "/img/i2.png", seconds = 1}
+    view:updateBooks({x, y}, nil, true, true)
+    h.wait(function() return covers:inFlight() == 2 end, "X and Y started")
+    h.tap(view.cells[1])
+    local detail = h.page("作品详情")
+    assert(covers._target.id == detail)
+    h.wait(function() return detail.cover_slot.has_real_cover and covers:inFlight() == 0 end, "covered grid")
+    assert(not view.cover_widgets[2].widget.has_real_cover and covers:has(covers:coverKey(y.cover)))
+    local updates = {}
+    h.manager.setDirty = function(manager, widget, mode, region, dither)
+        if widget == view and mode then
+            assert(dither and region and mode ~= "full", "full grid repaint")
+            updates[region] = (updates[region] or 0) + 1
+        end
+        return previous(manager, widget, mode, region, dither)
+    end
+    detail:close()
+    h.manager.setDirty = previous
+    for _, slot in ipairs(view.cover_widgets) do
+        assert(slot.widget.has_real_cover, "cached cover missing on return")
+        assert(updates[slot.widget.dimen] == 1)
+        updates[slot.widget.dimen] = nil
+    end
+    assert(not next(updates) and covers:inFlight() == 0 and #h.log() == 2)
+    print("PASS discovery: X/Y restored immediately, two requests, slot-only updates")
+    h.manager:forceRePaint()
     h.tap(view.chip_buttons.rank)
     view = h.page("发现")
     assert(view.__kovelia_grid and view.hide_progress and not view.dithered)

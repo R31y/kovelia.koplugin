@@ -235,12 +235,14 @@ function Covers:_pinned()
 end
 
 function Covers:_pump()
-    if self._stopped or self._disabled or self._paused then return end
+    if self._stopped or self._disabled then return end
     local view = self:_top()
     if view ~= self._target then
         self._failed, self._retry_at = {}, {}
         self._target = view
+        if view then self:_repaint(view) end
     end
+    if self._paused then return end
     local now = self.mono()
     if not view then return self:_disarm() end
     local known = self:_knownKeys(Covers.COVER)
@@ -303,9 +305,7 @@ function Covers:_submit(key, url)
         else
             self:_fail(key)
         end
-        if committed then
-            if visible(self._target) then self:_repaint(self._target, key) else self._repaint_due = true end
-        end
+        if committed then self:_repaint(self._target, key) end
         self:_pump()
     end
     local job, e = self.bus:submit("cover", {url = url, max_w = CoverCodec.MAX_W, max_h = CoverCodec.MAX_H}, nil, finish)
@@ -314,13 +314,7 @@ end
 
 -- A view became visible again (a window above it closed).
 function Covers:wake()
-    if self._stopped then return end
-    local before = self._target
     self:_pump()
-    if self._repaint_due and self._target and (self._target ~= before or visible(self._target)) then
-        self._repaint_due = false
-        self:_repaint(self._target)
-    end
 end
 
 -- Suspend or offline: the bus cancels the cover lane; nothing is submitted until resume().
