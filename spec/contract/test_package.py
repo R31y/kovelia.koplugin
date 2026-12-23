@@ -10,6 +10,14 @@ PACKAGE = ROOT / "dist" / f"kovelia-{VERSION}.zip"
 
 
 class InstalledPackageContract(unittest.TestCase):
+    def test_source_lock_and_archive_versions_agree(self):
+        pattern = r'^\s*version\s*=\s*"([^"]+)"'
+        self.assertEqual(re.findall(pattern, (ROOT / "_meta.lua").read_text(encoding="utf-8"), re.MULTILINE), [VERSION])
+        with zipfile.ZipFile(PACKAGE) as archive:
+            meta = archive.read("kovelia.koplugin/_meta.lua").decode("utf-8")
+            self.assertEqual(re.findall(pattern, meta, re.MULTILINE), [PACKAGE.stem.removeprefix("kovelia-")])
+            self.assertEqual(archive.read("kovelia.koplugin/versions.lock"), (ROOT / "versions.lock").read_bytes())
+
     def test_checksum_matches_exact_archive(self):
         expected = PACKAGE.with_suffix(".zip.sha256").read_text().split()[0]
         with PACKAGE.open("rb") as handle:
@@ -28,7 +36,8 @@ class InstalledPackageContract(unittest.TestCase):
                 self.assertFalse(path.is_absolute())
                 self.assertFalse(any(part in {".work", ".git", "scripts", "spec", "accounts", "staging"} for part in path.parts))
                 self.assertNotIn(path.suffix, {".epub", ".txt", ".py", ".png", ".part"})
-            for required in ("main.lua", "_meta.lua", "LICENSE", "README.md", "kovelia/core/config.lua",
+            for required in ("main.lua", "_meta.lua", "LICENSE", "README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md",
+                             "versions.lock", "kovelia/core/config.lua",
                              "kovelia/core/ui/icons/close.svg", "kovelia/core/ui/icons/refresh.svg"):
                 self.assertIn("kovelia.koplugin/" + required, names)
 

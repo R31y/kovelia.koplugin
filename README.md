@@ -1,18 +1,45 @@
 # Kovelia
 
-在 KOReader 中浏览和阅读[轻小说机翻网（Novelia）](https://n.novelia.cc/)的网络小说与文库小说。Kovelia 是 NoveliaReader 的 v2 版本，名称取自 KOReader 与 Novelia。
+Kovelia 是一个 KOReader 插件，可以在阅读器里查找、下载和阅读[轻小说机翻网（Novelia）](https://n.novelia.cc/)的网络小说和文库作品。
 
-## 状态
+**当前版本为 2.0.0-rc.1 发布候选版，Kindle 真机验收尚未完成。** 支持的宿主版本为 KOReader `v2026.07.1`。已在模拟器上测试 600×800、1264×1680 和 1986×2648 三种分辨率。其他版本和设备的兼容性尚未确认。
 
-`refactor/v2` 分支正在重构，当前处于 Stage 1：底层运行时（原生 SHA-256、zlib、rapidjson、SQLite、BB8+ZSTD 封面编码、EPUB 写入）与 Novelia 领域规则（作品身份、阅读语言 profile、目录分卷）已完成，界面尚未接入，插件菜单只显示开发提示。可用的旧版本是 [v0.1.0](https://github.com/R31y/NoveliaReader/releases/tag/v0.1.0)。
+## 安装
 
-## 目录
+1. 下载 `kovelia-2.0.0-rc.1.zip`，解压得到 `kovelia.koplugin` 文件夹。
+2. 把整个文件夹放到 KOReader 安装目录的 `plugins/` 下。确认 `main.lua` 位于 `plugins/kovelia.koplugin/main.lua`，中间没有多套一层目录。
+3. 重启 KOReader，打开「工具 → 更多工具 → Kovelia」。首次打开时，若还没有阅读记录，会先进入「发现」。
 
-- `kovelia/core/`：与站点无关的底层模块，来源见 `kovelia/core/UPSTREAM.md`。
-- `kovelia/domain/`：Novelia 的作品身份、语言 profile 与目录规范化。
-- `docs/development.md`：开发环境与测试命令。
-- `docs/v0.1/`：v0.1 的设计、能力表与验证记录，仅作历史参考。
+### 从 NoveliaReader v0.1.0 过来
+
+可以保留 `novelia.koplugin`，两个插件有各自的菜单和数据目录。Kovelia 不会迁移旧插件的登录信息、本机进度、下载或标注。请重新登录，按需重新下载。需要查阅旧书和标注时，仍可打开 NoveliaReader。确认不再使用旧插件后，可在退出 KOReader 后移除 `plugins/novelia.koplugin/`，保留旧数据备份。
+
+如果试用过早期 Kovelia 开发版，请先退出 KOReader，备份并移走旧 `kovelia/` 数据目录，使用全新目录测试。本版没有开发版数据库迁移功能。
+
+## 阅读与下载
+
+- 在「发现」浏览、筛选或搜索作品，查看排行、详情、目录和评论。登录后可查看网站阅读记录、管理收藏夹中的作品。
+- 在「书架」查看在读、追更、收藏与已下载的作品。点书卡看详情，长按可打开适用的操作。网络小说可按范围下载，文库可选卷下载。出门前可切到飞行模式，试开准备阅读的章节。
+- 用 KOReader 原生阅读器翻页、查词、加书签和标注。网络小说支持跨章阅读。可在「我的」设置语言和译源优先级，可读内容取决于站点实际提供的版本。
+- 在「书架 → 已下载 → 管理」暂停、继续或重试任务。单任务暂停会保留到下次启动，「暂停全部」只在本次运行中有效。手动暂停后，唤醒或重连不会自动继续。
+- 登录后，网络小说的章节进度和收藏操作可以同步到网站。离线期间的待发送记录可在「我的 → 同步状态」查看。遇到进度冲突时，请核对章节再选本机或网站进度。
+
+### 可选手势
+
+在 KOReader 的手势设置里为「Kovelia：打开」分配手势。阅读插件作品时，还可选择「Kovelia：目录」「Kovelia：切换语言」「Kovelia：上一话」「Kovelia：下一话」。跨章动作适用于网络小说。
+
+## 数据与卸载
+
+KOReader 数据目录下的 `kovelia/` 保存设置、封面、会话和各账号的数据。`accounts/` 按账号分开存放本机记录、待同步操作和书籍文件，游客有独立空间。请勿公开 `session/` 或整份数据目录。临时文件位于 `cache/kovelia-staging/`。
+
+可在「我的」分项清理缓存和下载。清除页面缓存后，离线时只能查看本机已有的信息。删除下载前请核对提示，带有标注等保护信息的修订可能继续占用空间。
+
+卸载前先同步待发送记录，备份书籍和 KOReader 书签、标注等侧车数据。退出 KOReader 后移除 `plugins/kovelia.koplugin/` 即可停用。若还要清除本机数据，再删除数据目录下的 `kovelia/` 和 `cache/kovelia-staging/`。这会丢失本机下载和未同步记录。另存于宿主其他位置的侧车文件可能仍会保留。
+
+## 已知限制
+
+网站只记录网络小说读到的章节。章内位置、文库进度与标注保留在本机。换译源或更新书籍后，排版可能改变。站点限制、缺译、会话过期和网络故障都可能影响阅读或同步。使用自定义数据路径、链接目录，或让 KOReader 在启动时直接重开上次文件，可能影响文件识别和标注恢复。
 
 ## 许可
 
-AGPL-3.0-only，见 `LICENSE` 与 `THIRD_PARTY_NOTICES.md`。
+AGPL-3.0-only。许可全文和第三方来源见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。版本变化见 [CHANGELOG.md](CHANGELOG.md)。

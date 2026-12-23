@@ -6,7 +6,7 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PLUGIN_DIR = "kovelia.koplugin"
-STATIC_FILES = ("main.lua", "_meta.lua", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "versions.lock")
+STATIC_FILES = ("main.lua", "_meta.lua", "README.md", "CHANGELOG.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "versions.lock")
 # Runtime resources besides Lua: icons are drawn by the UI layer and must ship with the code.
 RESOURCE_GLOBS = ("kovelia/**/*.lua", "kovelia/**/*.svg")
 
