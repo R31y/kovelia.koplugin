@@ -530,7 +530,7 @@ function Download:planSummary(book, chapter_ids, profile, whole_volume)
     local slices = Packaging.slice(items, self.limits)
     local count = whole_volume and #Packaging.slice(coverage, self.limits) or #slices
     return {selected = #chapter_ids, skipped_downloaded = #chapter_ids - #items, to_download = #items,
-        slices = slices, packaging_desc = #items == 0 and "已全部下载" or string.format("预计合并为 %d 册 EPUB", count)}
+        slices = slices, file_count = #items == 0 and 0 or count}
 end
 
 function Download:setJobPaused(job, paused)

@@ -102,7 +102,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.chip_buttons.rank)
     view = h.page("发现")
     assert(view.__kovelia_grid and not view.dithered)
-    assert(view.books[1].rank_index == 1 and view.cells[1].child.rank.text == "1" and view.cells[1].child.left.text == "成为小说家吧")
+    assert(view.books[1].rank_index == 1 and view.cells[1].child.rank.text == "1" and view.filter_buttons.provider_id.label.text:find("成为小说家吧", 1, true)
+        and view.cells[1].child.left.text == "", "the source is named once")
     assert(not (TitlePage.footer(view.books[1]) or ""):find("0 话", 1, true))
     for _, tap in ipairs(view.cells) do
         assert(not tap.child.right and not tap.child.badge, "rank must not show a status or 0 话")
@@ -148,7 +149,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(not view.filter_buttons.type and view.filters[2].text == "综合" and not view.on_next)
     rankDownload("/api/novel/kakuyomu/300", "k1")
     view:onNextPage()
-    assert(view.page == 1 and #view.books == 1 and view.cells[1].child.left.text == "Kakuyomu" and not view.cells[1].child.right)
+    assert(view.page == 1 and #view.books == 1 and view.cells[1].child.left.text == "" and not view.cells[1].child.right)
     local count = 0
     for _, request in ipairs(h.log()) do if request.path == "/api/novel/rank/kakuyomu" then count = count + 1 end end
     assert(count == 1)

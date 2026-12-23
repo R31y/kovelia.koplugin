@@ -109,6 +109,8 @@ function H.choose(view, key, label)
     H.pick(label)
 end
 function H.submit(text)
+    -- A search page with a history shows that first.
+    if H.top().title_button then H.tap(H.top().title_button) end
     local dialog = H.input()
     assert(dialog:isKeyboardVisible(), "keyboard must open immediately")
     dialog:setInputText(text)

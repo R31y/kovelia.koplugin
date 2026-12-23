@@ -15,7 +15,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         return h.page("书架")
     end
     local view = h.page("发现")
-    assert(view.tab == "web" and view.notice.text:find("还没有阅读记录", 1, true))
+    assert(view.tab == "web" and not view.notice)
     h.tap(view.nav_buttons[1])
     view = h.page("书架")
     assert(not view.lead and view.filters[1].text == "本机" and view.tab == "reading")
@@ -150,7 +150,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             local range = h.page("下载范围 · 连载")
             if failure then
                 assert(range.notice.text == "目录未能更新，当前显示已缓存的 10 话", "missing cached range notice")
-                h.pick("手动勾选"); assert(#h.top().rows == 10); h.top():close()
+                h.pick("自己选"); assert(#h.top().rows == 10); h.top():close()
             end
         end
         h.ctl{op = "status", status = 500, prefix = "/api/novel/hameln/501"}
@@ -162,20 +162,20 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         local local_detail = h.page("作品详情")
         assert(local_detail.total == 10 and not local_detail.snapshot.error, "offline short catalog")
         h.tap(local_detail.buttons.download); h.pick("本卷")
-        assert(h.top().text:find("已选 10 话")); h.confirm(false)
+        assert(h.top().text:find("将下载 10 话")); h.confirm(false)
         h.tap(local_detail.action_buttons.more); h.pick("更新已下载内容")
         assert(h.top().text == "暂无可更新的已下载内容"); h.manager:close(h.top())
         h.tap(local_detail.buttons.toc); local local_toc = h.page("目录")
-        h.tap(local_toc.toolbar_buttons.download); h.pick("手动勾选"); assert(#h.top().rows == 10); h.top():close()
-        h.tap(local_toc.fill); assert(h.top().text:find("已选 1 话")); h.confirm(false)
+        h.tap(local_toc.toolbar_buttons.download); h.pick("自己选"); assert(#h.top().rows == 10); h.top():close()
+        h.tap(local_toc.fill); assert(h.top().text:find("将下载 1 话")); h.confirm(false)
         assert(#h.log() == 1, "offline download controls sent requests")
         local_toc:close(); local_detail:close(); h.plugin:onNetworkConnected()
         pick(view.lead_widget)
-        h.pick("手动勾选"); local manual = h.page("手动勾选 · 连载")
+        h.pick("自己选"); local manual = h.page("自己选 · 连载")
         assert(#manual.rows == 12 and manual.rows[12].title == "话12")
         manual:close()
         h.tap(view.lead_widget, "hold"); h.pick("下载"); h.pick("全部未读")
-        assert(#h.log() == 1 and h.top().text:find("已选 2 话")); h.confirm(false)
+        assert(#h.log() == 1 and h.top().text:find("将下载 2 话")); h.confirm(false)
         local old = stale(ref)
         local pinned = assert(app.download:enqueue(old, {kind = "range", chapter_ids = old.toc.volumes[1].chapter_ids}))
         h.wait(function() return store:getJob(pinned.job_id).state == "done" end, "first ten pinned")
@@ -184,7 +184,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             for _, c in ipairs(view.cells) do if c.book.ref.key == ref.key then return c end end
             error("missing serial")
         end
-        pick(cell()); h.pick("全部未读"); assert(h.top().text:find("实际下载 2 话")); h.confirm(true)
+        pick(cell()); h.pick("全部未读"); assert(h.top().text:find("将下载 2 话")); h.confirm(true)
         local added
         for _, j in ipairs(store:listJobs(ref.key)) do if j.job_id ~= pinned.job_id then added = j end end
         assert(added and table.concat(added.spec.chapter_ids, ",") == "11,12", "unread selection")
@@ -192,10 +192,10 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         assert(app.download:removeJob(added.job_id, {account = added.account, remove_files = true}))
         stale(ref); h.tap(cell(), "hold"); h.pick("目录")
         local toc = h.page("目录"); assert(toc.snapshot.total == 12, "short catalog in TOC")
-        h.tap(toc.fill); assert(h.top().text:find("实际下载 2 话")); h.confirm(false); toc:close()
+        h.tap(toc.fill); assert(h.top().text:find("将下载 2 话")); h.confirm(false); toc:close()
         stale(ref); h.tap(cell()); local detail = h.page("作品详情")
         assert(detail.total == 12, "short catalog in detail")
-        h.tap(detail.buttons.download); h.pick("全部未读"); assert(h.top().text:find("已选 2 话")); h.confirm(false)
+        h.tap(detail.buttons.download); h.pick("全部未读"); assert(h.top().text:find("将下载 2 话")); h.confirm(false)
         detail:close(); assert(app.download:removeJob(pinned.job_id, {account = pinned.account, remove_files = true}))
         h.tap(view.chip_buttons.reading); view = h.page("书架")
         h.choose(view, "mode", "本机"); view = h.page("书架")
@@ -228,16 +228,14 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.cells[1], "hold")
     h.pick("移出")
     local confirmation = h.top()
-    assert(confirmation.text:find("删除 1 个修订", 1, true) and confirmation.text:find("受保护修订 1 个", 1, true)
+    assert(confirmation.text:find("将删除 1 个文件", 1, true) and confirmation.text:find("1 个文件会保留", 1, true)
         and confirmation.text:find("阅读进度", 1, true))
-    assert(confirmation.text:find(second.revision:sub(1, 10), 1, true)
-        and not confirmation.text:find(first.revision:sub(1, 10), 1, true), "wrong deletion preview")
     confirmation.ok_callback()
     h.manager:close(confirmation)
     view = h.page("书架")
     assert(store:getPublication(first.pub_id).archived and app.library:exists(first.path))
     assert(not store:getPublication(second.pub_id) and not app.library:exists(second.path))
-    assert(store:getProgress(wenku.ref.key) and view.cells[1].child.right.text == "受保护归档 1")
+    assert(store:getProgress(wenku.ref.key) and view.cells[1].child.right.text == "保留 1 个文件")
     print("PASS shelf: aggregated volumes, real bookmark sidecar protected, ordinary revision removed, progress retained")
 
     local range = assert(app.download:enqueue(book, {kind = "range", chapter_ids = {"1", "2", "3"}}))
@@ -266,7 +264,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             stale(c.book.ref)
             h.tap(c, "hold"); h.pick("下载")
             h.wait(function() return h.top() ~= view end, "favorite range"); h.pick("全部未读")
-            assert(h.top().text:find("已选 2 话")); h.confirm(false)
+            assert(h.top().text:find("将下载 2 话")); h.confirm(false)
         end
     end
     h.choose(view, "folder", "收藏夹B")
@@ -492,15 +490,21 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     -- A menu remains usable even when there is no checkpoint.
     assert(store:repository().db:run("DELETE FROM progress WHERE book_key = ?;", txt_ref.key))
     card(txt_ref, true); h.pick("阅读"); opened(txt_pub)
-    local function manage(title, pub, chapter)
+    local function manage(ref, pub, chapter)
         local shelf = screens:openShelf("downloaded")
         h.wait(function() return h.top() == shelf end, "manage shelf")
-        h.tap(shelf.filter_buttons.manage); h.page("下载管理")
-        h.pick(title); h.pick("阅读"); opened(pub, chapter)
+        h.tap(shelf.filter_buttons.manage)
+        local view_ = h.page("下载管理")
+        for i, row in ipairs(view_.rows) do
+            if row.key == ref.key then view_:goToIndex(i); h.manager:forceRePaint(); h.tap(view_._entry_of[i].widget); break end
+        end
+        h.pick("查看文件"); local files = h.page("已下载的文件")
+        assert(#files.rows == 1 and files.rows[1].pub.pub_id == pub.pub_id)
+        h.tap(files._entry_of[1].widget); h.pick("阅读"); opened(pub, chapter)
     end
-    manage("未读卷", web_pub, "3")
-    manage(epub_pub.title, epub_pub)
-    manage("未读 TXT", txt_pub)
+    manage(web_ref, web_pub, "3")
+    manage(epub_ref, epub_pub)
+    manage(txt_ref, txt_pub)
     print("PASS offline: unread web volume, EPUB and TXT via detail, preview, TOC, hold and downloads; ReaderReady, zero requests")
 
     local function deleteOffline()
@@ -613,12 +617,10 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         assert(store:getProgress(ref.key).title == title)
         checkShelf("reading")
         local downloads_view = screens:openDownloads()
-        local group, publication
-        for _, row in ipairs(downloads_view.rows) do
-            if row.bold and row.text == title then group = true end
-            if row.text == single.title then publication = true end
-        end
-        assert(group and publication); downloads_view:close()
+        h.pick(title); h.pick("查看文件")
+        local files, publication = h.page("已下载的文件"), nil
+        for _, row in ipairs(files.rows) do if row.text == single.title then publication = true end end
+        assert(files.caption == title and publication); files:close(); downloads_view:close()
         assert(store:setConflict(ref.key, "2", "1"))
         local settings = screens:openSettings()
         for _, row in ipairs(settings.rows) do if row.text:match("^待发送 ") then h.pick(row.text); break end end

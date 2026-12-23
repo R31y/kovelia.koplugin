@@ -292,7 +292,7 @@ return function(t)
         end
         fragment(app, store, "b", profile.key, {"sakura"})
         local plan = app.download:planSummary(book, {"a", "b", "c"}, profile)
-        t.eq(plan.selected, 3); t.eq(plan.skipped_downloaded, 1); t.eq(plan.to_download, 2); t.eq(#plan.slices, 1); t.ok(plan.packaging_desc)
+        t.eq(plan.selected, 3); t.eq(plan.skipped_downloaded, 1); t.eq(plan.to_download, 2); t.eq(#plan.slices, 1); t.eq(plan.file_count, 1)
         app:close()
     end)
 
@@ -426,7 +426,7 @@ return function(t)
             ids[n] = tostring(n)
             if n >= 20 then
                 local plan = assert(queue:planSummary(book, ids, profile, true))
-                t.eq(plan.to_download, n == 20 and n or 1); t.ok(plan.packaging_desc:find("3 册"))
+                t.eq(plan.to_download, n == 20 and n or 1); t.eq(plan.file_count, 3)
                 local job = assert(queue:enqueue(book, {kind="volume", family_key="V", chapter_ids=ids}))
                 first = first or job.job_id
                 t.eq(job.job_id, first); t.eq(#store:listJobs(), 1); t.eq(store:getJob(first).progress.total, n)

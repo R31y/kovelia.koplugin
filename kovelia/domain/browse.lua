@@ -63,7 +63,8 @@ function Browse.catalog(book)
         if tag ~= "オリジナル" and tag ~= "" then card.tags[#card.tags+1] = zh[tag] or tag end
     end
     local source = Meta.sources[book.provider_id]
-    card.left = source and source.label or book.provider_id or ""
+    -- A ranking is of one source, named above the list.
+    card.left = card.rank and "" or source and source.label or book.provider_id or ""
     if not card.rank then
         card.right, card.short_right = chapter_count(book)
         if book.type and book.type:find("完结", 1, true) then card.badge = "完结" end
@@ -94,7 +95,7 @@ function Browse.shelf(book, tab)
     else card.left = "未读" end
     if tab == "downloaded" then
         card.right = book.storage
-        if book.archived_count then card.short_right = {"归档 " .. book.archived_count} end
+        if book.archived_count then card.short_right = {"保留 " .. book.archived_count} end
     elseif tab ~= "follow" and not n and not book.progress then
         if total then card.right = total .. unit end
     elseif book.new_k and book.new_k > 0 then card.badge = "新 " .. book.new_k

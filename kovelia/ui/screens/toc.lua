@@ -38,8 +38,9 @@ local function confirm(screens, book, snapshot, ids, volume, manual)
     local download = screens.app.download
     local plan, err = download:planSummary(book, ids, snapshot.profile, volume ~= nil)
     if not plan then return screens:error(err) end
-    local text = string.format("已选 %d 话 · 跳过已下载 %d 话 · 实际下载 %d 话\n%s · 每册最多 %d 话",
-        plan.selected, plan.skipped_downloaded, plan.to_download, plan.packaging_desc, download.limits.max_chapters)
+    local text = plan.to_download == 0 and "所选章节都已经下载。" or "将下载 " .. plan.to_download .. " 话"
+    if plan.skipped_downloaded > 0 and plan.to_download > 0 then text = text .. "\n另外 " .. plan.skipped_downloaded .. " 话已经下载，不会重复。" end
+    if plan.file_count > 1 then text = text .. "\n章节较多，会分成 " .. plan.file_count .. " 个文件。" end
     text = screens:downloadTitle(book) .. "\n" .. text
     if plan.to_download == 0 then return screens:info(text) end
     screens:confirm(text, function()
@@ -56,38 +57,70 @@ local function confirm(screens, book, snapshot, ids, volume, manual)
     end, {ok_text = "加入下载队列"})
 end
 
+-- Tap single chapters, or "选一段" and then the first and the last one. What is on the device already is
+-- shown but cannot be chosen again.
 local function manualSelection(screens, book, snapshot)
-    local view, rows, selected, count = nil, {}, {}, 0
-    local function footer()
-        return {text = "确认下载 · 已选 " .. count .. " 话", enabled = count > 0, callback = function()
+    local view, rows, selected, count, from = nil, {}, {}, 0, nil
+    local footer
+    local function set(i, on)
+        if snapshot.downloaded_set[book.toc.chapters[i].id] or (selected[i] or false) == on then return end
+        selected[i], count = on, count + (on and 1 or -1)
+        rows[i].check = on
+        view:replaceRow(i, rows[i])
+    end
+    local function ranging(value)
+        from = value
+        view:setToolbarText("range", from == nil and "选一段" or from and "再点最后一话" or "请点第一话")
+    end
+    footer = function()
+        return {text = count > 0 and "下载已选的 " .. count .. " 话" or "还没有选择", enabled = count > 0, callback = function()
             local ids = {}
             for i, chapter in ipairs(book.toc.chapters) do if selected[i] then ids[#ids + 1] = chapter.id end end
             confirm(screens, book, snapshot, ids, nil, view)
         end}
     end
+    local function tapped(i)
+        if from == nil then set(i, not selected[i])
+        elseif from == false then
+            set(i, true)
+            return ranging(i)
+        else
+            for n = math.min(from, i), math.max(from, i) do set(n, true) end
+            ranging(nil)
+        end
+        view:setFooter(footer())
+    end
     for i, chapter in ipairs(book.toc.chapters) do
         local row = Catalog.chapterRow(screens, book, snapshot, chapter)
-        row.check = false
-        row.callback = function()
-            selected[i] = not selected[i]
-            row.check = selected[i]
-            count = count + (row.check and 1 or -1)
-            view:replaceRow(i, row)
-            view:setFooter(footer())
+        if snapshot.downloaded_set[chapter.id] then row.callback = function() if from ~= nil then tapped(i) end end
+        else
+            row.check = false
+            row.callback = function() tapped(i) end
         end
         rows[i] = row
     end
-    view = Rows:new{title = "手动勾选 · " .. screens:downloadTitle(book), back = true, rows = rows, footer = footer()}
+    view = Rows:new{title = "自己选 · " .. screens:downloadTitle(book), back = true, rows = rows, footer = footer(), toolbar = {
+        {key = "range", text = "选一段", callback = function()
+            -- nil: not choosing a range, false: waiting for its first chapter.
+            if from == nil then ranging(false) else ranging(nil) end
+        end},
+        {key = "clear", text = "清空", callback = function()
+            for i in pairs(selected) do if selected[i] then set(i, false) end end
+            ranging(nil)
+            view:setFooter(footer())
+        end}}}
     screens:showWindow(view)
+    if snapshot.current then view:goToIndex(snapshot.current) end
+end
+
+local function currentVolume(book, snapshot)
+    local chapter = book.toc.chapters[snapshot.current or 1]
+    for _, v in ipairs(book.toc.volumes) do if chapter and chapter.volume_key == v.key then return v end end
 end
 
 local function selectRange(screens, book, snapshot, kind, n)
     if snapshot.error then return screens:error(snapshot.error) end
-    local app, volume = screens.app
-    if kind == "volume" then
-        local chapter = book.toc.chapters[snapshot.current or 1]
-        for _, v in ipairs(book.toc.volumes) do if chapter and chapter.volume_key == v.key then volume = v end end
-    end
+    local app, volume = screens.app, kind == "volume" and currentVolume(book, snapshot) or nil
     local ids, e = app.reading:chapterSelection(app:account(), book, snapshot.profile, kind, {n = n, volume_key = volume and volume.key})
     if not ids then return screens:error(e) end
     if #ids == 0 then return screens:notify("没有可选章节") end
@@ -96,14 +129,23 @@ end
 
 function Catalog.downloadMenu(screens, book, snapshot)
     if snapshot.error then return screens:error(snapshot.error) end
-    local function range(kind, n) return function() selectRange(screens, book, snapshot, kind, n) end end
-    return screens:menu("下载范围 · " .. screens:downloadTitle(book), {
-        {text = "本卷", callback = range("volume")},
-        {text = "从当前章起 20 话", callback = range("next_n", 20)},
-        {text = "从当前章起 50 话", callback = range("next_n", 50)},
-        {text = "全部未读", callback = range("unread")},
-        {text = "手动勾选", callback = function() manualSelection(screens, book, snapshot) end},
-    })
+    local total, current, volume = #book.toc.chapters, snapshot.current, currentVolume(book, snapshot)
+    local items = {}
+    local function add(text, first, last, kind, n)
+        if first > last then return end
+        items[#items + 1] = {text = text, value = first == last and "第 " .. first .. " 话" or "第 " .. first .. "～" .. last .. " 话",
+            callback = function() selectRange(screens, book, snapshot, kind, n) end}
+    end
+    local start = current or 1
+    for _, n in ipairs({20, 50}) do
+        if n == 20 or total - start + 1 > 20 then
+            add((current and "从当前话起 " or "前 ") .. math.min(n, total - start + 1) .. " 话", start, math.min(total, start + n - 1), "next_n", n)
+        end
+    end
+    if volume then add("本卷", volume.first_ordinal, volume.last_ordinal, "volume") end
+    add("全部未读", (current or 0) + 1, total, "unread")
+    items[#items + 1] = {text = "自己选", more = true, callback = function() manualSelection(screens, book, snapshot) end}
+    return screens:menu("下载范围 · " .. screens:downloadTitle(book), items)
 end
 
 function Catalog:_chips(width)

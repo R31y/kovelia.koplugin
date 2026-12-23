@@ -6,10 +6,11 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     for i = 1, 20 do assert(app:account():addSearchHistory("web", "历史" .. i, 20)) end
     assert(app:account():addSearchHistory("wenku", "测试", 20))
     h.tap(root.action_buttons.search)
-    local dialog = h.input()
-    assert(dialog:isKeyboardVisible())
-    dialog.button_table:getButtonById("close").callback()
+    -- With a history the page starts with it; the keyboard would cover half of it.
     local view = h.page("搜索")
+    assert(not h.find(function(w) return w._input_widget end) and view.title_widget.text == "输入书名")
+    h.tap(view.title_button)
+    assert(h.input():isKeyboardVisible()); h.input().button_table:getButtonById("close").callback()
     assert(#view.rows == 20 and view:pageCount() >= 2 and view.back and not view.nav)
     h.tap(view.next_button)
     assert(view.page == 2)
@@ -21,7 +22,11 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     for _, text in ipairs(app.search:history("web")) do assert(text ~= entry.item.text) end
     h.tap(view.footer_button)
     assert(#view.rows == 0 and #app.search:history("web") == 0 and #app.search:history("wenku") == 1)
-    print("PASS search: immediate keyboard, paged history, independent delete and scoped clear")
+    assert(not view.footer_button or not view.footer, "nothing to clear")
+    view:close(); h.tap(root.action_buttons.search)
+    assert(h.input():isKeyboardVisible(), "without a history the keyboard opens at once")
+    h.input().button_table:getButtonById("close").callback(); view = h.page("搜索")
+    print("PASS search: history first or immediate keyboard, paged history, independent delete and scoped clear")
 
     h.tap(view.title_button)
     h.submit("测试")
@@ -38,7 +43,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(h.screens.download_request, "hold_release cancelled download")
     h.wait(function() return h.top().title == "下载范围 · 测试网络小说" end, "web download ranges")
     assert(#h.log() == 1 and h.log()[1].path == "/api/novel/hameln/100")
-    h.pick("本卷"); assert(h.top().text:find("已选")); h.confirm(false)
+    h.pick("本卷"); assert(h.top().text:find("将下载")); h.confirm(false)
     h.tap(view.cells[1], "hold"); h.pick("下载")
     assert(h.page("下载范围 · 测试网络小说") and #h.log() == 1); h.top():close()
     print("PASS search: hold and release fetch only on demand and reuse the cached range picker")
@@ -133,7 +138,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         h.pick("下载")
         h.wait(function() return h.top() ~= view end, "updated menu picker")
         assert(#h.log() == 2 and h.log()[2].path == "/api/novel/hameln/" .. id, "menu reused earlier catalog")
-        h.pick("手动勾选")
+        h.pick("自己选")
         assert(#h.top().rows == latest and h.top().rows[latest].title == "话" .. latest, "manual range omitted latest chapter")
         h.top():close()
         print("PASS search: list " .. initial .. ", detail 10, menu sees " .. latest .. " after one refresh")
@@ -155,7 +160,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         h.ctl{op = "status", prefix = path, status = 500}
         h.wait(function() return h.top() ~= view end, "second download response")
         assert(h.top().notice.text == "目录未能更新，当前显示已缓存的 12 话", "older download catalog resurrected")
-        h.pick("手动勾选"); assert(#h.top().rows == 12); h.top():close()
+        h.pick("自己选"); assert(#h.top().rows == 12); h.top():close()
         assert(h.top() == view, "duplicate download picker")
         print("PASS search: overlapping downloads keep the first successful 12 after the second fails")
     end

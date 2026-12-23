@@ -14,6 +14,19 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         assert(not next(app.library.pins) and not next(app.library.suspended) and not next(app.reading.pack_pins),
             "download references leaked")
     end
+    -- One file of a work, by the family of its task.
+    local function file(work, family, action)
+        h.pick(work); h.pick("查看文件")
+        local files = h.page("已下载的文件")
+        for i, row in ipairs(files.rows) do
+            if (row.pub.family_key:match("^(.*)#%d+$") or row.pub.family_key) == family then
+                files:goToIndex(i); h.manager:forceRePaint()
+                h.tap(files._entry_of[i].widget); h.pick(action)
+                return files
+            end
+        end
+        error("missing file " .. family)
+    end
     local function pauseTransfer(ref, spec, prefix, single)
         local work = h.call(function(cb) app.catalog:freshDetail(ref, cb) end)
         h.ctl{op = "clear_log"}
@@ -78,7 +91,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             return settle(self, msg, ...)
         end
         if remove then
-            h.pick("两话"); h.pick("删除任务及下载"); h.confirm(true)
+            h.pick("两话"); h.pick("取消这个下载"); h.confirm(true)
             assert(not store:getJob(task.job_id) and not queue.running)
         else
             h.pick(key); h.pick("暂停"); released()
@@ -133,7 +146,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(view.fill.dimen.h >= K.px(44) and not view.dithered)
     h.tap(view.fill)
     assert(h.top().text:find("第二部") and h.top().text:find("…\n"))
-    assert(h.top().text:find("已选 50 话") and h.top().text:find("预计合并为 1 册")); h.confirm(false)
+    assert(h.top().text:find("将下载 50 话") and not h.top().text:find("个文件")); h.confirm(false)
     h.tap(view.toolbar_buttons.sort); assert(view.rows[2].ordinal == 80)
     h.tap(view.toolbar_buttons.locate); assert(view.page == view._page_of[view.positions[25]] and view.page > 1)
     h.tap(view.toolbar_buttons.volume); h.pick("第二章")
@@ -149,16 +162,24 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     finished(job, "done")
     view = screens:openToc(web, book); h.page("目录")
     assert(view.snapshot.readable == 2 and view.snapshot.contiguous_to == 1 and view.rows[2].downloaded)
-    h.tap(view.toolbar_buttons.download); h.pick("手动勾选")
-    local manual = h.page("手动勾选 · " .. screens:downloadTitle(book))
-    assert(manual.title == "手动勾选 · 测试网络小说")
+    h.tap(view.toolbar_buttons.download); h.pick("自己选")
+    local manual = h.page("自己选 · " .. screens:downloadTitle(book))
+    assert(manual.title == "自己选 · 测试网络小说")
     local group = manual._group
     assert(not manual.footer_button.enabled and manual.footer_button.dimen.h >= K.px(52))
-    h.tap(manual._entry_of[1].widget); h.tap(manual._entry_of[2].widget)
-    assert(manual._group == group and manual.footer_button.enabled and manual.footer_button.text:find("已选 2 话"))
+    h.tap(manual._entry_of[1].widget); assert(not manual.footer_button.enabled and manual.rows[1].check == nil, "already on the device")
+    h.tap(manual._entry_of[2].widget)
+    assert(manual._group == group and manual.footer_button.enabled and manual.footer_button.text:find("已选的 1 话"))
+    -- A range is its first and its last chapter, in either order, without what is there already.
+    h.tap(manual.toolbar_buttons.range); assert(manual.toolbar_buttons.range.text == "请点第一话")
+    h.tap(manual._entry_of[5].widget); assert(manual.toolbar_buttons.range.text == "再点最后一话")
+    h.tap(manual._entry_of[1].widget)
+    assert(manual.toolbar_buttons.range.text == "选一段" and manual.footer_button.text:find("已选的 3 话") and manual.rows[4].check and not manual.rows[3].check)
+    h.tap(manual.toolbar_buttons.clear); assert(not manual.footer_button.enabled and not manual.rows[4].check)
+    h.tap(manual._entry_of[2].widget)
     h.tap(manual.footer_button)
     local plan = h.top().text
-    assert(plan:find("已选 2 话") and plan:find("跳过已下载 1 话") and plan:find("实际下载 1 话") and plan:find("每册最多 128 话"))
+    assert(plan:find("将下载 1 话") and not plan:find("不会重复"))
     h.confirm(true)
     assert(manual.closed)
     local second = store:listJobs()[2]
@@ -174,9 +195,10 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.manager:forceRePaint()
     h.tap(screens.root.nav_buttons[1]); h.tap(h.page("书架").chip_buttons.downloaded)
     h.tap(h.page("书架").filter_buttons.manage); view = h.page("下载管理")
-    assert(view.rows[1].text == "测试网络小说" and view.rows[2].subtitle == "已完成" and #app.download_listeners == listeners + 1)
-    h.pick("首批"); h.pick("删除任务及下载")
-    assert(h.top().text:find("删除 1 个修订")); h.confirm(true)
+    assert(#view.rows == 1 and view.rows[1].text == "测试网络小说" and view.rows[1].subtitle:find("^已下载 3 话 · ") and #app.download_listeners == listeners + 1)
+    local files = file("测试网络小说", job.spec.family_key, "删除")
+    assert(h.top().text:find("将删除 1 个文件")); h.confirm(true); files:close()
+    assert(view.rows[1].subtitle:find("^已下载 1 话"), view.rows[1].subtitle)
     assert(not store:getJob(job.job_id) and #store:listPublications(web.key) == 1)
     h.tap(view.action_buttons.pause); assert(queue.manual_paused)
     local pending = assert(queue:enqueue(book, {kind = "range", title = "排队", chapter_ids = {"4"}}))
@@ -218,7 +240,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     view = screens:openDownloads(); h.wait(function() return h.top() == view end, "download management")
     h.pick("测试文库"); h.pick("删除本书已下载内容")
     local text = h.top().text
-    assert(text:find("受保护修订 1 个") and text:find("删除 1 个修订") and text:find(".sdr", 1, true) and text:find("进度"))
+    assert(text:find("1 个文件会保留") and text:find("将删除 1 个文件") and text:find("阅读进度"))
     h.confirm(true)
     assert(store:getProgress(wenku.key) and store:getPublication(first.pub_id).archived and app.library:exists(first.path))
     assert(DocSettings:findSidecarFile(first.path) and not store:getPublication(nextvol.pub_id) and not app.library:exists(nextvol.path))
@@ -272,8 +294,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         failFirst()
         local toc = screens:openToc(ref, work)
         h.wait(function() return h.top() == toc end, "range catalog")
-        h.tap(toc.toolbar_buttons.download); h.pick("手动勾选")
-        local selection = h.page("手动勾选 · 连载")
+        h.tap(toc.toolbar_buttons.download); h.pick("自己选")
+        local selection = h.page("自己选 · 连载")
         h.tap(selection._entry_of[1].widget); h.tap(selection._entry_of[2].widget)
         h.tap(selection.footer_button); h.confirm(true)
         local a = assert(store:listJobs(ref.key)[1])
@@ -296,12 +318,12 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         finished(b, "done")
         assert(b.spec.family_key ~= a.spec.family_key and #store:listJobs(ref.key) == 2)
         h.plugin:onNetworkDisconnected()
-        h.pick("仅第二话"); h.pick("阅读")
+        file("连载", b.spec.family_key, "阅读")
         local ui = h.reader()
         assert(h.plugin.port():position().chapter_id == "2" and h.plugin.port().publication.family_key == b.spec.family_key .. "#1")
         ui:onClose()
         manager = screens:openDownloads(); h.wait(function() return h.top() == manager end, "delete range")
-        h.pick("仅第二话"); h.pick("删除任务及下载"); h.confirm(true); manager:close()
+        file("连载", b.spec.family_key, "删除"):close(); h.confirm(true); manager:close()
         assert(not store:getJob(b.job_id) and store:getJob(a.job_id) and app.library:exists(owned.path))
         assert(store:getPublication(owned.pub_id).pinned and not store:getPublication(owned.pub_id).archived)
         openFirst(ref, "1")
@@ -357,8 +379,10 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             if fail then h.ctl{op = "status", prefix = "/api/novel/" .. key .. "/chapter/21", status = 500} end
             h.tap(toc.toolbar_buttons.download); h.pick("本卷")
             local estimate = h.top().text
-            assert(estimate:find("已选 " .. n .. " 话") and estimate:find("跳过已下载 " .. (n == 20 and 0 or n - 1) .. " 话")
-                and estimate:find("实际下载 " .. (n == 20 and 20 or 1) .. " 话") and estimate:find("预计合并为 " .. math.ceil(n / limit) .. " 册"), estimate)
+            local parts = math.ceil(n / limit)
+            assert(estimate:find("将下载 " .. (n == 20 and 20 or 1) .. " 话")
+                and (n == 20 or estimate:find("另外 " .. n - 1 .. " 话已经下载", 1, true) ~= nil)
+                and (parts == 1 or estimate:find("会分成 " .. parts .. " 个文件", 1, true) ~= nil), estimate)
             h.confirm(true)
             if h.top().text == "已加入下载队列" then h.manager:close(h.top()) end
             local current
@@ -387,7 +411,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
                 for i = 1, n do assert(summary.downloaded_set[tostring(i)], "lost downloaded chapter " .. i) end
                 assert(#current.spec.chapter_ids == n and store:getJob(first_job).progress.files == math.ceil(n / limit))
                 h.tap(toc.toolbar_buttons.download); h.pick("本卷")
-                assert(h.top().text:find("已全部下载") and not h.top().ok_callback)
+                assert(h.top().text:find("所选章节都已经下载") and not h.top().ok_callback)
                 h.manager:close(h.top())
             end
             toc:close()

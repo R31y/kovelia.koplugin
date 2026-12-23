@@ -99,7 +99,7 @@ function Rows:_row(item, inner, body_lines)
     local value_w = item.value and math.min(K.px(170), math.floor(inner * 0.4)) or 0
     local box = item.check ~= nil and K.checkbox(item.check) or nil
     local box_w = box and box:getSize().w + K.px(14) or 0
-    local text_w = inner - value_w - box_w - (item.callback and item.check == nil and K.px(22) or 0)
+    local text_w = inner - value_w - box_w - (item.callback and item.check == nil and not item.plain and K.px(22) or 0)
     local lines = VerticalGroup:new{align="left",
         K.text(item.text, {size=item.size or 17, bold=item.bold, width=text_w,
             color=item.callback == nil and not item.bold and K.MUTED or K.BLACK})}
@@ -107,7 +107,7 @@ function Rows:_row(item, inner, body_lines)
         lines[#lines+1] = K.text(item.subtitle, {size=12, color=K.MUTED, width=text_w})
     end
     local h = math.max(K.px(item.subtitle and 54 or 46), lines:getSize().h + K.px(12))
-    local trailing = (item.value or "") .. (item.callback and item.check == nil and "  ›" or "")
+    local trailing = (item.value or "") .. (item.callback and item.check == nil and not item.plain and "  ›" or "")
     if box then lines = HorizontalGroup:new{align="center", box, K.hspace(K.px(14)), lines} end
     local row = OverlapGroup:new{dimen=Geom:new{w=inner, h=h}, allow_mirroring=false,
         LeftContainer:new{dimen=Geom:new{w=inner, h=h}, lines},

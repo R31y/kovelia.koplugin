@@ -317,7 +317,7 @@ do
     for _, label in ipairs({"第 12345 / 54321 话", "第 12345/54321 话", "12345/54321 话", "12345/54321"}) do
         fit(Browse.shelf(book, "downloaded"), label, "受保护归档 1")
     end
-    fit(Browse.shelf(book, "downloaded"), "12345/54321", "归档 1")
+    fit(Browse.shelf(book, "downloaded"), "12345/54321", "保留 1")
     local volume = {key="volume", kind="wenku", volume_index=12345, volumes_count=54321, storage="受保护归档 1", archived_count=1}
     local grid = Grid:new{card=Browse.shelf, tab="downloaded", books={book, volume}}
     for _, tap in ipairs(grid.cells) do

@@ -35,7 +35,7 @@ local function downloads(app, done)
         if not seen[key] and (pub.archived or pub.pinned) then
             seen[key] = true
             local counts, ref = summary.by_book[key], Identity.fromKey(key)
-            local storage = counts.archived_count > 0 and ("受保护归档 " .. counts.archived_count)
+            local storage = counts.archived_count > 0 and ("保留 " .. counts.archived_count .. " 个文件")
                 or Downloads.size(counts.downloaded_bytes)
             books[#books+1] = {kind = ref.kind, ref = ref, provider_id = ref.provider_id, novel_id = ref.novel_id,
                 title = pub.work_title, storage = storage, archived_count = counts.archived_count > 0 and counts.archived_count or nil,
@@ -161,7 +161,14 @@ function Shelf.open(screens, tab)
         segments = chips, filters = filters, on_hold = hold, notice = screens:offlineNotice(),
         search_kind = tab == "favorites" and kind or "web", empty_title = login and "登录 Novelia 后查看收藏" or "正在加载…",
         empty_action = login and {text = "登录", callback = function() screens:loginDialog() end} or nil,
-        empty_text = login and "" or "正在加载…"}
+        empty_text = ""}
+    if tab == "downloaded" then
+        local jobs, waiting = app.download:viewJobs() or {}, 0
+        for _, job in ipairs(jobs) do if job.state ~= "done" then waiting = waiting + 1 end end
+        view.no_match = waiting > 0 and {text = "有 " .. waiting .. " 个下载还没有完成。",
+            action = {text = "查看下载", callback = function() screens:openDownloads() end}}
+            or {text = "在作品详情里点「下载」，断网时也能读。"}
+    end
     if tab == "reading" then
         -- A synchronous local or cached answer can populate the very first layout.
         reading(screens, view, mode)

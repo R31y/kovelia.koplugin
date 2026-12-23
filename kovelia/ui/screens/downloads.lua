@@ -33,8 +33,8 @@ function Downloads:onNetworkDisconnected() UIManager:nextTick(self.changed) end
 
 function Downloads.size(n)
     if n < 1024 then return n .. " B" end
-    if n < 1048576 then return string.format("%.1f KiB", n / 1024) end
-    return string.format("%.1f MiB", n / 1048576)
+    if n < 1048576 then return string.format("%.0f KB", n / 1024) end
+    return string.format("%.1f MB", n / 1048576)
 end
 
 local states = {queued = "等待", running = "下载中", retry_wait = "等待重试", paused = "已暂停",
@@ -58,13 +58,14 @@ function Downloads.remove(screens, key, title, reload, scope, job)
     local app, store = screens.app, screens.app:account()
     local preview, err = app.library:removalPreview(store, key, scope)
     if not preview then return screens:error(err) end
-    local bytes, revisions = 0, {}
-    for i, pub in ipairs(preview.delete) do
-        bytes = bytes + pub.bytes
-        revisions[i] = pub.revision:sub(1, 10) .. " · " .. Downloads.size(pub.bytes)
+    local bytes = 0
+    for _, pub in ipairs(preview.delete) do bytes = bytes + pub.bytes end
+    local text = string.format("删除《%s》的下载？\n将删除 %d 个文件（%s）。", title, #preview.delete, Downloads.size(bytes))
+    if job and #preview.delete == 0 then text = "取消《" .. title .. "》的这个下载？" end
+    if preview.protected_count > 0 then
+        text = text .. "\n有书签、标注或正在读的 " .. preview.protected_count .. " 个文件会保留。"
     end
-    local text = string.format("删除《%s》%s？\n删除 %d 个修订（%s）。\n受保护修订 %d 个（正在阅读或有标注、书签），将归档保留。\n本机阅读进度与受保护的 .sdr 标注将保留。",
-        title, job and "的任务及其下载" or "的下载", #revisions, Downloads.size(bytes), preview.protected_count)
+    text = text .. "\n阅读进度不受影响。"
     local function commit()
         local result, e
         if job then
@@ -73,15 +74,7 @@ function Downloads.remove(screens, key, title, reload, scope, job)
         if not result then screens:error(e) end
         reload()
     end
-    if #revisions > 5 then
-        local rows, view = {}
-        for i, label in ipairs(revisions) do rows[i] = {text = label} end
-        view = Rows:new{title = "将删除的修订", back = true, rows = rows, footer = {text = "核对删除信息", callback = function()
-            screens:confirm(text, function() view:close(); commit() end, {ok_text = "删除"})
-        end}}
-        return screens:showWindow(view)
-    end
-    screens:confirm(text .. "\n" .. table.concat(revisions, "\n"), commit, {ok_text = "删除"})
+    screens:confirm(text, commit, {ok_text = "删除"})
 end
 
 -- Pinned files select the families. A partial range must refresh its original selection,
@@ -170,6 +163,69 @@ local function groupData(app)
     return groups, usage
 end
 
+local function active(job) return job.display_state ~= "done" end
+local function summary(g)
+    local chapters, files, total, kept = {}, 0, 0, 0
+    for _, pub in ipairs(g.pubs) do
+        if pub.archived then kept = kept + 1
+        else
+            files = files + 1
+            for _, c in ipairs(pub.chapters) do
+                if not chapters[c.chapter_id] then chapters[c.chapter_id], total = true, total + 1 end
+            end
+        end
+    end
+    local parts = {}
+    if files > 0 then parts[1] = "已下载 " .. (total > 0 and total .. " 话" or files .. " 卷") end
+    if kept > 0 then parts[#parts + 1] = "保留 " .. kept .. " 个有标注的文件" end
+    local b = g.usage
+    if b and #g.pubs > 0 then parts[#parts + 1] = Downloads.size(b.downloaded_bytes + b.archived_bytes) end
+    return #parts > 0 and table.concat(parts, " · ") or "还没有下载好的内容"
+end
+
+-- The files of one work. A finished task is the record of its file: both go together.
+local function openFiles(screens, key)
+    local app, queue, view = screens.app, screens.app.download, nil
+    local function reload()
+        if view.closed then return end
+        local groups, e = groupData(app)
+        if not groups then return screens:error(e) end
+        local group
+        for _, g in ipairs(groups) do if g.key == key then group = g end end
+        local rows = {}
+        for _, pub in ipairs(group and group.pubs or {}) do
+            local family = pub.family_key:match("^(.*)#%d+$") or pub.family_key
+            local task
+            for _, job in ipairs(group.jobs) do
+                local scope = queue.scopeOf(job)
+                if scope.profile_key == pub.profile_key and (scope.volume_id or scope.family_key) == family then task = job end
+            end
+            local label = pub.archived and "有标注，保留" or "已下载"
+            if not app.library:exists(pub.path) then label = "文件不可用" end
+            rows[#rows + 1] = {text = Meta.publicationTitle(pub), pub = pub, subtitle = label .. " · " .. Downloads.size(pub.bytes),
+                callback = function()
+                    local function read() screens:readDownloaded(Identity.fromKey(key), {pub_id = pub.pub_id}) end
+                    if pub.archived then return read() end
+                    local scope = {kind = pub.kind, profile_key = pub.profile_key, volume_id = pub.kind == "wenku" and pub.family_key or nil,
+                        family_key = pub.family_key:match("^(.*)#%d+$")}
+                    if task then scope = queue.scopeOf(task) end
+                    screens:menu(Meta.publicationTitle(pub), {{text = "阅读", callback = read}, {text = "删除", callback = function()
+                        Downloads.remove(screens, key, Meta.publicationTitle(pub), reload, scope, task)
+                    end}})
+                end}
+        end
+        view.rows = rows
+        view:setCaption(group and group.title or nil)
+        view:refreshBody()
+    end
+    view = Rows:new{title = "已下载的文件", back = true, no_progress_strip = true, empty_text = "没有文件", reload = reload}
+    local unsubscribe = app:onDownloadChange(function(job) if job and job.book_key == key and not active(job) then reload() end end)
+    view.on_close = unsubscribe
+    screens:showWindow(view)
+    reload()
+    return view
+end
+
 function Downloads.open(screens)
     local app, queue, view = screens.app, screens.app.download
     local function actions(group, job)
@@ -193,48 +249,45 @@ function Downloads.open(screens)
         add("暂停", pause, function(j) return queue:setJobPaused(j, true) end)
         add("继续", resume, function(j) return queue:setJobPaused(j, false) end)
         add("重试", retry, function(j) return queue:retry(nil, j) end)
-        if job and job.state == "done" then
-            choices[#choices + 1] = {text = "阅读", callback = function()
-                screens:readDownloaded(Identity.fromKey(group.key), queue.scopeOf(job))
-            end}
+        if not job then
+            choices[#choices + 1] = {text = "作品详情", callback = function() screens:openDetail(Identity.fromKey(group.key)) end}
+            if #group.pubs > 0 then
+                choices[#choices + 1] = {text = "查看文件", value = #group.pubs .. " 个", more = true, callback = function()
+                    local files = openFiles(screens, group.key)
+                    local close = files.on_close
+                    files.on_close = function() close(); view.reload() end
+                end}
+            end
         end
-        choices[#choices + 1] = {text = job and "删除任务及下载" or "删除本书已下载内容", callback = function()
+        choices[#choices + 1] = {text = job and "取消这个下载" or "删除本书已下载内容", callback = function()
             Downloads.remove(screens, group.key, group.title, view.reload, job and queue.scopeOf(job), job)
         end}
-        screens:menu(group.title, choices)
+        screens:menu(job and job.spec.title or group.title, choices, not job and summary(group) or status(job, app.clock()))
     end
     local function reload()
         if view.closed then return end
         local groups, usage = groupData(app)
         if not groups then return screens:error(usage) end
         local rows, waiting = {}, false
-        for _, g in ipairs(groups) do
-            local b = g.usage
-            local total = b and b.downloaded_bytes + b.archived_bytes or 0
-            local archive = b and b.archived_count > 0 and (" · 受保护归档 " .. b.archived_count) or ""
-            rows[#rows + 1] = {text = g.title, bold = true, subtitle = Downloads.size(total) .. archive,
-                callback = function() actions(g) end}
+        local function add(g)
+            rows[#rows + 1] = {key = g.key, text = g.title, bold = true, subtitle = summary(g), callback = function() actions(g) end}
             for _, job in ipairs(g.jobs) do
-                waiting = waiting or job.display_state == "retry_wait"
-                rows[#rows + 1] = {text = job.spec.title or job.spec.volume_id and Volume.labelOf(nil, job.spec.volume_id) or "下载任务", job = job,
-                    subtitle = status(job, app.clock()), callback = function() actions(g, job) end}
-            end
-            for _, pub in ipairs(g.pubs) do
-                local label = pub.archived and "受保护归档" or "已下载"
-                if not app.library:exists(pub.path) then label = label .. " · 文件不可用" end
-                rows[#rows + 1] = {text = Meta.publicationTitle(pub), size = 14, subtitle = label .. " · " .. Downloads.size(pub.bytes),
-                    callback = function()
-                        local function read() screens:readDownloaded(Identity.fromKey(g.key), {pub_id = pub.pub_id}) end
-                        if pub.archived then return read() end
-                        local scope = {kind = pub.kind, profile_key = pub.profile_key, volume_id = pub.kind == "wenku" and pub.family_key or nil,
-                            family_key = pub.family_key:match("^(.*)#%d+$")}
-                        screens:menu(Meta.publicationTitle(pub), {{text = "阅读", callback = read},
-                            {text = "删除", callback = function() Downloads.remove(screens, g.key, Meta.publicationTitle(pub), reload, scope) end}})
-                    end}
+                if active(job) then
+                    waiting = waiting or job.display_state == "retry_wait"
+                    rows[#rows + 1] = {text = job.spec.title or job.spec.volume_id and Volume.labelOf(nil, job.spec.volume_id) or "下载任务", job = job,
+                        indent = true, subtitle = status(job, app.clock()), callback = function() actions(g, job) end}
+                end
             end
         end
+        local rest = {}
+        for _, g in ipairs(groups) do
+            local busy = false
+            for _, job in ipairs(g.jobs) do busy = busy or active(job) end
+            if busy then add(g) elseif #g.pubs > 0 then rest[#rest + 1] = g end
+        end
+        for _, g in ipairs(rest) do add(g) end
         view.rows = rows
-        view:setCaption("已下载 " .. Downloads.size(usage.downloaded_bytes) .. " · 归档 " .. Downloads.size(usage.archived_bytes))
+        view:setCaption(#rows > 0 and "共 " .. Downloads.size(usage.downloaded_bytes + usage.archived_bytes) or nil)
         view:setActionText("pause", (queue.manual_paused or queue.halted) and "继续全部" or "暂停全部")
         view:refreshBody()
         UIManager:unschedule(view.tick)

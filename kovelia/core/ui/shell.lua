@@ -139,7 +139,9 @@ function Shell:_header(width)
         table.insert(focus, 1, back)
     end
     local title_width = inner - actions:getSize().w - (back and back:getSize().w or 0)
-    self.title_widget = K.text(self.title or Config.display_name, {size=self.edit_title and self.filters and 19 or T.FONT.title, bold=true, title=true, width=title_width})
+    local field = self.edit_title and (self.filters or self.edit_hint)
+    self.title_widget = K.text(self.edit_hint or self.title or Config.display_name, {size=field and 19 or T.FONT.title,
+        bold=not self.edit_hint, title=not self.edit_hint, color=self.edit_hint and K.MUTED or nil, width=title_width})
     local titles = VerticalGroup:new{align="left", self.title_widget}
     self.caption_widget = nil
     if self.caption and self.caption ~= "" then
@@ -151,7 +153,7 @@ function Shell:_header(width)
     if back then left[#left+1] = back end
     if self.edit_title then
         local content = LeftContainer:new{dimen=Geom:new{w=title_width, h=hit}, titles}
-        if self.filters then
+        if field then
             content = VerticalGroup:new{align="left", content, K.rule(title_width, {color=K.BLACK})}
         end
         self.title_button = K.tap(content,
@@ -175,7 +177,7 @@ function Shell:_header(width)
     local height = math.max(K.px(56), titles:getSize().h + K.px(10))
     if #focus > 0 then self.layout[#self.layout+1] = focus end
     return FrameContainer:new{padding=0, padding_left=margin, padding_right=margin, margin=0, bordersize=0,
-        padding_top=self.edit_title and self.filters and K.px(11) or 0,
+        padding_top=field and K.px(11) or 0,
         OverlapGroup:new{dimen=Geom:new{w=inner, h=height}, allow_mirroring=false,
             LeftContainer:new{dimen=Geom:new{w=inner, h=height}, left},
             RightContainer:new{dimen=Geom:new{w=inner, h=height}, actions}}}

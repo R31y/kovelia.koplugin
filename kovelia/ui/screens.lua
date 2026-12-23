@@ -2,7 +2,7 @@
 local UIManager = require("ui/uimanager")
 local K = require("kovelia.core.ui.kit")
 local Grid = require("kovelia.core.ui.grid")
-local Rows = require("kovelia.core.ui.rows")
+local Sheet = require("kovelia.core.ui.sheet")
 local Browse = require("kovelia.domain.browse")
 local Messages = require("kovelia.core.ui.messages")
 local Identity = require("kovelia.domain.identity")
@@ -31,6 +31,7 @@ function Screens.new(app, opts)
     end)
     app:onDownloadChange(function(job)
         if not self:hasOpenWindows() then return end
+        if self.root and self.root.tab == "downloaded" and self.root.reload and (not job or job.state == "done" or job.state == "partial") then self.root.reload() end
         local strip = self:progressStrip(job)
         for view in pairs(self.windows) do
             if view.setProgressStrip and not view.closed and not view.no_progress_strip then view:setProgressStrip(strip) end
@@ -204,23 +205,29 @@ function Screens:notify(text)
     return self:showWindow(require("ui/widget/notification"):new{text = text, toast = true, timeout = 3})
 end
 
-function Screens:menu(title, items)
+-- items: Rows items; `more` marks one that leads to further choices.
+function Screens:menu(title, items, caption)
     local view
     for _, item in ipairs(items) do
         local callback = item.callback
+        item.plain = not item.more
         if callback then item.callback = function() view:close(); callback() end end
     end
-    view = Rows:new{title = title, rows = items, back = true}
+    view = Sheet:new{title = title, rows = items, caption = caption}
     return self:showWindow(view)
 end
 
 function Screens:choose(title, choices, current, on_pick)
-    local items = {}
-    for _, choice in ipairs(choices) do
-        items[#items+1] = {text = choice.text, check = choice.value == current,
-            callback = function() if choice.value ~= current then on_pick(choice.value) end end}
+    local items, chosen = {}, nil
+    for i, choice in ipairs(choices) do
+        local on = choice.value == current
+        if on then chosen = i end
+        items[i] = {text = choice.text, bold = on, value = on and "✓" or nil,
+            callback = function() if not on then on_pick(choice.value) end end}
     end
-    return self:menu(title, items)
+    local view = self:menu(title, items)
+    if chosen then view:goToIndex(chosen) end
+    return view
 end
 
 function Screens:confirm(text, on_yes, opts)
@@ -296,7 +303,6 @@ function Screens:load(view, request, render, opts)
         if value and value.toc and meta.stale and not self.app:isOffline() then notice = cachedTocNotice(value) end
         if value and value.offline_fallback then notice = {text = "离线 · 仅显示已下载内容"} end
         if failure and not notice then notice = {text = Messages.text(failure)} end
-        if opts.hint then notice = {text = opts.hint .. (notice and " · " .. notice.text or "")} end
         if not value then
             if opts.append and view.__kovelia_grid then view:releaseTail() else view.advance_pending = nil end
             notice = notice or {text = Messages.text(err)}
@@ -409,7 +415,7 @@ function Screens:bookList(view, request, options)
             advance = false
         end
         self:load(view, function(done, opts) request(page, done, opts) end, render,
-            {append = page > last, local_only = options.local_only, max_age = options.max_age, refresh = refresh, hint = options.hint,
+            {append = page > last, local_only = options.local_only, max_age = options.max_age, refresh = refresh,
                 retry = function() view.advance_pending = advance; fetch(page, advance, true) end})
     end
     view.reload = function() fetch(0, false, true) end
@@ -474,7 +480,8 @@ function Screens:bookMenu(book, remove)
     local download = self:cardDownload(book)
     if download then items[#items+1] = {text = "下载", callback = download} end
     if remove then items[#items+1] = {text = "移出", callback = remove} end
-    return self:menu(Meta.workTitle(book), items)
+    local card = book.progress and Browse.shelf(book, "reading") or Browse.catalog(book)
+    return self:menu(Meta.workTitle(book), items, book.progress and card.left or card.right or card.caption)
 end
 
 -- Shelf rendering needs only the logical target. Check the file on activation.
@@ -677,7 +684,7 @@ function Screens:open()
     if not store then return self:error(err) end
     local recent, e = store:listRecentProgress(1)
     if not recent then return self:error(e) end
-    if #recent == 0 then return self:openDiscover("web", "还没有阅读记录") end
+    if #recent == 0 then return self:openDiscover("web") end
     return self:openShelf("reading")
 end
 
@@ -691,8 +698,8 @@ function Screens:openShelf(tab)
     if view and view.tab == "reading" then view.list_state = nil end
     return page(view, function(screens) return screens:openShelf(view.tab) end)
 end
-function Screens:openDiscover(tab, hint)
-    local view = require("kovelia.ui.screens.discover").open(self, tab, hint)
+function Screens:openDiscover(tab)
+    local view = require("kovelia.ui.screens.discover").open(self, tab)
     return page(view, function(screens) return screens:openDiscover(view.tab) end)
 end
 function Screens:openSearch(kind) return require("kovelia.ui.screens.search").open(self, kind) end

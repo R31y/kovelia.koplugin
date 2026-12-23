@@ -41,7 +41,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         local failed = open()
         assert(failed.total == 10 and failed.preview[1] and failed.notice.text == "目录未能更新，当前显示已缓存的 10 话",
             "refresh lost readable cache")
-        h.tap(failed.buttons.download); h.pick("手动勾选")
+        h.tap(failed.buttons.download); h.pick("自己选")
         assert(#h.top().rows == 10, "fallback range")
         h.top():close(); failed:close()
         assert(#h.log() == 1 and app:account():getSeen(ref.key) == 12, "failed refresh changed baseline")
@@ -54,7 +54,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             assert(#toc.book.toc.chapters == count); toc:close()
             if count > 0 then
                 h.tap(detail.buttons.download); h.pick("本卷")
-                assert(h.top().text:find("已选 " .. count .. " 话"), "deleted chapters in range"); h.confirm(false)
+                assert(h.top().text:find("将下载 " .. count .. " 话"), "deleted chapters in range"); h.confirm(false)
             end
             detail:close()
             item = list({cache_only = true})
@@ -83,7 +83,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         assert(#app.catalog:cachedDetail(ref).toc.chapters == 12 and store:getSeen(ref.key) == 12, "overlapping seen count")
         assert(require("kovelia.domain.toc").ordinalOf(store:getTocState(ref.key), "12") == 12, "overlapping volume state")
         h.tap(detail.buttons.download); h.pick("全部未读")
-        assert(h.top().text:find("已选 2 话"), "overlapping unread range"); h.confirm(false); detail:close()
+        assert(h.top().text:find("将下载 2 话"), "overlapping unread range"); h.confirm(false); detail:close()
         print("PASS catalog: overlapping 12 then 500 keeps detail, grouping and seen at 12, two unread")
         h.ctl{op = "clear_log"}
         h.ctl{op = "delay", prefix = "/api/novel", seconds = 0.4}

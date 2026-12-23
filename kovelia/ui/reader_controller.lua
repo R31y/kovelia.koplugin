@@ -405,7 +405,7 @@ function Controller:chooseLanguage()
     for i, choices in ipairs({self:languageItems()}) do
         rows[#rows + 1] = {section = true, text = i == 1 and "切换语言" or "切换译源"}
         for _, item in ipairs(choices) do
-            rows[#rows + 1] = {text = item.text, check = item.checked_func(), callback = item.callback}
+            rows[#rows + 1] = {text = item.text, bold = item.checked_func(), value = item.checked_func() and "✓" or nil, callback = item.callback}
         end
     end
     self.open_screens():menu("语言与译源", rows)

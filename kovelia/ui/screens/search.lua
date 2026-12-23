@@ -38,7 +38,8 @@ function Search.open(screens, kind, query, tags)
             end}
         end
         view.rows = rows
-        view:refreshBody()
+        view.footer = #rows > 0 and {text = "清空搜索历史", secondary = true, callback = view.clear_history} or nil
+        view:refresh()
     end
     local function clear()
         local ok, e = app.search:clearHistory(kind)
@@ -83,7 +84,7 @@ function Search.open(screens, kind, query, tags)
                 chips[i] = {key = scope.value, text = scope.text, active = scope.value == kind, callback = function() switch(scope.value) end}
             end
             options.chip_rows = {chips}
-            options.empty_text, options.footer = "暂无搜索历史", {text = "清空历史", secondary = true, callback = clear}
+            options.empty_text, options.edit_hint, options.clear_history = "还没有搜索过", "输入书名", clear
             view = screens:showWindow(Rows:new(options))
             history()
         else
@@ -99,7 +100,7 @@ function Search.open(screens, kind, query, tags)
             else
                 options.filters, options.cover_grid = filters, kind == "wenku"
                 options.chip_rows, options.single_chip_line = tags and {chips} or nil, true
-                options.empty_text, options.empty_title = "正在搜索…", "正在搜索…"
+                options.empty_text, options.empty_title = "", "正在搜索…"
                 view = screens:showWindow(screens:bookView(options))
             end
             view.query = query
@@ -110,12 +111,13 @@ function Search.open(screens, kind, query, tags)
                 or not tags and {text = "可以换个说法再试。", action = {text = "改搜" .. (kind == "web" and "文库" or "网络小说"),
                     callback = function() switch(kind == "web" and "wenku" or "web") end}}
                 or {text = "可以在上方去掉一个标签。"}
-            Discover.results(screens, view, kind, params, query, nil, nil, tags)
+            Discover.results(screens, view, kind, params, query, nil, tags)
         end
         if old and old ~= view then old:close() end
     end
     show()
-    if not again then edit() end
+    -- The keyboard would cover the history, which is the faster way when there is one.
+    if not again and #view.rows == 0 then edit() end
     return view
 end
 

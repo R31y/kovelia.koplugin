@@ -90,7 +90,7 @@ local function ranks(screens, state)
     return filters, copy(rank), source.single_page
 end
 
-function Discover.results(screens, view, kind, params, query, hint, single_page, tags)
+function Discover.results(screens, view, kind, params, query, single_page, tags)
     local app = screens.app
     local function prepare(books, first)
         for i = first, #books do
@@ -109,11 +109,11 @@ function Discover.results(screens, view, kind, params, query, hint, single_page,
         elseif kind == "web" then app.catalog:webList(p, done, opts)
         elseif kind == "wenku" then app.catalog:wenkuList(p, done, opts)
         else app.catalog:rank(p, done, opts) end
-    end, {single_page = single_page, hint = hint, empty = query and "无匹配结果" or "暂无作品",
+    end, {single_page = single_page, empty = query and "无匹配结果" or "暂无作品",
         prepare = prepare, keep = true})
 end
 
-function Discover.open(screens, tab, hint)
+function Discover.open(screens, tab)
     local state = screens:rootState("discover")
     tab = tab or state.tab or "web"
     state.tab = tab
@@ -134,9 +134,9 @@ function Discover.open(screens, tab, hint)
     view = screens:bookView{title = "发现", tab = tab, cover_grid = tab == "wenku",
         nav = screens:nav("discover"), actions = screens:rootActions(function() view.reload() end),
         search_kind = tab == "wenku" and "wenku" or "web", segments = chips, filters = filters,
-        notice = hint and {text = hint} or screens:offlineNotice(), empty_title = "正在加载…", empty_text = "正在加载…"}
+        notice = screens:offlineNotice(), empty_title = "正在加载…", empty_text = ""}
     screens:showRoot(view)
-    return Discover.results(screens, view, tab, params, nil, hint, single_page)
+    return Discover.results(screens, view, tab, params, nil, single_page)
 end
 
 return Discover

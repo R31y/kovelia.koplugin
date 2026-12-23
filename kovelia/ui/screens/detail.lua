@@ -302,15 +302,14 @@ function Detail:more()
         local b = usage.by_book[ref.key]
         local bytes = b and b.downloaded_bytes + b.archived_bytes + b.prefetch_bytes or 0
         local readable = self.snapshot and self.snapshot.readable or self.download_count
-        screens:menu("缓存信息", {{text = string.format("出版物 %d · 归档 %d · 共 %s", b and b.file_count or 0,
-            b and b.archived_count or 0, Downloads.size(bytes))}, {text = "离线可读 " .. readable .. " " .. self.unit},
+        screens:menu("缓存信息", {{text = string.format("文件 %d 个 · 共 %s", b and b.file_count or 0, Downloads.size(bytes))}, {text = "离线可读 " .. readable .. " " .. self.unit},
             {text = "删除本书已下载内容", callback = function()
                 Downloads.remove(screens, ref.key, Meta.workTitle(book), function() self:downloadsChanged() end)
             end}})
     end
     local translated = coverage(book.detail.counts)
     screens:menu("更多", {{text = "作品简介", callback = function() self:showIntro() end},
-        {text = "语言与译源", subtitle = translated ~= "" and "网站译文：" .. translated or nil, callback = language},
+        {text = "语言与译源", subtitle = translated ~= "" and "网站译文：" .. translated or nil, more = true, callback = language},
         {text = "更新已下载内容", callback = function() Downloads.update(screens, book) end},
         {text = "缓存信息", callback = cache}})
 end

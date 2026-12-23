@@ -44,7 +44,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
 
     h.ctl{op = "clear_log"}
     h.tap(chip(view, "戦国"))
-    local list = h.page("标签：戦国")
+    local list = h.page("标签：战国")
     assert(#list.books == 2 and list.filter_buttons.sort.label.text:find("最近更新", 1, true) and not list.filter_buttons.scope)
     assert(list.chip_buttons["異世界転生"] and not list.chip_buttons["長い タグ"])
     local function asked()
@@ -54,7 +54,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     end
     assert(asked():find("query=%E6%88%A6%E5%9B%BD%24", 1, true), asked())
     h.tap(list.chip_buttons["異世界転生"])
-    list = h.page("标签：戦国、异世界转生")
+    list = h.page("标签：战国、异世界转生")
     assert(#list.books == 1 and list.books[1].ref.key == a.key)
     h.tap(list.chip_buttons["戦国"]); list = h.page("标签：异世界转生"); assert(#list.books == 2)
     h.tap(list.chip_buttons["異世界転生"]); assert(list.title == "标签：异世界转生" and not list.loading, "the last tag stays")
@@ -76,12 +76,47 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     print("PASS no match: names the filters, clears them, offers the other scope")
 
     -- Reading something found by tag returns to that list.
-    view = detail(a); h.tap(chip(view, "戦国")); list = h.page("标签：戦国")
+    view = detail(a); h.tap(chip(view, "戦国")); list = h.page("标签：战国")
     h.tap(list.cells[1]); h.tap(h.page("作品详情").primary)
     h.reader():onHome()
     h.wait(function() return h.top().title == "作品详情" and not h.top().loading end, "back on detail")
-    h.top():close(); list = h.page("标签：戦国")
+    h.top():close(); list = h.page("标签：战国")
     assert(#list.books == 2 and list.chip_buttons["異世界転生"])
     assert(K.px(44) <= list.chip_buttons["異世界転生"].dimen.h)
     print("PASS return: the tag list and its tags come back after reading")
+
+    -- Menus are sheets: as tall as their content, over a page that stays as it was.
+    list:close(); h.top():close()
+    local shelf = screens:openShelf("reading"); h.page("书架")
+    local Geom, Event = require("ui/geometry"), require("ui/event")
+    local function gesture(ges, y, extra)
+        local ev = {ges = ges, time = require("ui/time").now(), pos = Geom:new{x = 60, y = y, w = 0, h = 0}}
+        for k, v in pairs(extra or {}) do ev[k] = v end
+        h.manager:sendEvent(Event:new("Gesture", ev)); h.manager:forceRePaint()
+    end
+    local widget = shelf[1]
+    h.tap(shelf.lead_widget, "hold")
+    local sheet = h.top()
+    assert(sheet.name == "kovelia_sheet" and sheet.title == "甲" and sheet.caption:find("第 12 / 30 话", 1, true), sheet.caption)
+    assert(sheet.area.y > shelf.height * 0.4 and sheet.area.y + sheet.area.h == shelf.height and not sheet.pager_jump)
+    gesture("tap", sheet.area.y + 5); assert(h.top() == sheet, "a tap on the title does nothing")
+    gesture("tap", sheet.area.y - 5); assert(h.top() == shelf and shelf[1] == widget and sheet.closed)
+    h.tap(shelf.lead_widget, "hold"); gesture("swipe", h.top().area.y + 80, {direction = "south"}); assert(h.top() == shelf)
+    h.tap(shelf.lead_widget, "hold"); h.tap(h.top().close_button); assert(h.top() == shelf)
+    -- What a range means is written next to it.
+    h.tap(shelf.lead_widget, "hold"); h.pick("下载"); h.wait(function() return h.top() ~= shelf end, "ranges")
+    local ranges = {}
+    for _, row in ipairs(h.top().rows) do ranges[#ranges + 1] = row.text .. "=" .. tostring(row.value) end
+    ranges = table.concat(ranges, ",")
+    assert(ranges == "从当前话起 19 话=第 12～30 话,本卷=第 1～30 话,全部未读=第 13～30 话,自己选=nil", ranges)
+    h.top():close()
+    -- A long choice list has pages and starts at the current one.
+    local rank = screens:openDiscover("rank"); h.page("发现")
+    h.choose(rank, "genre", "其他：散文"); rank = h.page("发现")
+    h.tap(rank.filter_buttons.genre); sheet = h.top()
+    assert(#sheet.rows == 19 and #sheet.pages > 1 and sheet.page == sheet._page_of[18] and sheet.rows[18].value == "✓" and sheet.area.h < rank.height * 0.8)
+    for _, entry in ipairs(sheet.pages[sheet.page]) do assert(entry.widget.dimen.h >= K.px(44)) end
+    h.tap(sheet.prev_button); assert(sheet.page < sheet._page_of[18] and h.top() == sheet)
+    sheet:close(); assert(h.top() == rank)
+    print("PASS sheets: sized to content, closed beside, by swipe and button, ranges named, long choices paged")
 end)

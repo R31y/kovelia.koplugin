@@ -71,7 +71,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(h.page("作品详情").primary)
     local reader = h.reader()
     memoryOnly(reader, "返回详情,目录,上一话,下一话,切换语言,切换译源,作品评论")
-    for _, pair in ipairs({{"返回详情", "作品详情"}, {"作品评论", "作品评论"}, {"目录", "目录"}}) do
+    for _, pair in ipairs({{"返回详情", "作品详情"}, {"作品评论", "评论"}, {"目录", "目录"}}) do
         choose(reader, pair[1]); h.page(pair[2]):close()
     end
     idle(reader); dispatch("toc")
@@ -110,16 +110,16 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
                 assert(not h.plugin.port().context)
                 choose(opened, "返回详情"); local detail = h.page("作品详情")
                 assert(detail.total == 10 and store:getSeen(ref.key) == 10, "cold cached detail baseline")
-                h.tap(detail.buttons.download); h.pick("手动勾选"); assert(#h.top().rows == 10); h.top():close()
+                h.tap(detail.buttons.download); h.pick("自己选"); assert(#h.top().rows == 10); h.top():close()
                 h.tap(detail.buttons.toc); assert(h.page("目录").positions[10]); h.top():close(); detail:close()
             end
             choose(opened, "目录"); local page = h.page("目录")
             assert(page.positions[10] and not page.positions[11] and not page.snapshot.error, "offline TOC via " .. path)
             h.tap(page.toolbar_buttons.download); h.pick("本卷")
-            assert(h.top().text:find("已选 10 话")); h.confirm(false)
+            assert(h.top().text:find("将下载 9 话")); h.confirm(false)
             if path == "lead" then
-                h.tap(page.toolbar_buttons.download); h.pick("手动勾选")
-                local manual = h.page("手动勾选 · 离线续读")
+                h.tap(page.toolbar_buttons.download); h.pick("自己选")
+                local manual = h.page("自己选 · 离线续读")
                 h.tap(manual._entry_of[1].widget); h.tap(manual.footer_button); h.confirm(true)
                 local queued
                 for _, row in ipairs(store:listJobs(ref.key)) do if row.job_id ~= job.job_id then queued = row end end

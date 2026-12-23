@@ -69,7 +69,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     sources:close()
     print("PASS translator settings: toggle Baidu, guard last selection, reset defaults, promote GPT and demote prefetch")
     h.pick("阅读语言"); h.pick("中文 + 日文对照")
-    h.pick("预取章数"); h.pick("2")
+    h.pick("阅读时提前下载后几话"); h.pick("2")
     h.pick("网格密度"); h.pick("紧凑")
     local saved = app.global:getPref("language")
     assert(saved.mode == "zh_ja" and saved.translators[1] == "gpt")
@@ -114,10 +114,10 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.action_buttons.refresh)
     local usage = app:storageUsage()
     assert(usage.cover_bytes > 0 and usage.page_cache_bytes > 0 and usage.prefetch_bytes > 0 and usage.downloaded_bytes > 0)
-    for _, item in ipairs({{"封面缓存", "cover_bytes"}, {"页面缓存", "page_cache_bytes"}, {"预取章节", "prefetch_bytes"},
+    for _, item in ipairs({{"封面缓存", "cover_bytes"}, {"页面缓存", "page_cache_bytes"}, {"提前下载的章节", "prefetch_bytes"},
         {"已下载", "downloaded_bytes"}}) do
         h.pick(item[1])
-        if item[1] == "已下载" then assert(h.top().text:find("受保护修订将归档保留") and h.top().text:find("阅读进度")) end
+        if item[1] == "已下载" then assert(h.top().text:find("文件会保留") and h.top().text:find("阅读进度")) end
         h.confirm(true)
         assert(app:storageUsage()[item[2]] == 0 and h.top() == view, item[1] .. " bytes=" .. app:storageUsage()[item[2]] .. " top=" .. tostring(h.top().text))
     end

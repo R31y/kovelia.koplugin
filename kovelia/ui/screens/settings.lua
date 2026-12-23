@@ -9,7 +9,7 @@ local Settings = {}
 local densities = {{value = "compact", text = "紧凑"}, {value = "standard", text = "标准"}, {value = "comfortable", text = "宽松"}}
 local prefetch = {{value = 0, text = "0"}, {value = 1, text = "1"}, {value = 2, text = "2"}}
 local storage = {{"covers", "封面缓存", "cover_bytes"}, {"page_cache", "页面缓存", "page_cache_bytes"},
-    {"prefetch", "预取章节", "prefetch_bytes"}, {"downloads", "已下载", "downloaded_bytes"}}
+    {"prefetch", "提前下载的章节", "prefetch_bytes"}, {"downloads", "已下载", "downloaded_bytes"}}
 
 local function saveLanguage(screens, patch, reload)
     local app = screens.app
@@ -217,15 +217,15 @@ function Settings.open(screens)
             {text = "阅读语言", value = mode, callback = function() Settings.language(screens, nil, reload) end},
             {text = "优先译源", subtitle = table.concat(translators, " › "),
                 callback = function() Settings.translators(screens, nil, reload) end},
-            pref("prefetch_count", "预取章数", prefetch), {section = true, text = "下载与存储"},
+            pref("prefetch_count", "阅读时提前下载后几话", prefetch), {section = true, text = "下载与存储"},
         }
         for _, entry in ipairs(storage) do
             local kind, title, bytes = unpack(entry)
             rows[#rows + 1] = {text = title, value = Downloads.size(usage[bytes]),
-                subtitle = kind == "covers" and "含书名页" or nil, callback = function()
+                callback = function()
                     local text = "清理「" .. title .. "」？"
                     if kind == "downloads" then
-                        text = text .. "\n正在阅读或有标注、书签的受保护修订将归档保留。本机阅读进度与受保护的 .sdr 标注将保留。"
+                        text = text .. "\n有书签、标注或正在读的文件会保留，阅读进度不受影响。"
                     end
                     screens:confirm(text, function()
                         local ok, reason = app:clearStorage(kind)
