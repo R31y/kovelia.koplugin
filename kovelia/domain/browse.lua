@@ -32,7 +32,7 @@ function Browse.title(book)
         if not main then break end
         text = trim(main)
     end
-    text = trim(text):gsub("〜", "～"):gsub("~", "～"):gsub("%s*～%s*", "～"):gsub("～$", "")
+    text = trim(text):gsub("　", " "):gsub("〜", "～"):gsub("~", "～"):gsub("%s*～%s*", "～"):gsub("～$", "")
     return text ~= "" and text or original
 end
 
@@ -42,8 +42,11 @@ local function chapter_count(book)
     local chapters = total .. " 话"
     if not (counts.sakura and counts.gpt and counts.youdao) then return chapters end
     local n = math.max(counts.sakura, counts.gpt, counts.youdao)
-    if n == 0 then return "未译 · " .. chapters end
-    if n < total then return "已译 " .. n .. " / " .. chapters end
+    if n == 0 then return "未译 · " .. chapters, {"未译"} end
+    if n < total then
+        local compact = "已译 " .. n .. "/" .. total
+        return "已译 " .. n .. " / " .. chapters, {compact .. " 话", compact, "已译 " .. n .. " 话"}
+    end
     return chapters
 end
 
@@ -59,7 +62,7 @@ function Browse.catalog(book)
     local source = Meta.sources[book.provider_id]
     card.left = source and source.label or book.provider_id or ""
     if not card.rank then
-        card.right = chapter_count(book)
+        card.right, card.short_right = chapter_count(book)
         if book.type and book.type:find("完结", 1, true) then card.badge = "完结" end
     end
     return card
@@ -72,16 +75,22 @@ function Browse.shelf(book, tab)
     local unit = volume and " 卷" or " 话"
     local card = {title=Browse.title(book), cover=volume}
     if tab == "follow" then
-        card.left = n and ("读到第 " .. n .. " 话") or "读到 —"
+        card.left = n and ("读到第 " .. n .. " 话") or book.progress and "读到 —" or "未读"
     elseif book.site_only then card.left = "网站记录"
     elseif n or book.progress then
         card.left = string.format("第 %s / %s%s", n or "—", total or "—", unit)
+        local compact = (n or "—") .. "/" .. (total or "—")
+        card.short_left = {"第 " .. compact .. unit, compact .. unit, compact}
         card.progress = book.ratio or (n and total and total > 0 and n / total or nil)
     else card.left = "未读" end
-    if tab == "downloaded" then card.right = book.storage
+    if tab == "downloaded" then
+        card.right = book.storage
+        if book.archived_count then card.short_right = {"归档 " .. book.archived_count} end
+    elseif tab ~= "follow" and not n and not book.progress then
+        if total then card.right = total .. unit end
     elseif book.new_k and book.new_k > 0 then card.badge = "新 " .. book.new_k
     elseif card.progress then card.right = math.floor(card.progress * 100) .. "%"
-    elseif total and card.left == "未读" then card.right = total .. unit end
+    end
     return card
 end
 
