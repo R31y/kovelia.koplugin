@@ -294,7 +294,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(search.closed and view.closed and not h.find(function(w) return w == login or w._input_widget end))
     view = h.page("书架")
     assert(#view.books == 0 and view.filters[1].text == "网络小说" and view.filters[2].text == "全部收藏夹")
-    local function backfill()
+    local function backfill(swap)
         local identity = require("kovelia.domain.identity")
         local a, b = identity.book("web", "hameln", "100"), identity.book("web", "syosetu", "n200")
         assert(app.sync:recordReading(b, "a1", {}, "B", {intent = false}))
@@ -302,22 +302,30 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         for i = 501, 509 do h.ctl{op = "set_history", user = "bob", key = "hameln/" .. i, chapter = "1", at = at} end
         h.wait(function() return os.time() > at end, "newer lead")
         assert(app.sync:recordReading(a, "1", {}, "A", {intent = false}))
+        if swap then
+            assert(app:account():invalidateCache{kinds = {"history"}})
+            for i = 501, 509 do h.ctl{op = "set_history", user = "bob", key = "hameln/" .. i, chapter = "1", at = at + 10} end
+            h.ctl{op = "set_history", user = "bob", key = "syosetu/n200", chapter = "a1", at = at + 20}
+        end
         h.ctl{op = "delay", prefix = "/api/user/read-history", seconds = 0.3}
         local shelf = screens:openShelf("reading")
         assert(shelf.loading and shelf.lead.book.ref.key == a.key and shelf.books[1].ref.key == b.key)
         h.page("书架")
         assert(shelf.page == 1 and shelf.lead_widget and #shelf.books == 10, "lead lost on history backfill")
-        local visited = {[a.key] = true}
+        assert(shelf.lead.book.ref.key == (swap and b.key or a.key), "wrong lead after backfill")
+        if swap then assert(shelf.books[10].ref.key == a.key) end
+        local visited = {[shelf.lead.book.ref.key] = true}
         for page = 1, 2 do
             if page == 2 then h.tap(shelf.next_button) end
             assert(shelf.page == page)
             for _, c in ipairs(shelf.cells) do assert(not visited[c.book.ref.key]); visited[c.book.ref.key] = true end
         end
-        assert(visited[b.key]); for i = 501, 509 do assert(visited[identity.book("web", "hameln", tostring(i)).key]) end
+        assert(visited[a.key] and visited[b.key]); for i = 501, 509 do assert(visited[identity.book("web", "hameln", tostring(i)).key]) end
         view = screens:openShelf("favorites"); h.page("书架")
         print("PASS merged history: asynchronous insertion keeps resume on page one and visits all eleven works once")
     end
-    backfill()
+    backfill(false)
+    backfill(true)
     app.session:logout()
     assert(view.closed)
     view = h.page("书架")

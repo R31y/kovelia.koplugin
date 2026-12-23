@@ -214,7 +214,8 @@ function Grid:updateBooks(books, anchor, reset_missing, changed, lead)
     if self.closed then return false end
     local old_page, old_lead = self.page, self.lead
     local shown = self:visibleBooks()
-    local first = anchor or self:_anchor()
+    local first = anchor or book_id(shown[1])
+    if self.page == 1 and old_lead and lead and not self.advance_pending then first = nil end
     local was_partial = #shown + (self.page == 1 and self.offset or 0) < self.page_size
     self:_setBooks(books or {}, lead)
     if self.defer_layout and not self._viewport then return true end
