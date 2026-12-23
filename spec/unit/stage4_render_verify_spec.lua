@@ -94,6 +94,32 @@ return function(t)
         t.eq(Render.title({title_jp = "J", title_zh = "Z"}, "ja"), "J"); t.eq(Render.title({title_jp = "J"}, "zh"), "J")
     end)
 
+    local function layout(lines, mode, zh)
+        local dto = {paragraphs = lines, translations = zh and {sakura = zh} or {}}
+        local s = assert(Render.select(dto, {mode = mode or "ja", translators = {"sakura"}}))
+        return Render.xhtml(s, mode or "ja", {}), s
+    end
+    local SP, NB = "\227\128\128", "<p>\194\160</p>"
+    local function bare(x) return (x:gsub("<[^>]*>", ""):gsub("\227\128\128", ""):gsub("\194\160", ""):gsub("%s", "")) end
+    t.test("Chapter layout: an empty line after every paragraph goes, a longer gap stays as one", function()
+        local lines = {"", SP .. "一。", "", SP .. "二。", "", "「三」", SP, SP .. "四。", "", "", "", SP .. SP .. "五。", "", "六。", ""}
+        local x = layout(lines)
+        t.eq(x, table.concat({"<p>一。</p>", "<p>二。</p>", "<p>「三」</p>", "<p>四。</p>", NB, "<p>五。</p>", "<p>六。</p>"}, "\n"))
+        t.eq(bare(x), bare(table.concat(lines)), "only the layout changes")
+    end)
+    t.test("Chapter layout: rare empty lines are scene breaks, deep indents and pictures stay", function()
+        local x = layout{"一", "二", "三", "", "四", "五", "六", SP .. SP .. SP .. SP .. "◇", "七", "<图片>https://x.example/1.png", "", "八"}
+        t.ok(x:find("<p>三</p>\n" .. NB .. "\n<p>四</p>", 1, true), x)
+        t.ok(x:find('<p class="kvl-raw">' .. SP .. SP .. SP .. SP .. "◇</p>", 1, true), x)
+        t.ok(x:find("插图未能下载", 1, true), x)
+        t.ok((layout{"一", "", "二"}):find(NB, 1, true), "too short to tell: kept")
+    end)
+    t.test("Chapter layout: bilingual pairs stay together and an ideographic space is not a missing translation", function()
+        local x, s = layout({"あ", SP, "い", "", "う", "", "え", "", "お"}, "zh_ja", {"甲", "", "乙", "", "丙", "", "丁", "", "戊"})
+        t.eq(s.missing, 0)
+        t.ok(x:find('<p>甲</p>\n<p class="kvl-ja">あ</p>\n<p>乙</p>\n<p class="kvl-ja">い</p>', 1, true), x)
+        t.ok(not x:find(NB, 1, true) and not x:find("保留原文", 1, true), x)
+    end)
     t.test("Verify: attribute references crossing a block decode intact or fail at the single-reference limit", function()
         local function attribute(value)
             local decoded

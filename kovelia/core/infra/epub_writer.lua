@@ -218,7 +218,7 @@ function Epub.build(options)
     local entries = {
         {name="mimetype", data="application/epub+zip"},
         {name="META-INF/container.xml", data='<?xml version="1.0" encoding="UTF-8"?>\n<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'},
-        {name="OEBPS/style.css",data="/* kvl-rev:" .. css_rev .. " */\nbody { line-height: 1.5; } img { max-width: 100%; max-height: 68vh; width: auto; height: auto; } pre { white-space: pre-wrap; } rt { font-size: 0.6em; } p.kvl-ja { margin-top: 0; } p.kvl-alt { margin-top: 0; font-size: 0.9em; } p.kvl-note { font-size: 0.85em; } p.kvl-img { text-align: center; text-indent: 0; }"},
+        {name="OEBPS/style.css",data="/* kvl-rev:" .. css_rev .. " */\nbody { line-height: 1.5; } h1 { font-size: 1.25em; margin: 0.8em 0 1.2em 0; } p { text-indent: 2em; margin: 0.35em 0 0 0; } img { max-width: 100%; max-height: 68vh; width: auto; height: auto; } pre { white-space: pre-wrap; } rt { font-size: 0.6em; } p.kvl-ja { margin-top: 0; } p.kvl-alt { margin-top: 0; font-size: 0.9em; } p.kvl-note { font-size: 0.85em; } p.kvl-raw { text-indent: 0; } p.kvl-img { text-align: center; text-indent: 0; margin: 0.6em 0; }"},
     }
     local manifest, spine, nav, ncx, chapter_to_href, chapter_to_spine, published = {}, {}, {}, {}, {}, {}, {}
     local prefix = '<?xml version="1.0" encoding="UTF-8"?>\n'
