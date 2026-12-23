@@ -107,7 +107,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(app:account():getSeen(web.key) == 8)
     for _, req in ipairs(h.log()) do assert(not req.path:find("comment")) end
     h.tap(view.buttons.comments)
-    h.page("作品评论"):close()
+    h.page("评论"):close()
     assert(view.buttons.comments.subtitle == "13 条")
     h.manager:forceRePaint()
     h.tap(view.intro)

@@ -154,20 +154,41 @@ function Models.paused(value)
     return {paused = value}
 end
 
--- Comment status: 0 published, 1 hidden, 2 deleted. Replies use their own request.
+-- "2026-12-23T17:16:46.873042Z" to epoch seconds, independent of the device's time zone.
+local function epoch(value)
+    if type(value) ~= "string" then return nil end
+    local y, m, d, h, min, s = value:match("^(%d%d%d%d)-(%d%d)-(%d%d)T(%d%d):(%d%d):(%d%d)[%d.]*Z$")
+    if not y then return nil end
+    y, m, d = tonumber(y), tonumber(m), tonumber(d)
+    -- Days from civil, with the year starting in March.
+    if m <= 2 then y, m = y - 1, m + 12 end
+    local days = 365 * y + math.floor(y / 4) - math.floor(y / 100) + math.floor(y / 400) + math.floor((153 * (m - 3) + 2) / 5) + d - 719469
+    return days * 86400 + h * 3600 + min * 60 + s
+end
+
+-- Comment status: 0 published, 1 hidden, 2 deleted. The list carries all replies of each comment.
+local function comment(c)
+    if type(c) ~= "table" or type(c.id) ~= "number" or type(c.content) ~= "string" then bad("评论内容格式有误") end
+    local content = c.content
+    if c.status == 1 then content = "该评论已隐藏"
+    elseif c.status == 2 then content = "该评论已删除"
+    elseif c.authorBlocked == true then content = "[屏蔽]" end
+    return {id = c.id, root_id = num(c.rootId), content = content, author = text(c.authorUsername) or "",
+        created_at = epoch(c.createdAt), reply_count = num(c.replyCount) or 0}
+end
+
 function Models.comments(dto, ctx)
     if type(dto) ~= "table" or type(dto.items) ~= "table" or type(dto.total) ~= "number" or dto.total < 0 then
         bad("评论列表格式有误")
     end
     local items = {}
     for _, c in ipairs(dto.items) do
-        if type(c) ~= "table" or type(c.id) ~= "number" or type(c.content) ~= "string" then bad("评论内容格式有误") end
-        local content = c.content
-        if c.status == 1 then content = "该评论已隐藏"
-        elseif c.status == 2 then content = "该评论已删除"
-        elseif c.authorBlocked == true then content = "[屏蔽]" end
-        items[#items + 1] = {id = c.id, root_id = num(c.rootId), content = content,
-            author = text(c.authorUsername) or "", created_at = c.createdAt, reply_count = num(c.replyCount) or 0}
+        local item = comment(c)
+        if type(c.replies) == "table" and type(c.replies.items) == "table" then
+            item.replies = {}
+            for i, reply in ipairs(c.replies.items) do item.replies[i] = comment(reply) end
+        end
+        items[#items + 1] = item
     end
     local index, size = ctx.page_index or 0, ctx.page_size or 10
     return {items = items, total = dto.total, page_index = index, page_count = math.ceil(dto.total / size),

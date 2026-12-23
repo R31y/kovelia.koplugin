@@ -416,8 +416,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 for item in items:
                     if replies:
                         item.update(rootId=int(parts[-2]), content="回复%d" % item["id"])
-                    elif item["id"] == 1:
-                        item.update(content="长评论𠀀😀" * 100 + "末尾", replyCount=12)
+                    else:
+                        count = {1: 12, 4: 1}.get(item["id"], 0)
+                        item.update(replyCount=count, createdAt="2026-01-01T12:00:%02dZ" % item["id"], replies={"total": count, "items": [
+                            {"id": 100 + n, "rootId": item["id"], "content": "回复%d" % n, "authorUsername": "回复者%d" % n, "status": 0,
+                             "createdAt": "2026-01-02T12:00:00Z", "replyCount": 0} for n in range(1, count + 1)]})
+                        if item["id"] == 1:
+                            item["content"] = "长评论𠀀😀" * 100 + "末尾"
+                        elif item["id"] == 5:
+                            item["content"] = "😀"
             if catalog:
                 for item in items:
                     item["content"] = ("谢谢翻译，期待下一话！", "前面埋下的伏笔终于回收了。", "从第一卷一路读到这里，辛苦了。",

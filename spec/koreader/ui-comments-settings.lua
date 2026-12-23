@@ -4,24 +4,36 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local Identity = require("kovelia.domain.identity")
     local web = Identity.book("web", "hameln", "100")
     local other = Identity.book("web", "syosetu", "n200")
+    h.ctl{op = "clear_log"}
     local view = screens:openComments(web)
-    h.page("作品评论")
-    assert(#view.rows == 10 and #view.pages == 1 and view:pageCount() == 2 and not view.dithered)
-    assert(view._pager_h == require("kovelia.core.ui.kit").px(48))
-    h.tap(view._entry_of[1].widget); h.pick("展开全文")
-    assert(h.top().text:find("末尾") and h.top().text:find("𠀀") and not h.top().text:find("😀"))
+    h.page("评论")
+    local function cell(i) return view._entry_of[i].widget end
+    assert(view.caption == "13 条" and #view.rows == 10 and view.on_next and not view.dithered)
+    assert(view.rows[1].value == "2026-01-01" and view.rows[2].body == "该评论已隐藏" and view.rows[5].body == "［表情］")
+    -- Short comments are complete and not tappable; heights follow the text.
+    assert(view.rows[1].callback and not view.rows[2].callback and not view.rows[4].callback)
+    assert(view._entry_of[1].h > view._entry_of[4].h and view._entry_of[4].h > view._entry_of[2].h)
+    assert(#view.rows[4].replies == 1 and view.rows[4].replies[1].body == "回复1")
+    h.tap(cell(1))
+    local text = h.top().text
+    assert(text:find("末尾") and text:find("𠀀") and not text:find("😀") and text:find("12 条回复") and text:find("回复者12 · 2026-01-02\n回复12", 1, true))
     h.manager:close(h.top())
-    h.tap(view._entry_of[1].widget); h.pick("查看 12 条回复")
-    local replies = h.page("评论回复")
-    assert(#replies.rows == 10 and replies.rows[1].subtitle == "回复1")
-    h.tap(replies.next_button); h.page("评论回复")
-    assert(replies.page == 2 and #replies.rows == 2 and replies.rows[1].subtitle == "回复11")
-    replies:close()
-    h.tap(view.next_button); h.page("作品评论")
-    assert(view.page == 2 and #view.rows == 3 and view.rows[1].subtitle == "评论11")
-    h.tap(view.prev_button); h.page("作品评论"); assert(#view.rows == 10)
+    local requests = 0
+    for _, req in ipairs(h.log()) do
+        assert(not req.path:find("/reply", 1, true), "replies were requested again")
+        if req.path:find("/comment/", 1, true) then requests = requests + 1 end
+    end
+    assert(requests == 1)
+    local guard = 0
+    while #view.rows == 10 do
+        guard = guard + 1; assert(guard < 12)
+        h.tap(view.next_button); h.page("评论")
+    end
+    assert(#view.rows == 13 and view._page_of[11] == view.page and view.rows[11].body == "评论11" and not view.on_next)
+    while view.page > 1 do h.tap(view.prev_button) end
+    h.tap(view.action_buttons.refresh); h.page("评论"); assert(#view.rows == 10 and view.page == 1)
     view:close()
-    print("PASS comments: ten per page, long text, preserved Extension B, reply cursor and back")
+    print("PASS comments: height by content, replies inline and complete without a request, continued list, refresh")
 
     h.tap(screens.root.nav_buttons[3]); view = h.page("我的")
     assert(view.nav.active == "settings" and not view.footer_button and not view.dithered)

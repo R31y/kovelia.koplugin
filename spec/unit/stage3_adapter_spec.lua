@@ -188,6 +188,12 @@ return function(t)
             {id = 2, content = "b", status = 1}, {id = 3, content = "c", status = 0, authorBlocked = true}}},
             {page_index = 0, page_size = 2})
         t.eq(c.items[2].content, "该评论已隐藏"); t.eq(c.items[3].content, "[屏蔽]"); t.ok(c.has_more); t.eq(c.page_count, 2)
+        c = Models.comments({total = 1, items = {{id = 1, content = "a", replyCount = 2, createdAt = "2026-12-23T17:16:46.873042Z",
+            replies = {total = 2, items = {{id = 5, rootId = 1, content = "r", createdAt = "2024-02-29T00:00:00Z"},
+                {id = 6, rootId = 1, content = "s", status = 2, createdAt = "1970-01-01T00:00:01Z"}}}}}}, {}).items[1]
+        t.eq(c.created_at, 1798046206); t.eq(c.replies[1].created_at, 1709164800); t.eq(c.replies[2].created_at, 1)
+        t.eq(c.replies[2].content, "该评论已删除"); t.ok(not pcall(Models.comments, {total = 1, items = {{id = 1, content = "a", replies = {items = {{}}}}}}, {}))
+        t.eq(Models.comments({total = 1, items = {{id = 1, content = "a", createdAt = "昨天"}}}, {}).items[1].created_at, nil)
         local payload = assert(JsonFast.encode({uid = "abc123", exp = 4102444800, role = "member", iat = 1}))
         local token = b64url('{"alg":"HS256"}') .. "." .. b64url(payload) .. ".sig"
         local claims = assert(Models.claims(token, function(s) return (JsonFast.decode(s)) end))

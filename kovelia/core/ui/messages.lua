@@ -61,6 +61,12 @@ function M.age(fetched_at, now)
     if seconds < 86400 then return math.floor(seconds / 3600) .. " 小时前" end
     return math.floor(seconds / 86400) .. " 天前"
 end
+-- When something was written: an age while that says more than a date.
+function M.when(at, now)
+    if type(at) ~= "number" then return "" end
+    if (now or os.time()) - at < 30 * 86400 then return M.age(at, now) or "刚刚" end
+    return os.date("%Y-%m-%d", at)
+end
 function M.offline(fetched_at, now)
     local age = M.age(fetched_at, now)
     return age and ("离线 · 显示缓存内容 · 更新于 " .. age) or "离线 · 显示缓存内容"
