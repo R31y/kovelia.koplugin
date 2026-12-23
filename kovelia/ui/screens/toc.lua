@@ -23,7 +23,7 @@ function Catalog.snapshot(app, book)
     elseif profile then snapshot, err = app.reading:offlineSummary(store, book, profile) end
     snapshot = snapshot or {downloaded_set = {}, translators_by_chapter = {}}
     snapshot.profile, snapshot.error = profile, err
-    if book.required_total then snapshot.error = {code = "TOC_REFRESH_FAILED"} end
+    if book.toc_stale then snapshot.error = {code = "TOC_REFRESH_FAILED"} end
     local progress = store:getProgress(book.ref.key)
     snapshot.current = progress and Toc.ordinalOf(book.toc, progress.chapter_id)
     return snapshot
@@ -155,7 +155,7 @@ function Catalog.open(screens, ref, book)
         view.empty_text = "暂无章节"
         view:populate(true)
     end
-    local function reload() screens:loadWork(view, ref, true, update, book) end
+    local function reload() screens:loadWork(view, ref, true, update) end
     local function locate()
         local ordinal = view.snapshot.current or 1
         local chapter = view.book.toc.chapters[ordinal]
@@ -186,11 +186,11 @@ function Catalog.open(screens, ref, book)
     end)
     screens:showWindow(view)
     if book and book.toc and book.toc.volumes and book.ref.key == ref.key then
-        if not book.offline_fallback and not book.required_total then screens.app.history:markSeen(ref.key, #book.toc.chapters) end
+        screens.app.history:markCatalogSeen(book)
         update(book)
         view.has_data = true
         view:setNotice(book.offline_fallback and {text = "离线 · 仅显示已下载内容"} or screens:offlineNotice())
-    else screens:loadWork(view, ref, false, update, book) end
+    else screens:loadWork(view, ref, false, update) end
     return view
 end
 

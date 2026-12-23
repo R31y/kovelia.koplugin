@@ -23,7 +23,7 @@ AccountDB.STATES = {pending = true, in_flight = true, uncertain = true, retry_wa
 
 AccountDB.STORE_METHODS = {
     integrityCheck = true, accountKey = true,
-    getCache = true, putCache = true, invalidateCache = true, clearCache = true, cacheStats = true,
+    getCache = true, putCache = true, visitCachedLists = true, invalidateCache = true, clearCache = true, cacheStats = true,
     getSeen = true, putSeen = true, listSeen = true, resumeCoverage = true, progressOfBooks = true, storedWorkTitles = true, deleteSearchHistory = true,
     fragmentTranslators = true, listArchivedPublications = true, storageSummary = true,
     getTocState = true, putTocState = true,
@@ -195,6 +195,16 @@ function AccountDB:getCache(cache_key)
     return {value = decode(row[1]), fetched_at = row[2], kind = row[3], book_key = row[4]}
 end
 
+-- Decode one list at a time so a cold reader does not retain the entire page cache.
+function AccountDB:visitCachedLists(visit)
+    local rows, err = self.db:queryAll([[SELECT value, kind FROM page_cache
+        WHERE kind IN ('list', 'rank', 'history', 'favorites');]], {}, function(row)
+        local page = decode(row[1])
+        if page then visit(page, row[2]) end
+    end)
+    return rows ~= nil, err
+end
+
 function AccountDB:putCache(cache_key, kind, book_key, value, fetched_at)
     return self.db:run([[INSERT INTO page_cache(cache_key, kind, book_key, value, fetched_at) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(cache_key) DO UPDATE SET kind = excluded.kind, book_key = excluded.book_key,
@@ -252,10 +262,11 @@ function AccountDB:getSeen(book_key)
     return row and row[1], e
 end
 
-function AccountDB:putSeen(book_key, seen_total, now)
+function AccountDB:putSeen(book_key, seen_total, now, offline)
     return self.db:run([[INSERT INTO follow_seen(book_key, seen_total, updated_at) VALUES (?, ?, ?)
-        ON CONFLICT(book_key) DO UPDATE SET seen_total = excluded.seen_total, updated_at = excluded.updated_at;]],
-        book_key, seen_total, now or self.clock())
+        ON CONFLICT(book_key) DO UPDATE SET seen_total = excluded.seen_total, updated_at = excluded.updated_at
+        WHERE ? = 0 OR excluded.seen_total >= follow_seen.seen_total;]],
+        book_key, seen_total, now or self.clock(), offline and 1 or 0)
 end
 
 -- Version 1 stores chapter membership as JSON in publications. Read it in bulk; only activation

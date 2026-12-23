@@ -349,7 +349,15 @@ function Controller:openPage(method)
     local ref = Identity.fromKey(pub.book_key)
     if not ref then return end
     local screens = self.open_screens()
-    screens[method](screens, ref, self.port.context)
+    local book = self.port.context
+    if ref.kind == "web" and method == "openToc" then
+        local catalog = self.app.catalog
+        local offline = self.app:isOffline()
+        if offline then catalog:restoreTotals() end
+        if book and not book.toc_stale then catalog:checkToc(book) end
+        if book and book.toc_stale and not offline then book = nil end
+    end
+    screens[method](screens, ref, book)
 end
 
 function Controller:openToc() self:openPage("openToc") end

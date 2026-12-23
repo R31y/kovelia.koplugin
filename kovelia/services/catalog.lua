@@ -18,7 +18,7 @@ Catalog.MAX_AGE = {list = 600, rank = 7200, detail = 1800, folders = 300, favori
 -- opts: source (DataSource), session (Session), account (function -> current AccountDB store),
 -- clock, on_web_detail (function(ref, detail) called for every fresh signed-in web detail)
 function Catalog.new(opts)
-    return setmetatable({source = opts.source, session = opts.session, account = opts.account,
+    return setmetatable({totals = {}, source = opts.source, session = opts.session, account = opts.account,
         clock = opts.clock or os.time, on_web_detail = opts.on_web_detail}, Catalog)
 end
 
@@ -46,15 +46,60 @@ function Catalog.historyFirstPageKey()
     return Catalog.cacheKey("history", {page = 0})
 end
 
+-- The active account owns these observations. Only a site detail can settle a list count,
+-- including when the author has removed chapters since the list was fetched.
+function Catalog:resetTotals()
+    self.totals, self.restored = {}, nil
+end
+
+function Catalog:_observeList(page, kind)
+    for _, item in ipairs(page.items or {}) do
+        if kind == "rank" and item.total == 0 then item.total = nil end
+        local n = item.total
+        if item.kind == "web" and type(n) == "number" and n > 0 and n % 1 == 0 then
+            item.ref = item.ref or Identity.book(item.kind, item.provider_id, item.novel_id)
+            local key = item.ref.key
+            local counts = self.totals[key] or {}
+            -- Each distinct total stays known after a detail clears all outstanding observations.
+            if not counts[n] then
+                counts[n] = true
+                counts.pending = math.max(n, counts.pending or 0)
+            end
+            self.totals[key] = counts
+        end
+    end
+end
+
+-- Only an explicit offline reader action needs this cold-start fallback. Never scan at attach or paint.
+function Catalog:restoreTotals()
+    if self.restored then return end
+    local store = self.account()
+    self.restored = store and store:visitCachedLists(function(page, kind) self:_observeList(page, kind) end)
+end
+
+function Catalog:checkToc(book, fresh)
+    if not book.toc then return book end
+    local counts = self.totals[book.ref.key]
+    if fresh and counts then counts.pending = nil end
+    book.toc_stale = counts and counts.pending and #book.toc.chapters < counts.pending or false
+    return book
+end
+
 -- spec: {endpoint, params, kind, book_key, call = function(done), max_age, cache_only (never the network)}
 function Catalog:_fetch(spec, done)
     local store = self.account()
     local key = Catalog.cacheKey(spec.endpoint, spec.params)
     local cached = store and store:getCache(key)
+    local function deliver(value, meta)
+        if spec.kind == "list" or spec.kind == "rank" or spec.kind == "history" or spec.kind == "favorites" then
+            self:_observeList(value, spec.kind)
+        end
+        return done(value, nil, meta)
+    end
     local now = self.clock()
     local max_age = spec.max_age
     if cached and (spec.cache_only or max_age and max_age > 0 and now - (cached.fetched_at or 0) <= max_age) then
-        return done(cached.value, nil, {cached = true, fetched_at = cached.fetched_at})
+        return deliver(cached.value, {cached = true, fetched_at = cached.fetched_at})
     end
     if spec.cache_only then return done(nil, Errors.new("NOT_CACHED", "本机没有缓存")) end
     local account = store and store:accountKey()
@@ -66,12 +111,12 @@ function Catalog:_fetch(spec, done)
         if value == nil then
             if cached and err and (err.code == "NETWORK_OFFLINE" or err.code == "TIMEOUT" or err.code == "SERVER_ERROR"
                 or err.code == "RATE_LIMITED" or err.code == "SUSPENDED") then
-                return done(cached.value, nil, {cached = true, stale = true, fetched_at = cached.fetched_at, error = err})
+                return deliver(cached.value, {cached = true, stale = true, fetched_at = cached.fetched_at, error = err})
             end
             return done(nil, err)
         end
         current:putCache(key, spec.kind, spec.book_key, value, self.clock())
-        done(value, nil, {fetched_at = self.clock()})
+        deliver(value, {fetched_at = self.clock()})
     end)
 end
 
@@ -91,13 +136,7 @@ end
 
 function Catalog:rank(params, done, opts)
     self:_fetch({endpoint = "rank", params = params, kind = "rank", max_age = opts and opts.max_age, cache_only = opts and opts.cache_only,
-        call = list_call(self, "catalog", "rank", params)}, function(page, err, meta)
-        -- Both ranking feeds use zero for unknown counts, including already cached pages.
-        for _, item in ipairs(page and page.items or {}) do
-            if item.total == 0 then item.total = nil end
-        end
-        done(page, err, meta)
-    end)
+        call = list_call(self, "catalog", "rank", params)}, done)
 end
 
 function Catalog:folders(done, opts)
@@ -155,13 +194,24 @@ function Catalog:webDetail(params, done, opts)
     self:_fetch({endpoint = "web_detail", params = p, kind = "detail", book_key = ref.key,
         max_age = opts and opts.max_age, cache_only = opts and opts.cache_only, call = list_call(self, "catalog", "webDetail", p, opts)},
         function(detail, err, meta)
-            if not detail then return done(nil, err) end
-            local toc = self:_withToc(ref, detail)
+            local book
+            if detail then
+                book = self:checkToc({ref = ref, detail = detail, toc = self:_withToc(ref, detail)}, not meta.cached)
+            else
+                -- Also retain short caches on failures outside the normal transient fallback.
+                local counts = self.totals[ref.key]
+                if counts and counts.pending and err and err.code ~= "ACCOUNT_CHANGED" and err.code ~= "NOT_CACHED" then
+                    book = self:cachedDetail(ref)
+                end
+                if not book or not book.toc_stale then return done(nil, err) end
+                meta = {cached = true, stale = true, error = err}
+            end
+            if book.toc_stale and not meta.stale and not (opts and opts.cache_only) then return self:freshDetail(ref, done) end
             -- A detail requested solely to open a conflict target must not settle that conflict.
             if not meta.cached and not (opts and opts.resolving_conflict) and self.on_web_detail and self.session:isSignedIn() then
                 self.on_web_detail(ref, detail)
             end
-            done({ref = ref, detail = detail, toc = toc}, nil, meta)
+            done(book, nil, meta)
         end)
 end
 
@@ -193,7 +243,7 @@ function Catalog:cachedDetail(ref)
     if not cache then return nil end
     local d = cache.value
     local toc = ref.kind == "web" and Toc.normalize(d.toc, store:getTocState(ref.key)) or nil
-    return {ref = ref, detail = d, toc = toc, volumes_count = d.volumes and #d.volumes, favored = d.favored}
+    return self:checkToc{ref = ref, detail = d, toc = toc, volumes_count = d.volumes and #d.volumes, favored = d.favored}
 end
 
 function Catalog:commentCount(ref)

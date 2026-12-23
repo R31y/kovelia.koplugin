@@ -70,6 +70,61 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     print("PASS reader menu: seven actions, 0 SQL/opens, TouchMenu taps, Dispatcher TOC and switch language")
     reader:onClose()
     assert(h.app:setLanguageSettings({mode = "zh", translators = {"sakura", "gpt", "youdao"}}))
+    local function offlineCatalog()
+        local app, store = h.app, h.app:account()
+        local ref = Identity.book("web", "hameln", "offline")
+        assert(app:setUiPref("prefetch_count", 0))
+        h.ctl{op = "serial", key = "hameln/offline", title = "离线续读", count = 10}
+        local short = h.call(function(cb) app.catalog:freshDetail(ref, cb) end)
+        local job = assert(app.download:enqueue(short, {kind = "range", chapter_ids = {"10"}}))
+        h.wait(function() return store:getJob(job.job_id).state == "done" end, "offline publication")
+        local pub = assert(store:listPublications(ref.key)[1])
+        assert(app.history:markSeen(ref.key, 7))
+        h.ctl{op = "serial", key = "hameln/offline", title = "离线续读", count = 12}
+        h.call(function(cb) app.catalog:webList({query = "离线续读"}, cb) end)
+        assert(app.reading:offlineBook(store, ref).toc_stale, "offline reconstruction lost list count")
+        h.plugin:onNetworkDisconnected(); h.ctl{op = "clear_log"}
+        app.catalog:resetTotals()
+        assert(not app.catalog:cachedDetail(ref).toc_stale)
+        local function check(path)
+            local opened = h.reader(); idle(opened)
+            -- ReaderUI initialization reconciles the emulator network state with the bus.
+            h.plugin:onNetworkDisconnected()
+            assert(h.plugin.port():position().chapter_id == "10" and opened.document.file == pub.path, path)
+            if path == "history" then assert(not h.plugin.port().context) end
+            choose(opened, "目录"); local page = h.page("目录")
+            assert(page.positions[10] and page.snapshot.error and page.snapshot.error.code == "TOC_REFRESH_FAILED", "stale TOC via " .. path)
+            for _, button in ipairs({page.toolbar_buttons.download, page.fill}) do
+                h.tap(button); assert(h.top().text == "目录刷新失败，请重试"); h.manager:close(h.top())
+            end
+            assert(store:getSeen(ref.key) == 7 and #store:listJobs(ref.key) == 1 and #h.log() == 0, "offline changes via " .. path)
+            page:close()
+            return opened
+        end
+        require("apps/reader/readerui"):showReader(pub.path)
+        local opened = check("history")
+        opened.rolling:onGotoPage(2); opened:onClose()
+        local position = assert(store:getProgress(ref.key).position.xpointer)
+        local detail = h.screens:openDetail(ref); h.page("作品详情")
+        h.tap(detail.primary); opened = check("detail")
+        assert(h.plugin.port():position().xpointer == position, "detail position")
+        opened:onClose()
+        local shelf = h.screens:openShelf("reading"); h.page("书架")
+        assert(shelf.lead.book.ref.key == ref.key)
+        h.tap(shelf.lead_button); opened = check("lead")
+        assert(h.plugin.port():position().xpointer == position, "lead position")
+        h.plugin:onNetworkConnected(); dispatch("toc")
+        local page = h.page("目录")
+        assert(not page.snapshot.error and page.positions[12] and store:getSeen(ref.key) == 12, "reconnect did not refresh")
+        h.tap(page.toolbar_buttons.download); h.pick("全部未读"); h.confirm(true)
+        local added
+        for _, row in ipairs(store:listJobs(ref.key)) do if row.job_id ~= job.job_id then added = row end end
+        assert(added and table.concat(added.spec.chapter_ids, ",") == "11,12", "wrong reconnected range")
+        h.wait(function() return h.top() == page and store:getJob(added.job_id).state == "done" end, "reconnected download")
+        page:close(); opened:onClose()
+        print("PASS offline TOC: host history, detail resume and lead preserve position and seen, reconnect queues 11,12")
+    end
+    offlineCatalog()
     local function nativeHistory()
         local app, store = h.app, h.app:account()
         local ref = Identity.book("web", "hameln", "native")

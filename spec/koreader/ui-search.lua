@@ -116,6 +116,10 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         return h.page(term)
     end
     for i = 1, 11 do h.ctl{op = "serial", key = "hameln/pick" .. i, title = "并发" .. i, count = 2} end
+    h.ctl{op = "serial", key = "hameln/pick9", title = "并发9", count = 1}
+    local ninth = require("kovelia.domain.identity").book("web", "hameln", "pick9")
+    h.call(function(cb) app.catalog:freshDetail(ninth, cb) end)
+    h.ctl{op = "serial", key = "hameln/pick9", title = "并发9", count = 2}
     view = search("并发")
     local function choose(i)
         h.tap(view.cells[i], "hold"); h.pick("下载")
@@ -128,9 +132,6 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         local ref = view.books[i].ref
         return function() return app.catalog:cachedDetail(ref) end
     end
-    h.ctl{op = "serial", key = "hameln/pick9", title = "并发9", count = 1}
-    h.call(function(cb) app.catalog:freshDetail(view.books[9].ref, cb) end)
-    h.ctl{op = "serial", key = "hameln/pick9", title = "并发9", count = 2}
     h.ctl{op = "clear_log"}; choose(9)
     h.wait(function() return h.top() ~= view end, "updated search range")
     assert(#h.log() == 1 and app.catalog:cachedDetail(view.books[9].ref).toc.chapters[2].id == "2")

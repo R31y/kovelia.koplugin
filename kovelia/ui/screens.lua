@@ -289,22 +289,13 @@ function Screens:load(view, request, render, opts)
     if live() then request(deliver, {cache_only = self.app:isOffline()}) end
 end
 
-local function shortCatalog(book, total)
-    return book and book.toc and total and #book.toc.chapters < total
-end
-
-function Screens:loadWork(view, ref, refresh, render, summary)
+function Screens:loadWork(view, ref, refresh, render)
     local app, catalog = self.app, self.app.catalog
-    local total = summary and (summary.required_total or summary.total)
     self:load(view, function(done, opts)
         opts.max_age = refresh and 0 or catalog.MAX_AGE.detail
         local function loaded(book, err, meta)
-            if not opts.cache_only and shortCatalog(book, total) then
-                if meta.cached and not meta.stale and opts.max_age > 0 then
-                    opts.max_age = 0
-                    return catalog:webDetail(ref, loaded, opts)
-                end
-                return done(nil, {code = "TOC_REFRESH_FAILED"})
+            if book and book.toc_stale and meta.stale then
+                return done(book, nil, {partial = true, error = {code = "TOC_REFRESH_FAILED"}})
             end
             if not book and err and (err.code == "NETWORK_OFFLINE" or opts.cache_only and err.code == "NOT_CACHED") then
                 local local_book, e = app.reading:offlineBook(app:account(), ref)
@@ -315,9 +306,7 @@ function Screens:loadWork(view, ref, refresh, render, summary)
         end
         if ref.kind == "web" then catalog:webDetail(ref, loaded, opts) else catalog:wenkuDetail(ref, loaded, opts) end
     end, function(book)
-        -- An offline snapshot can still be read, but cannot define a download or a new follow baseline.
-        if shortCatalog(book, total) then book.required_total = total
-        elseif book.toc and not book.offline_fallback then app.history:markSeen(ref.key, #book.toc.chapters) end
+        app.history:markCatalogSeen(book)
         render(book)
     end, {refresh = refresh, local_only = true, retry = view.reload})
 end
@@ -327,7 +316,7 @@ function Screens:fullText(title, text)
 end
 
 function Screens:bookView(options)
-    options.on_select = function(book) self:openDetail(book.ref, book) end
+    options.on_select = function(book) self:openDetail(book.ref) end
     options.on_hold = options.on_hold or function(book) self:bookMenu(book) end
     options.card = options.card or Browse.catalog
     options.covers, options.density = self.app.covers, self.app:uiPref("grid_density")
@@ -396,11 +385,12 @@ function Screens:cardDownload(book)
     if app:isOffline() then return end
     local Detail = require("kovelia.ui.screens.detail")
     local cached = app.catalog:cachedDetail(ref)
-    local outdated = shortCatalog(cached, book.total)
-    if outdated then cached = nil end
-    local action = cached and Detail.downloadAction(self, cached)
+    local action
     if cached then
-        if not action then return end
+        if not cached.toc_stale then
+            action = Detail.downloadAction(self, cached)
+            if not action then return end
+        end
     elseif ref.kind == "web" and book.total == 0 or ref.kind == "wenku" and book.volumes_count == 0 then return end
     local owner = UIManager._window_stack[#UIManager._window_stack].widget
     return function()
@@ -417,9 +407,7 @@ function Screens:cardDownload(book)
         if action then return action() end
         app.catalog:freshDetail(ref, function(detail, err)
             if not live() then return end
-            if (outdated and not detail) or shortCatalog(detail, book.total) then
-                return self:error("TOC_REFRESH_FAILED")
-            end
+            if detail and detail.toc_stale then return self:error("TOC_REFRESH_FAILED") end
             if not detail then return self:error(err) end
             local open = Detail.downloadAction(self, detail)
             if open then open() else self:notify("没有可下载的内容") end
@@ -436,7 +424,7 @@ function Screens:bookMenu(book, remove)
     if book.downloaded then
         items[#items+1] = {text = "阅读", callback = function() self:readDownloaded(ref) end}
     end
-    items[#items+1] = {text = "详情", callback = function() self:openDetail(ref, book) end}
+    items[#items+1] = {text = "详情", callback = function() self:openDetail(ref) end}
     if ref.kind == "web" then items[#items+1] = {text = "目录", callback = function() self:openToc(ref, book) end} end
     local download = self:cardDownload(book)
     if download then items[#items+1] = {text = "下载", callback = download} end
@@ -595,7 +583,7 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, 
     end
     if explicit then return open(book) end
     local cached = app.catalog:cachedDetail(ref)
-    if cached then return open(cached) end
+    if cached and (app:isOffline() or not cached.toc_stale) then return open(cached) end
     if app:isOffline() then return open({ref = ref, detail = book.detail or book}) end
     if resolving_conflict then return app.catalog:webDetail(ref, open, {resolving_conflict = true}) end
     app.catalog:freshDetail(ref, open)

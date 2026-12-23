@@ -74,7 +74,7 @@ function Application.new(opts)
         end
         return set
     end}
-    self.reading = Reading.new{bus = self.bus, library = self.library, account = current, session = self.session,
+    self.reading = Reading.new{catalog = self.catalog, bus = self.bus, library = self.library, account = current, session = self.session,
         screen = opts.screen, settings = function() return self:languageSettings() end,
         prefetch_count = function() return self:uiPref("prefetch_count") end}
     local scheduler = opts.scheduler or {}
@@ -198,6 +198,7 @@ function Application:_switchAccount(initial)
     end
     -- The open document belongs to another account only when the store changed (not on a re-sign-in).
     if self.current ~= previous then
+        self.catalog:resetTotals()
         for _, fn in ipairs(self.account_listeners) do fn() end
     elseif previous then
         for _, fn in ipairs(self.revert_listeners) do fn() end
@@ -321,7 +322,11 @@ function Application:clearStorage(kind)
     if self.session:isTransitioning() then return nil, Errors.new("VERIFYING", "正在登录") end
     local store, e = self:account()
     if not store then return nil, e end
-    if kind == "page_cache" then return store:clearCache() end
+    if kind == "page_cache" then
+        local ok, err = store:clearCache()
+        if ok then self.catalog:resetTotals() end
+        return ok, err
+    end
     if kind == "prefetch" then return self.library:clearPrefetch(store) end
     if kind ~= "downloads" then return nil, Errors.new("INVALID_REQUEST", "未知清理项目") end
     local usage, se = store:storageSummary()

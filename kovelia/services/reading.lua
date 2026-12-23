@@ -24,7 +24,7 @@ local function changed() return Errors.new("ACCOUNT_CHANGED", "账号已切换�
 -- opts: bus, library, account (function -> AccountDB store), session, settings (function -> language
 -- settings), screen {w, h}
 function Reading.new(opts)
-    return setmetatable({bus = opts.bus, library = opts.library, account = opts.account, session = opts.session,
+    return setmetatable({catalog = opts.catalog, bus = opts.bus, library = opts.library, account = opts.account, session = opts.session,
         settings = opts.settings, prefetch_count = opts.prefetch_count, screen = opts.screen or {w = 1264, h = 1680}, inflight = {}, manifest_seq = 0, pack_pins = {}}, Reading)
 end
 
@@ -187,7 +187,7 @@ function Reading:offlineBook(store, ref, scope)
             detail.title_zh = progress and Meta.realTitle(progress.title)
         end
     end
-    return book
+    return self.catalog:checkToc(book)
 end
 
 -- A tap on a local entry names a specific revision, including protected archives. Recheck it

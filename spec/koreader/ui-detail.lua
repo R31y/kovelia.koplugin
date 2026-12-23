@@ -20,6 +20,48 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             end
         end
     end
+    local function changedCount(count)
+        local id = "changed" .. count
+        local ref = Identity.book("web", "hameln", id)
+        local function serial(n) h.ctl{op = "serial", key = "hameln/" .. id, count = n, title = id} end
+        serial(9)
+        h.call(function(cb) app.catalog:freshDetail(ref, cb) end)
+        serial(12)
+        local function list(opts) return h.call(function(cb) app.catalog:webList({query = id}, cb, opts) end).items[1] end
+        local item = list()
+        assert(item.total == 12 and app.catalog:cachedDetail(ref).toc_stale, "new list was ignored")
+        assert(app.history:markSeen(ref.key, 12))
+        serial(count)
+        h.ctl{op = "clear_log"}
+        local function open()
+            screens:openDetail(ref, item)
+            return h.page("作品详情")
+        end
+        h.ctl{op = "status", status = 500, prefix = "/api/novel/hameln/" .. id}
+        local failed = open()
+        assert(failed.total == 9 and failed.preview[1] and failed.notice.text == "目录刷新失败，请重试", "refresh lost readable cache")
+        h.tap(failed.buttons.download)
+        assert(h.top().text == "目录刷新失败，请重试" and #app:account():listJobs(ref.key) == 0, "stale range")
+        h.manager:close(h.top()); failed:close()
+        assert(#h.log() == 1 and app:account():getSeen(ref.key) == 12, "failed refresh changed baseline")
+        h.ctl{op = "clear_log"}
+        for _ = 1, 2 do
+            local detail = open()
+            assert(detail.total == count and not detail.snapshot.error and not detail.notice, "site deletion rejected")
+            assert(app:account():getSeen(ref.key) == count, "site baseline")
+            h.tap(detail.buttons.toc); local toc = h.page("目录")
+            assert(#toc.book.toc.chapters == count); toc:close()
+            if count > 0 then
+                h.tap(detail.buttons.download); h.pick("本卷")
+                assert(h.top().text:find("已选 " .. count .. " 话"), "deleted chapters in range"); h.confirm(false)
+            end
+            detail:close()
+            item = list({cache_only = true})
+            assert(#h.log() == 1 and not app.catalog:cachedDetail(ref).toc_stale, "confirmed count refreshed again")
+        end
+        print("PASS catalog: readable 500 fallback, blocked download, list 12 to site " .. count .. ", two opens one request")
+    end
+    changedCount(10); changedCount(0)
     h.tap(screens.root.cells[1])
     local view = h.page("作品详情")
     geometry(view, view.height)

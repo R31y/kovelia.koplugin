@@ -86,7 +86,7 @@ end
 -- Pinned files select the families. A partial range must refresh its original selection,
 -- not create a second job for the subset that happened to succeed.
 function Downloads.update(screens, book)
-    if book.required_total then return screens:error("TOC_REFRESH_FAILED") end
+    if book.toc_stale then return screens:error("TOC_REFRESH_FAILED") end
     local app = screens.app
     local pubs, e = app:account():listPublications(book.ref.key)
     if not pubs then return screens:error(e) end
