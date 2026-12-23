@@ -24,7 +24,7 @@ AccountDB.STATES = {pending = true, in_flight = true, uncertain = true, retry_wa
 AccountDB.STORE_METHODS = {
     integrityCheck = true, accountKey = true,
     getCache = true, putCache = true, invalidateCache = true, clearCache = true, cacheStats = true,
-    getSeen = true, putSeen = true, listSeen = true, resumeCoverage = true, progressOfBooks = true, deleteSearchHistory = true,
+    getSeen = true, putSeen = true, listSeen = true, resumeCoverage = true, progressOfBooks = true, storedWorkTitles = true, deleteSearchHistory = true,
     fragmentTranslators = true, listArchivedPublications = true, storageSummary = true,
     getTocState = true, putTocState = true,
     getProgress = true, recordProgress = true, listRecentProgress = true,
@@ -321,6 +321,27 @@ function AccountDB:progressOfBooks(book_keys)
         for _, row in ipairs(rows) do out[row[1]] = progress_row(row) end
     end
     return out
+end
+
+-- Fallback names for outbox entries without a cached detail or progress. Prefer job metadata,
+-- then active publications, then protected archives. Do not load chapter manifests.
+function AccountDB:storedWorkTitles(keys)
+    local names = {}
+    for start = 1, #keys, 900 do
+        local args = {unpack(keys, start, math.min(start + 899, #keys))}
+        local filter = " WHERE book_key IN (?" .. string.rep(",?", #args - 1) .. ")"
+        local jobs, e = self.db:queryAll("SELECT book_key, spec FROM download_jobs" .. filter .. " ORDER BY updated_at DESC;", args)
+        if not jobs then return nil, e end
+        for _, row in ipairs(jobs) do
+            local spec = decode(row[2])
+            names[row[1]] = names[row[1]] or spec and spec.meta and Meta.workName(spec.meta)
+        end
+        local pubs, pe = self.db:queryAll("SELECT book_key, work_title FROM publications" .. filter
+            .. " AND work_title IS NOT NULL ORDER BY archived, seq DESC;", args)
+        if not pubs then return nil, pe end
+        for _, row in ipairs(pubs) do names[row[1]] = names[row[1]] or Meta.realTitle(row[2]) end
+    end
+    return names
 end
 
 function AccountDB:listRecentProgress(limit)

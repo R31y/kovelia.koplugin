@@ -426,17 +426,18 @@ function Sync:outboxView()
     for i, row in ipairs(rows) do keys[i] = row.target end
     local progress, pe = store:progressOfBooks(keys)
     if not progress then return nil, pe end
+    local missing = {}
     for _, row in ipairs(rows) do
         local ref = Identity.fromKey(row.target)
         local cached = ref and self.catalog:cachedDetail(ref)
         local p = progress[row.target]
-        row.title = cached and Meta.workTitle(cached) or p and p.title
-        if not row.title then
-            local jobs, err = store:listJobs(row.target)
-            if not jobs then return nil, err end
-            local meta = jobs[1] and jobs[1].spec.meta
-            row.title = meta and Meta.workTitle(meta) or row.target
-        end
+        row.title = cached and Meta.workName(cached) or p and Meta.realTitle(p.title)
+        if not row.title then missing[#missing + 1] = row.target end
+    end
+    local names, ne = store:storedWorkTitles(missing)
+    if not names then return nil, ne end
+    for _, row in ipairs(rows) do
+        row.title = row.title or names[row.target] or "未命名作品"
         row.error = row.last_error and JsonFast.decode(row.last_error) or nil
         local group = row.state == "conflict" and view.conflicts or row.state == "failed" and view.failed or view.pending
         group[#group + 1] = row

@@ -69,6 +69,30 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     print("PASS settings: five groups, login and persisted language, translator order, prefetch, density and diagnostics")
 
     local store = app:account()
+    local function outboxTitles()
+        local ref = Identity.book("wenku", nil, "64a0000000000000000000a1")
+        local volume = h.call(function(done) app.catalog:freshDetail(ref, done) end)
+        local pub = h.call(function(done) app.reading:openWenku(volume, "第一卷.epub", {foreground = true}, done) end)
+        assert(not store:getProgress(ref.key) and #store:listJobs(ref.key) == 0)
+        h.plugin:onNetworkDisconnected()
+        assert(app.sync:setFavorite(ref, nil)); assert(app:clearStorage("page_cache"))
+        assert(app.sync:outboxView().pending[1].title == "测试文库", "publication fallback missing")
+        assert(store:archivePublication(pub.pub_id))
+        assert(store:saveJob{job_id = "title", book_key = other.key, state = "done", spec = {meta = {title_jp = "原題"}}})
+        local unknown = Identity.book("web", "kakuyomu", "300")
+        assert(app.sync:setFavorite(other, nil)); assert(app.sync:setFavorite(unknown, nil))
+        local pending, titles = app.sync:outboxView().pending, {}
+        for _, row in ipairs(pending) do titles[row.target] = row.title end
+        assert(titles[ref.key] == "测试文库" and titles[other.key] == "原題" and titles[unknown.key] == "未命名作品")
+        h.tap(view.action_buttons.refresh); h.pick("待发送 3 · 冲突 0 · 失败 0")
+        local list = h.page("同步状态")
+        for _, row in ipairs(list.rows) do assert(row.section or row.text == "测试文库" or row.text == "原題" or row.text == "未命名作品") end
+        list:close()
+        for _, row in ipairs(pending) do assert(store:dropIntent(row.kind, row.target, row.intent_id)) end
+        assert(store:deleteJob("title")); h.plugin:onNetworkConnected()
+        print("PASS sync titles: publication, archive, task and unnamed fallback without internal keys")
+    end
+    outboxTitles()
     local book = h.call(function(done) app.catalog:freshDetail(web, done) end)
     local prefetched = h.call(function(done) app.reading:openChapter(book, "1", {prefetch = true}, done) end)
     screens:openDetail(web); h.page("作品详情"):close()
