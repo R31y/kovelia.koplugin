@@ -67,9 +67,10 @@ local function lineEnd(s, fitted)
     local cut = #fitted + 1
     while cut > 1 do
         local left = previous(s, cut)
-        local a, b = char(s, left), char(s, cut)
+        local a = char(s, left)
+        local right = s:find("%S", cut)
         if a:match("%s") then cut = left
-        elseif opening:find(a, 1, true) or closing:find(b, 1, true) then cut = left
+        elseif opening:find(a, 1, true) or right and closing:find(char(s, right), 1, true) then cut = left
         elseif inWord(s, left) and inWord(s, cut) then
             local start = left
             while start > 1 and inWord(s, previous(s, start)) do start = previous(s, start) end
@@ -82,6 +83,7 @@ end
 
 -- Ask the same shaping engine that paints the line for its exact UTF-8 boundary.
 function Cell:titles(value, x, y, width, size, step, limit)
+    value = value:gsub("　", " ")
     self.lines = {}
     for i = 1, limit do
         local line = text(value, size, true, K.BLACK, width)

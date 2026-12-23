@@ -221,6 +221,10 @@ do
     for _, mark in ipairs(require("util").splitToChars("（【「『")) do
         assert(wrapped("甲乙" .. mark .. "丙丁", "甲乙" .. mark) == "甲乙|" .. mark .. "丙丁", "opening " .. mark)
     end
+    for _, space in ipairs({" ", "　", "  ", " 　"}) do
+        local lines = wrapped("甲乙丙" .. space .. "，丁", "甲乙丙")
+        assert(not lines:find("|，", 1, true) and lines:gsub("[%s|]", "") == "甲乙丙，丁", "spaced punctuation: " .. lines)
+    end
     assert(wrapped("ABCDEFGHI", "ABCD"):gsub("|", "") == "ABCDEFGHI", "oversized word")
     print("PASS title wrapping: words, internal punctuation, CJK line boundaries and overlong words")
 end
