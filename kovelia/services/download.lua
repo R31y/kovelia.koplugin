@@ -13,6 +13,7 @@
 local Packaging = require("kovelia.core.domain.packaging")
 local Hash = require("kovelia.core.infra.hash")
 local Errors = require("kovelia.core.domain.errors")
+local Meta = require("kovelia.domain.novelia_meta")
 local Identity = require("kovelia.domain.identity")
 local Library = require("kovelia.services.library")
 
@@ -52,7 +53,8 @@ end
 -- What a job needs of the work to fetch and pack it after a restart.
 local function book_meta(book, volume_id)
     local d = book.detail or {}
-    local meta = {title_zh = d.title_zh, title_jp = d.title_jp, authors = d.authors, counts = d.counts}
+    local meta = {title_zh = Meta.realTitle(d.title_zh), title_jp = Meta.realTitle(d.title_jp),
+        authors = d.authors, counts = d.counts}
     if volume_id then
         for _, v in ipairs(d.volumes or {}) do
             if v.volume_id == volume_id then meta.volumes = {{volume_id = v.volume_id, counts = v.counts}} end
@@ -135,9 +137,14 @@ function Download:enqueue(book, spec)
     end
     -- The family is fixed before the identity: the same request always names the same job.
     spec.family_key = spec.family_key or ("dl-" .. Download.jobId(book.ref.key, spec):sub(1, 12))
+    spec.title = Meta.realTitle(spec.title)
     spec.meta = book_meta(book, spec.volume_id)
     local id = Download.jobId(book.ref.key, spec)
     local existing = ctx.store:getJob(id)
+    if existing and existing.spec.meta and not Meta.workName(spec.meta) then
+        spec.meta.title_zh = Meta.realTitle(existing.spec.meta.title_zh)
+        spec.meta.title_jp = Meta.realTitle(existing.spec.meta.title_jp)
+    end
     local changed = existing and spec.kind == "volume" and encode_ids(existing.spec.chapter_ids) ~= encode_ids(spec.chapter_ids)
     if existing and not changed and not FINISHED[existing.state] then
         self:pump()
@@ -414,7 +421,7 @@ function Download:_run(run, book)
             local title = spec.title or ""
             if #slices > 1 then title = title .. string.format("（%d/%d）", n, #slices) end
             self.reading:pack(ctx, book, profile, list, {kind = spec.kind, family_key = spec.family_key .. "#" .. n,
-                pinned = true, beyond = run.beyond, title = self.reading.title(book) .. " — " .. title}, function(pub, err)
+                pinned = true, beyond = run.beyond, title = Meta.editionTitle(Meta.workName(book), title)}, function(pub, err)
                 if not self:_current(run) then return end
                 if not pub then return self:_stop(run, err) end
                 job.progress.files = job.progress.files + 1

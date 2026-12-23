@@ -52,9 +52,24 @@ Meta.translators = {sakura = "Sakura", gpt = "GPT", youdao = "有道", baidu = "
 Meta.modes = {{"zh", "中文"}, {"zh_ja", "中文 + 日文对照"}, {"ja_zh", "日文 + 中文对照"}, {"ja", "日文原文"}}
 
 -- Neither access path reads host overrides or strips subtitles like the rasterized title page.
-function Meta.workTitle(item)
+function Meta.realTitle(value)
+    if type(value) ~= "string" then return end
+    local trimmed = value:gsub("　", " "):gsub(" ", " "):match("^%s*(.-)%s*$")
+    if trimmed ~= "" and trimmed ~= "未命名作品" then return value end
+end
+
+function Meta.workName(item)
     local d = item.detail or item
-    return (d.title_zh ~= "" and d.title_zh) or (d.title_jp ~= "" and d.title_jp) or "未命名作品"
+    return Meta.realTitle(d.title_zh) or Meta.realTitle(d.title_jp) or Meta.realTitle(d.title)
+end
+
+-- Only presentation may synthesize a name for an unknown work.
+function Meta.workTitle(item)
+    return Meta.workName(item) or "未命名作品"
+end
+
+function Meta.editionTitle(name, part)
+    return name and (name .. " — " .. part) or part
 end
 
 function Meta.publicationTitle(pub)

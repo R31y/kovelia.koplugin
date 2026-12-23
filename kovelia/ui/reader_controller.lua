@@ -128,16 +128,26 @@ function Controller:book(done)
             end
             -- Neighbours are looked for under the open book's own profile (rebuilt from its key), the
             -- work's data from a download of the work under that profile when there is one.
-            local meta
-            for _, job in ipairs(store:listJobs() or {}) do
-                local spec = job.spec or {}
-                if job.book_key == pub.book_key and spec.profile and spec.profile.key == pub.profile_key
-                    and type(spec.meta) == "table" then
-                    meta = spec.meta
-                    if pub.family_key:sub(1, #(spec.family_key or "") + 1) == (spec.family_key or "") .. "#" then break end
+            local meta, name = {}, nil
+            for _, job in ipairs(store:listJobs(pub.book_key) or {}) do
+                local spec = job.spec
+                if spec.meta then
+                    name = name or Meta.workName(spec.meta)
+                    if spec.profile and spec.profile.key == pub.profile_key then
+                        meta = spec.meta
+                        if Meta.workName(meta) and pub.family_key:sub(1, #(spec.family_key or "") + 1) == (spec.family_key or "") .. "#" then break end
+                    end
                 end
             end
-            return keep({ref = ref, detail = meta or {}, toc = {chapters = chapters},
+            if not Meta.workName(meta) then
+                name = name or Meta.realTitle(pub.work_title)
+                if not name then
+                    local progress = store:getProgress(pub.book_key)
+                    name = progress and Meta.realTitle(progress.title)
+                end
+                meta.title_zh = name
+            end
+            return keep({ref = ref, detail = meta, toc = {chapters = chapters},
                 fixed_profile = Language.fromKey(ref.kind, pub.profile_key)})
         end
         if self.app.bus:isNetworkDown() then return keep(nil) end

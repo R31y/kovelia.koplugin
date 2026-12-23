@@ -70,6 +70,46 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     print("PASS reader menu: seven actions, 0 SQL/opens, TouchMenu taps, Dispatcher TOC and switch language")
     reader:onClose()
     assert(h.app:setLanguageSettings({mode = "zh", translators = {"sakura", "gpt", "youdao"}}))
+    local function nativeHistory()
+        local app, store = h.app, h.app:account()
+        local ref = Identity.book("web", "hameln", "native")
+        local title, chapter = "作品 — 副题", "一话 — 后篇"
+        h.ctl{op = "serial", key = "hameln/native", count = 3, title = title, chapter_title = chapter}
+        assert(app:setUiPref("prefetch_count", 0))
+        local page = h.screens:openDetail(ref); h.page("作品详情")
+        h.screens:readTarget(page.book, "2"); local opened = h.reader()
+        local single = h.plugin.port().publication
+        h.wait(function() return store:getProgress(ref.key) end, "initial checkpoint")
+        assert(single.work_title == title and store:getProgress(ref.key).title == title)
+        opened:onClose()
+        -- The port deliberately retains context until a different work is opened.
+        local other = h.screens:openDetail(Identity.book("web", "hameln", "100")); h.page("作品详情")
+        h.tap(other.primary); h.reader():onClose()
+        assert(app:clearStorage("page_cache")); assert(app:setUiPref("prefetch_count", 1))
+        assert(not app.catalog:cachedDetail(ref) and #store:listJobs(ref.key) == 0)
+        require("apps/reader/readerui"):showReader(single.path); opened = h.reader(); idle(opened)
+        assert(not h.plugin.port().context)
+        dispatch("prev_chapter")
+        local function current(id)
+            h.wait(function() return h.plugin.port().ready and h.plugin.port():position().chapter_id == id end, "chapter " .. id)
+            local pub = h.plugin.port().publication
+            assert(pub.work_title == title and pub.title == title .. " — " .. chapter, "native history lost work title")
+        end
+        current("1")
+        h.wait(function() return store:getProgress(ref.key).chapter_id == "1" end, "previous checkpoint")
+        assert(store:getProgress(ref.key).title == title)
+        dispatch("next_chapter"); current("2")
+        local function third() return app.library:findChapter(store, ref.key, "3", single.profile_key) end
+        h.wait(third, "next chapter prefetch"); assert(third().work_title == title)
+        local before = h.reader()
+        before.kovelia.reader_controller:switchLanguage({first_translator = "gpt"}, true)
+        h.wait(function() return h.plugin.port().ready and h.plugin.port().publication.profile_key ~= single.profile_key end, "translator")
+        current("2"); h.reader():onClose()
+        assert(store:getProgress(ref.key).title == title and #store:listJobs(ref.key) == 0)
+        assert(app:setLanguageSettings({mode = "zh", translators = {"sakura", "gpt", "youdao"}}))
+        print("PASS native history: no task or cached detail, previous, next, prefetch, translator and checkpoint titles")
+    end
+    nativeHistory()
     local detail = h.screens:openDetail(Identity.book("wenku", nil, "64a0000000000000000000a1"))
     h.wait(function() return h.top() == detail and not detail.loading end, "wenku detail")
     h.tap(detail.primary); reader = h.reader(); idle(reader)

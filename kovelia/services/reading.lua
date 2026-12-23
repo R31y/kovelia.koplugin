@@ -180,8 +180,12 @@ function Reading:offlineBook(store, ref, scope)
     end
     local first = downloads[book.first_downloaded]
     book.fixed_profile = profiles[first.profile_key]
-    if not detail.title_zh and not detail.title_jp then
-        detail.title_zh = first.work_title or ref.novel_id
+    if not Meta.workName(detail) then
+        detail.title_zh = Meta.realTitle(first.work_title)
+        if not detail.title_zh then
+            local progress = store:getProgress(ref.key)
+            detail.title_zh = progress and Meta.realTitle(progress.title)
+        end
     end
     return book
 end
@@ -229,7 +233,7 @@ function Reading.originalProfile(kind)
     return Language.original(kind or "web")
 end
 
-local title_of = Meta.workTitle
+local title_of = Meta.workName
 
 local function author_of(book)
     local names = {}
@@ -396,7 +400,7 @@ function Reading:openChapter(book, chapter_id, opts, done)
         on_job = on_job}, function(f, fe, packed)
         if not f then return finish(nil, fe) end
         local meta = {kind = "chapter", family_key = chapter_id, pinned = false, foreground = entry.foreground,
-            title = title_of(book) .. " — " .. (f.title or chapter_id), on_job = on_job}
+            title = Meta.editionTitle(title_of(book), f.title or chapter_id), on_job = on_job}
         if not packed then return self:pack(ctx, book, profile, {f}, meta, finish) end
         local committed, me = self.library:commitPublication(ctx.store, {book_key = book.ref.key, work_title = title_of(book), kind = meta.kind,
             family_key = chapter_id, profile_key = profile.key, title = meta.title,
@@ -500,7 +504,7 @@ function Reading:openWenku(book, volume_id, opts, done)
         if not self:valid(ctx) then return done(nil, changed()) end
         if not res then return done(nil, err) end
         local committed, me = self.library:commitPublication(ctx.store, {book_key = book.ref.key, work_title = title_of(book), kind = "wenku",
-            family_key = volume_id, profile_key = profile.key, title = title_of(book) .. " — " .. volume_id, chapters = {},
+            family_key = volume_id, profile_key = profile.key, title = Meta.editionTitle(title_of(book), volume_id), chapters = {},
             pinned = true, format = res.format}, res.path, res.sha256, res.bytes)
         if not committed then return done(nil, me) end
         done(committed)
@@ -515,5 +519,4 @@ function Reading:profileChanged(profile)
 end
 
 Reading.EPUB_LANG = EPUB_LANG
-Reading.title = title_of
 return Reading

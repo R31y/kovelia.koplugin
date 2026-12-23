@@ -541,6 +541,11 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         assert(single.title == title .. " — " .. chapter, single.title)
         local task = assert(app.download:enqueue(work, {kind = "range", title = chapter, chapter_ids = {"1"}}))
         h.wait(function() return store:getJob(task.job_id).state == "done" end, "work title download")
+        work.detail.title_zh, work.detail.title_jp = "未命名作品", "　"
+        local again = assert(app.download:enqueue(work, {kind = "range", title = chapter, chapter_ids = {"1"}}))
+        assert(again.job_id == task.job_id and again.spec.meta.title_zh == title, "job title overwritten")
+        h.wait(function() return store:getJob(task.job_id).state == "done" end, "work title repack")
+        for _, pub in ipairs(store:listPublications(ref.key)) do assert(pub.work_title == title and pub.title == single.title) end
         h.plugin:onNetworkDisconnected()
         assert(app:clearStorage("page_cache")); assert(not app.catalog:cachedDetail(ref))
         local function checkShelf(tab)

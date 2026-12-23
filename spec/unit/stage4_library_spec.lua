@@ -59,6 +59,27 @@ return function(t)
         t.ok(exists(r3.path) and exists(r4.path))
     end)
 
+    t.test("Work titles: missing names cannot overwrite publications or progress", function()
+        local store, lib = account(), Library.new{}
+        local m = meta("titles")
+        local name = "作品 — 副题"
+        m.work_title = name
+        local pub = assert(lib:commitPublication(store, m, staged("t1", "X"), "sha-title", 1))
+        local p = {book_key = pub.book_key, kind = "web", provider_id = "hameln", novel_id = "1", title = name}
+        assert(store:recordProgress(p))
+        for i, bad in ipairs({"", "　", "未命名作品", " 未命名作品 "}) do
+            m.work_title, p.title = bad, bad
+            local again = assert(lib:commitPublication(store, m, staged("repeat" .. i, "X"), "sha-title", 1))
+            assert(again.work_title == name, "publication title overwritten")
+            assert(store:recordProgress(p)); assert(store:getProgress(pub.book_key).title == name, "progress title overwritten")
+        end
+        assert(store:removePublication(pub.pub_id)); assert(store:restoreArchivedPublication(pub))
+        local archived = store:getPublication(pub.pub_id)
+        assert(archived.archived and archived.work_title == name)
+        assert(store:removePublication(pub.pub_id)); pub.work_title = "未命名作品"
+        assert(store:restoreArchivedPublication(pub)); t.eq(store:getPublication(pub.pub_id).work_title, nil)
+    end)
+
     t.test("Library: the same content is one file; a re-commit only renews it", function()
         local store = account()
         local lib = Library.new{}

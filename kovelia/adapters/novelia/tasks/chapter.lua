@@ -10,6 +10,7 @@ local Errors = require("kovelia.core.domain.errors")
 local Api = require("kovelia.adapters.novelia.tasks.api")
 local Render = require("kovelia.adapters.novelia.chapter_render")
 local Trust = require("kovelia.adapters.novelia.trust")
+local Meta = require("kovelia.domain.novelia_meta")
 local Pack = require("kovelia.adapters.novelia.tasks.pack")
 local Publication = require("kovelia.domain.publication")
 
@@ -116,7 +117,7 @@ function Chapter.run(ctx, payload)
             pack_assets[i] = {name = a.name, path = a.path, media_type = a.media_type, content_revision = a.content_revision}
         end
         local pe2
-        packed, pe2 = Pack.run(ctx, {title = (m.title or "") .. " — " .. (title or payload.chapter_id), author = m.author,
+        packed, pe2 = Pack.run(ctx, {title = Meta.editionTitle(m.title, title or payload.chapter_id), author = m.author,
             book_id = m.book_id, source_url = m.source_url, language = Publication.EPUB_LANG[profile.mode],
             revision = Publication.revision(profile.key, {{chapter_id = payload.chapter_id, content_revision = revision}}),
             chapters = {{chapter_key = payload.chapter_id, title = title, path = path, content_revision = revision}},

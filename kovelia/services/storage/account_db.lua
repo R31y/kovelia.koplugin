@@ -8,6 +8,7 @@
 -- so a receipt settles the row only when it answers the current intent, and nothing is sent for a
 -- target while an older request is outstanding. `readback` marks a write whose outcome is unknown: the
 -- next attempt reads the site first, whatever state the row passes through until then.
+local Meta = require("kovelia.domain.novelia_meta")
 local Publication = require("kovelia.domain.publication")
 local Schema = require("kovelia.services.storage.schema")
 local JsonFast = require("kovelia.core.infra.json_fast")
@@ -366,7 +367,7 @@ function AccountDB:recordProgress(progress, intent)
             ON CONFLICT(book_key) DO UPDATE SET title = COALESCE(excluded.title, progress.title),
                 chapter_id = excluded.chapter_id, position = excluded.position, updated_at = excluded.updated_at,
                 local_seq = progress.local_seq + 1;]],
-            progress.book_key, progress.kind, progress.provider_id, progress.novel_id, progress.title,
+            progress.book_key, progress.kind, progress.provider_id, progress.novel_id, Meta.realTitle(progress.title),
             progress.chapter_id, progress.position and encode(progress.position) or nil, now)
         if not ok then return nil, e end
         -- The publication being read is the most recently used one (prefetch LRU), in the same transaction.
@@ -710,7 +711,7 @@ function AccountDB:commitPublication(p, keep)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM publications))
             ON CONFLICT(pub_id) DO UPDATE SET pinned = MAX(pinned, excluded.pinned), archived = 0,
                 work_title = COALESCE(excluded.work_title, work_title), accessed_at = excluded.accessed_at, created_at = excluded.created_at, seq = excluded.seq;]],
-            p.pub_id, p.book_key, p.kind, p.family_key, p.profile_key, p.revision, p.path, p.format, p.bytes, p.title, p.work_title,
+            p.pub_id, p.book_key, p.kind, p.family_key, p.profile_key, p.revision, p.path, p.format, p.bytes, Meta.realTitle(p.title), Meta.realTitle(p.work_title),
             encode(p.chapters or {}), p.pinned and 1 or 0, now, now)
         if not ok then return nil, e end
         local rows, re = d:queryAll("SELECT " .. PUB_COLS .. [[ FROM publications
@@ -817,7 +818,7 @@ function AccountDB:restoreArchivedPublication(p)
     return self.db:run([[INSERT INTO publications(pub_id, book_key, kind, family_key, profile_key, revision, path, format,
             bytes, title, work_title, chapters, pinned, archived, created_at, accessed_at, seq)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM publications));]],
-        p.pub_id, p.book_key, p.kind, p.family_key, p.profile_key, p.revision, p.path, p.format, p.bytes, p.title, p.work_title,
+        p.pub_id, p.book_key, p.kind, p.family_key, p.profile_key, p.revision, p.path, p.format, p.bytes, Meta.realTitle(p.title), Meta.realTitle(p.work_title),
         encode(p.chapters), p.pinned and 1 or 0, p.created_at, p.accessed_at)
 end
 
