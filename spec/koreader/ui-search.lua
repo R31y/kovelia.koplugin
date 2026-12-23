@@ -49,7 +49,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(view.__kovelia_grid and #view.cells == 8 and view.cells[1].child.caption and not view.cells[1].child.progress)
     h.tap(view.cells[1], "hold"); h.pick("下载")
     h.wait(function() return h.top().title == "选择卷 · 测试文库" end, "wenku download volumes")
-    h.pick("第一卷.epub"); assert(h.top().ok_text == "下载" and h.top().text:find("测试文库")); h.confirm(false)
+    h.pick("第 1 卷"); assert(h.top().ok_text == "下载" and h.top().text:find("测试文库")); h.confirm(false)
     h.plugin:onNetworkDisconnected()
     h.tap(view.cells[1], "hold")
     for _, row in ipairs(h.top().rows) do assert(row.text ~= "下载") end

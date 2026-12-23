@@ -57,7 +57,7 @@ local function book_meta(book, volume_id)
         authors = d.authors, counts = d.counts}
     if volume_id then
         for _, v in ipairs(d.volumes or {}) do
-            if v.volume_id == volume_id then meta.volumes = {{volume_id = v.volume_id, counts = v.counts}} end
+            if v.volume_id == volume_id then meta.volumes = {{volume_id = v.volume_id, label = v.label, counts = v.counts}} end
         end
     end
     return meta

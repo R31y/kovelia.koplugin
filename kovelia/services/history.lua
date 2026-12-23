@@ -2,6 +2,7 @@
 -- from a host sidecar. The catalog owns all network requests and account-scoped page caching.
 local Errors = require("kovelia.core.domain.errors")
 local Identity = require("kovelia.domain.identity")
+local Volume = require("kovelia.domain.volume")
 local Meta = require("kovelia.domain.novelia_meta")
 local Toc = require("kovelia.domain.toc")
 
@@ -78,6 +79,7 @@ local function local_item(history, store, p, site)
         item.total = math.max(toc_total, type(item.total) == "number" and item.total or 0)
         if item.ordinal then item.ratio = item.ordinal / item.total end
     elseif p.kind == "wenku" then
+        item.volume_label = item.target and Volume.labelOf(d, item.target)
         for i, volume in ipairs(d.volumes or {}) do
             if volume.volume_id == item.target then
                 item.volume_index, item.volumes_count, item.ratio = i, #d.volumes, i / #d.volumes

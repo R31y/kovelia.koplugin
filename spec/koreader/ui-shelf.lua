@@ -215,7 +215,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(app.sync:recordReading(wenku.ref, nil, {pub_id = first.pub_id}, first.title))
     h.tap(view.action_buttons.refresh)
     view = h.page("书架")
-    assert(view.lead.book.kind == "wenku" and view.lead.subtitle:find("第 1 / 2 卷", 1, true))
+    assert(view.lead.book.kind == "wenku" and view.lead.subtitle:find("第 1 卷 · 共 2 卷", 1, true))
     h.tap(view.lead_button)
     local reader = ready()
     assert(reader.document.file == first.path and h.plugin.port():position().volume_id == "第一卷.epub")

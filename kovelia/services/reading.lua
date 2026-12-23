@@ -7,6 +7,7 @@
 -- result that arrives after a sign-in, sign-out or account switch is dropped, never written into the
 -- account that is current then. While a sign-in is being verified no operation starts.
 local Identity = require("kovelia.domain.identity")
+local Volume = require("kovelia.domain.volume")
 local Meta = require("kovelia.domain.novelia_meta")
 local Toc = require("kovelia.domain.toc")
 local Language = require("kovelia.domain.language")
@@ -168,7 +169,6 @@ function Reading:offlineBook(store, ref, scope)
         if not first then return nil, Errors.new("NOT_CACHED", "没有可用的下载章节") end
         book.first_downloaded = first.id
     else
-        table.sort(ids)
         local counts = volume_counts(jobs)
         detail.volumes = {}
         for i, id in ipairs(ids) do
@@ -176,7 +176,14 @@ function Reading:offlineBook(store, ref, scope)
             detail.volumes[i] = {volume_id = id, title = pub.title, counts = counts[id],
                 profile_key = pub.profile_key, format = pub.format}
         end
-        book.first_downloaded = ids[1]
+        Volume.arrange(detail.volumes, detail.title_jp)
+        for _, volume in ipairs(detail.volumes) do
+            -- The label given among all volumes of the work beats one derived from the downloaded few.
+            local prefix = Meta.editionTitle(downloads[volume.volume_id].work_title, "")
+            local label = prefix ~= "" and volume.title and volume.title:sub(1, #prefix) == prefix and volume.title:sub(#prefix + 1)
+            if label and label ~= "" and label ~= volume.volume_id then volume.label = label end
+        end
+        book.first_downloaded = detail.volumes[1].volume_id
     end
     local first = downloads[book.first_downloaded]
     book.fixed_profile = profiles[first.profile_key]
@@ -504,7 +511,7 @@ function Reading:openWenku(book, volume_id, opts, done)
         if not self:valid(ctx) then return done(nil, changed()) end
         if not res then return done(nil, err) end
         local committed, me = self.library:commitPublication(ctx.store, {book_key = book.ref.key, work_title = title_of(book), kind = "wenku",
-            family_key = volume_id, profile_key = profile.key, title = Meta.editionTitle(title_of(book), volume_id), chapters = {},
+            family_key = volume_id, profile_key = profile.key, title = Meta.editionTitle(title_of(book), Volume.labelOf(book.detail, volume_id)), chapters = {},
             pinned = true, format = res.format}, res.path, res.sha256, res.bytes)
         if not committed then return done(nil, me) end
         done(committed)

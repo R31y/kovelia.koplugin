@@ -3,6 +3,7 @@
 -- The web detail keeps the decoded `toc` entries as they are ({titleJp, titleZh, chapterId, createAt});
 -- domain/toc.lua consumes that shape, and passing it through avoids a second copy of 600+ entries.
 local Identity = require("kovelia.domain.identity")
+local Volume = require("kovelia.domain.volume")
 local Errors = require("kovelia.core.domain.errors")
 
 local Models = {}
@@ -117,7 +118,7 @@ function Models.wenku_detail(dto, ctx)
         cover = text(dto.cover), authors = strings(dto.authors), artists = strings(dto.artists),
         keywords = strings(dto.keywords), publisher = text(dto.publisher), imprint = text(dto.imprint),
         latest_publish_at = num(dto.latestPublishAt), level = text(dto.level), intro = text(dto.introduction) or "",
-        web_ids = strings(dto.webIds), volumes = volumes, visited = num(dto.visited), favored = text(dto.favored)}
+        web_ids = strings(dto.webIds), volumes = Volume.arrange(volumes, text(dto.title)), visited = num(dto.visited), favored = text(dto.favored)}
 end
 
 local TRANSLATIONS = {baidu = "baiduParagraphs", youdao = "youdaoParagraphs", gpt = "gptParagraphs",

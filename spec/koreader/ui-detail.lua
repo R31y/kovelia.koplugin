@@ -101,7 +101,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(screens.root.cells[1])
     local view = h.page("作品详情")
     geometry(view, view.height)
-    assert(not view.dithered and not view.buttons.favorite.callback and not view.buttons.comments.subtitle)
+    assert(not view.dithered and not view.buttons.comments.subtitle)
+    h.tap(view.buttons.favorite); assert(h.top().ok_text == "登录" and h.top().text:find("需要先登录", 1, true)); h.confirm(false)
     assert(view.primary.label_widget.fgcolor == K.WHITE and view.preview[1].ordinal == 1)
     assert(app:account():getSeen(web.key) == 8)
     for _, req in ipairs(h.log()) do assert(not req.path:find("comment")) end

@@ -76,6 +76,12 @@ function Browse.shelf(book, tab)
     if tab == "follow" then
         card.left = n and ("读到第 " .. n .. " 话") or book.progress and "读到 —" or "未读"
     elseif book.site_only then card.left = "网站记录"
+    elseif volume and (book.volume_label or book.progress) then
+        -- Volumes are named, not counted: side stories and bonus files share the list.
+        local label = book.volume_label or "在读"
+        card.left = label .. (total and " · 共 " .. total .. unit or "")
+        card.short_left = {label}
+        card.progress = book.ratio
     elseif n or book.progress then
         card.left = string.format("第 %s / %s%s", n or "—", total or "—", unit)
         local compact = (n or "—") .. "/" .. (total or "—")

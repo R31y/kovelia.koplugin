@@ -7,6 +7,7 @@ local Browse = require("kovelia.domain.browse")
 local Messages = require("kovelia.core.ui.messages")
 local Identity = require("kovelia.domain.identity")
 local Language = require("kovelia.domain.language")
+local Volume = require("kovelia.domain.volume")
 local Meta = require("kovelia.domain.novelia_meta")
 local Toc = require("kovelia.domain.toc")
 
@@ -483,20 +484,21 @@ function Screens:readDownloaded(ref, scope)
 end
 
 -- Explicit chapter/volume taps use the displayed catalog, not the shelf's offline resume target.
-function Screens:readTarget(book, target)
-    return self:_resume(book, target, nil, true)
+-- original: a web work without any translation, read in Japanese without changing the settings.
+function Screens:readTarget(book, target, original)
+    return self:_resume(book, target, nil, true, nil, nil, original)
 end
 
-local function missingTranslation(screens, detail, settings, retry)
+local function missingTranslation(screens, detail, settings, code, retry)
     local choices = {{text = "读日文原文", callback = function() retry() end}}
     for _, name in ipairs(Language.alternatives(detail.counts, settings)) do
         choices[#choices + 1] = {text = "改用 " .. Meta.translators[name], callback = function() retry(name) end}
     end
     choices[#choices + 1] = {text = "取消", callback = function() end}
-    screens:menu(Messages.text("NO_CHAPTER_TRANSLATION"), choices)
+    screens:menu(Messages.text(code), choices)
 end
 
-function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, on_change)
+function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, on_change, original)
     local app, ref = self.app, book.ref
     local account, generation, view = app:account(), self.generation, nil
     local session_generation = app.session.generation
@@ -524,8 +526,26 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, 
         end
         local conflict = not explicit and not resolving_conflict and ref.kind == "web" and not app:isOffline() and app.sync:conflict(ref)
         if conflict then return self:resolveConflict(book, conflict, on_opened, on_change) end
-        local opts = {foreground = true, downloaded = detail.offline_fallback}
+        local opts = {foreground = true, downloaded = detail.offline_fallback, profile = original and Language.original("web") or nil}
         local candidate, ready
+        -- Only a wait long enough to notice gets a window; tapping it away gives the open up.
+        local wait, shown
+        local function waited()
+            UIManager:unschedule(wait)
+            if shown then shown.dismiss_callback = nil; UIManager:close(shown); shown = nil end
+        end
+        wait = function()
+            if not live() then return end
+            local name = ref.kind == "wenku" and Volume.labelOf(detail.detail, target)
+            shown = require("ui/widget/infomessage"):new{text = (name and "正在下载 " .. name or "正在打开") .. "…\n点一下取消", dismiss_callback = function()
+                shown = nil
+                if self.open_request == request then self.open_request = nil end
+                if opts.job then app.bus:cancel(opts.job) end
+            end}
+            self.windows[shown] = true
+            UIManager:show(shown)
+        end
+        opts.on_job = function(job) opts.job = job end
         -- Retry inside this request so the original target, account and pending conflict still apply.
         local function retry(name)
             if not live() then return end
@@ -538,13 +558,20 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, 
             else
                 candidate, opts.profile = nil, Language.original("web")
             end
+            UIManager:scheduleIn(0.4, wait)
             app.reading:openChapter(detail, target, opts, ready)
         end
         ready = function(pub, e)
+            waited()
             if not live() then return end
             if not pub then
-                if e and e.code == "NO_CHAPTER_TRANSLATION" then
-                    return missingTranslation(self, detail.detail, candidate or app:languageSettings(), retry)
+                if e and ref.kind == "web" and (e.code == "NO_CHAPTER_TRANSLATION" or e.code == "NO_SELECTED_TRANSLATION") then
+                    -- Continuing a chapter last read in the original stays there.
+                    local progress = not explicit and not resolving_conflict and account:getProgress(ref.key)
+                    local last = progress and progress.chapter_id == target and progress.position and progress.position.pub_id
+                        and account:getPublication(progress.position.pub_id)
+                    if last and last.profile_key == Language.original("web").key and opts.profile == nil then return retry() end
+                    return missingTranslation(self, detail.detail, candidate or app:languageSettings(), e.code, retry)
                 end
                 return self:error(e)
             end
@@ -579,6 +606,7 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, 
             detail.fixed_profile = profile
             return ready(pub, e)
         end
+        UIManager:scheduleIn(0.4, wait)
         if ref.kind == "web" then app.reading:openChapter(detail, target, opts, ready)
         else app.reading:openWenku(detail, target, opts, ready) end
     end

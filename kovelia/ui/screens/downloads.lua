@@ -1,5 +1,6 @@
 local UIManager = require("ui/uimanager")
 local Rows = require("kovelia.core.ui.rows")
+local Volume = require("kovelia.domain.volume")
 local Meta = require("kovelia.domain.novelia_meta")
 local Identity = require("kovelia.domain.identity")
 local Language = require("kovelia.domain.language")
@@ -100,7 +101,7 @@ function Downloads.update(screens, book)
                 local profile = Language.fromKey(book.ref.kind, pub.profile_key)
                 if not profile then return screens:error("INVALID_LANGUAGE") end
                 spec = {profile = profile, kind = pub.kind, family_key = family, volume_id = volume,
-                    title = volume or "更新已下载内容", refresh = true, chapter_ids = not volume and {} or nil}
+                    title = volume and Volume.labelOf(book.detail, volume) or "更新已下载内容", refresh = true, chapter_ids = not volume and {} or nil}
                 specs[#specs + 1], families[id] = spec, spec
                 spec.members = {}
             end
@@ -215,7 +216,7 @@ function Downloads.open(screens)
                 callback = function() actions(g) end}
             for _, job in ipairs(g.jobs) do
                 waiting = waiting or job.display_state == "retry_wait"
-                rows[#rows + 1] = {text = job.spec.title or job.spec.volume_id or "下载任务", job = job,
+                rows[#rows + 1] = {text = job.spec.title or job.spec.volume_id and Volume.labelOf(nil, job.spec.volume_id) or "下载任务", job = job,
                     subtitle = status(job, app.clock()), callback = function() actions(g, job) end}
             end
             for _, pub in ipairs(g.pubs) do

@@ -5,6 +5,7 @@ local Rows = require("kovelia.core.ui.rows")
 local Messages = require("kovelia.core.ui.messages")
 local Meta = require("kovelia.domain.novelia_meta")
 local Language = require("kovelia.domain.language")
+local Volume = require("kovelia.domain.volume")
 local Catalog = require("kovelia.ui.screens.toc")
 local Downloads = require("kovelia.ui.screens.downloads")
 local Center = require("ui/widget/container/centercontainer")
@@ -96,7 +97,9 @@ end
 function Detail:_progress(w)
     local n = self.current
     local ratio = n and n / self.total or 0
-    local text = n and string.format("本机读到 第 %d / %d %s", n, self.total, self.unit) or "未读"
+    local text = "未读"
+    if n and self.book.toc then text = string.format("本机读到 第 %d / %d %s", n, self.total, self.unit)
+    elseif n then text = "本机读到 " .. Volume.label(self.book.detail.volumes[n]) end
     local left, right = line(text, math.floor(w * 0.6), 13), line(n and math.floor(ratio * 100) .. "%" or "", px(56), 14, true)
     local gap = px(10)
     return slot(w, px(36), H:new{align = "center", left, K.hspace(gap),
@@ -106,6 +109,11 @@ end
 function Detail:favorite()
     local screens, ref = self.screens, self.book.ref
     local app = screens.app
+    if not app.session:isSignedIn() or app.session:isExpired() then
+        return screens:confirm("收藏保存在 Novelia 账号中，需要先登录。", function()
+            screens:loginDialog(function() if not self.closed then self.reload() end end)
+        end, {ok_text = "登录"})
+    end
     if not app.sync:canWriteFavorites() then return end
     app.catalog:folders(function(folders, e)
         if self.closed then return end
@@ -159,8 +167,9 @@ local function volumeStatus(app, book)
 end
 
 local function confirmVolume(screens, book, id, profile)
-    local spec = {kind = "wenku", volume_id = id, family_key = id, title = id, profile = profile}
-    screens:confirm(screens:downloadTitle(book) .. "\n下载「" .. id .. "」？", function()
+    local label = Volume.labelOf(book.detail, id)
+    local spec = {kind = "wenku", volume_id = id, family_key = id, title = label, profile = profile}
+    screens:confirm(screens:downloadTitle(book) .. "\n下载「" .. label .. "」？", function()
         local job, e = screens.app.download:enqueue(book, spec)
         if not job then return screens:error(e) end
         screens:notify("已加入下载队列")
@@ -172,7 +181,7 @@ function Detail:volumeMenu(i)
     local id, profile = book.detail.volumes[i].volume_id, self.profiles[i]
     if not profile then return screens:error(self.errors[i]) end
     if self.downloaded[i] then
-        return Downloads.remove(screens, book.ref.key, id, function() self:downloadsChanged() end, {volume_id = id, profile_key = profile.key})
+        return Downloads.remove(screens, book.ref.key, Volume.labelOf(book.detail, id), function() self:downloadsChanged() end, {volume_id = id, profile_key = profile.key})
     end
     confirmVolume(screens, book, id, profile)
 end
@@ -181,7 +190,7 @@ local function volumePicker(screens, book, profiles, downloaded, detail)
     local choices = {}
     for i, v in ipairs(book.detail.volumes) do
         if detail or profiles[i] and not downloaded[i] then
-            choices[#choices + 1] = {text = v.volume_id, value = downloaded[i] and "已下载", callback = function()
+            choices[#choices + 1] = {text = Volume.label(v), value = downloaded[i] and "已下载", callback = function()
                 if detail then return detail:volumeMenu(i) end
                 confirmVolume(screens, book, v.volume_id, profiles[i])
             end}
@@ -236,7 +245,8 @@ function Detail:_actions(w)
     if pending then folder = pending.folder_id end
     local subtitle = folder and app.catalog:folderName(ref.kind, folder)
     if pending then subtitle = (subtitle and subtitle .. " · " or "") .. "待发送" end
-    add("favorite", folder and "★ 已收藏" or "收藏", subtitle, app.sync:canWriteFavorites() and not app.session:isExpired()
+    local signed = app.session:isSignedIn() and not app.session:isExpired()
+    add("favorite", folder and "★ 已收藏" or "收藏", subtitle, (not signed or app.sync:canWriteFavorites())
         and function() self:favorite() end or nil)
     local comments = app.catalog:commentCount(ref)
     add("comments", "评论", comments and comments .. " 条", function()
@@ -279,7 +289,7 @@ function Detail:read(i, resume)
     if self.total == 0 then return self.screens:error("NO_CHAPTER") end
     local id = book.toc and book.toc.chapters[i].id or book.detail.volumes[i].volume_id
     if resume and i == self.current then return self.screens:resumeBook(book) end
-    self.screens:readTarget(book, id)
+    self.screens:readTarget(book, id, resume and self.original_only)
 end
 
 function Detail:_primary(w)
@@ -289,10 +299,32 @@ function Detail:_primary(w)
     if self.book.downloaded_ordinals and not self.snapshot.downloaded_set[self.book.toc.chapters[start].id] then
         start = self.book.downloaded_ordinals[1]
     end
-    local label = start == self.current and ("继续阅读 · 第 " .. self.current .. " " .. self.unit)
-        or (self.book.toc and "开始阅读" or "开始阅读 · 第 1 卷")
-    self.primary = K.primaryButton{width = w, height = px(56) - 2 * px(2), text = label .. " · " .. mode,
-        show_parent = self, enabled = self.total > 0, callback = function() if not self.closed then self:read(start, true) end end}
+    local enabled, label = self.total > 0
+    self.original_only = false
+    if self.book.toc then
+        label = start == self.current and ("继续阅读 · 第 " .. self.current .. " " .. self.unit) or "开始阅读"
+        local profile, err = self.screens.app.reading:profile(self.book)
+        if profile then label = label .. " · " .. mode
+        elseif err.code == "NO_SELECTED_TRANSLATION" and next(self.book.detail.counts or {})
+            and not next(Language.availableFromCounts(self.book.detail.counts)) then
+            self.original_only = true
+            label = (start == self.current and "继续读日文原文 · 第 " .. self.current .. " " .. self.unit or "读日文原文") .. "（还没有中文译文）"
+        end
+    else
+        -- The first volume that can be read, by its own name: the list starts with whatever was sorted first.
+        if not self.current then
+            start = nil
+            for i = 1, self.total do if self.profiles[i] then start = i; break end end
+        end
+        if start then
+            label = (start == self.current and "继续阅读 · " or "开始阅读 · ") .. Volume.label(self.book.detail.volumes[start]) .. " · " .. mode
+        else
+            local err = self.errors[1]
+            enabled, label = false, err and err.code ~= "NO_VOLUME_TRANSLATION" and Messages.text(err) or "还没有中文译文"
+        end
+    end
+    self.primary = K.primaryButton{width = w, height = px(56) - 2 * px(2), text = label,
+        show_parent = self, enabled = enabled, callback = function() if not self.closed then self:read(start, true) end end}
     return self.primary
 end
 
@@ -360,10 +392,13 @@ function Detail:renderBody(width, height)
             row = self:_tocChapter(Catalog.chapterRow(screens, book, self.snapshot, book.toc.chapters[i]), w)
         else
             local volume = book.detail.volumes[i]
-            local text = self.errors[i] and Messages.text(self.errors[i]) or coverage(volume.counts)
-            local label = (self.downloaded[i] and "已下载 · " or "") .. text
-            local side = math.floor(w * 0.55)
-            local title = line(i .. "  " .. volume.volume_id, w - side, 15, i == self.current)
+            local err, most = self.errors[i], 0
+            for _, n in pairs(volume.counts or {}) do most = math.max(most, n) end
+            local label = self.downloaded[i] and "已下载" or err and (err.code == "NO_VOLUME_TRANSLATION" and "暂无译文" or Messages.text(err))
+                or volume.total and most > 0 and most < volume.total and "已译 " .. most .. " / " .. volume.total or ""
+            local side = math.floor(w * (err and err.code ~= "NO_VOLUME_TRANSLATION" and 0.55 or 0.25))
+            local title = K.text(Volume.label(volume), {size = 15, width = w - side - px(8), bold = i == self.current,
+                color = (self.profiles[i] or self.downloaded[i]) and K.BLACK or K.MUTED})
             row = K.tap(H:new{align = "center", slot(w - side, hit, title), slot(side, hit, line(label, side, 12))},
                 function() self:read(i) end, function() self:volumeMenu(i) end)
         end

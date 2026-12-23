@@ -22,7 +22,8 @@ local function ui_manager() return require("ui/uimanager") end
 
 local function notice(text)
     local ok, Notification = pcall(require, "ui/widget/notification")
-    if ok and Notification.notify then return Notification:notify(text) end
+    -- Without a source the host drops it: its default filter hides everything but its own bottom menu.
+    if ok and Notification.notify then return Notification:notify(text, Notification.SOURCE_ALWAYS_SHOW) end
     ui_manager():show(require("ui/widget/infomessage"):new{text = text, timeout = 4})
 end
 
@@ -251,8 +252,13 @@ end
 -- candidate: the settings the failed open was made with (a language switch in progress), else the
 -- saved ones; another translator changes only their order.
 function Controller:_failed(book, chapter_id, target, err, candidate)
-    if not (err and err.code == "NO_CHAPTER_TRANSLATION") then
+    if not (err and (err.code == "NO_CHAPTER_TRANSLATION" or err.code == "NO_SELECTED_TRANSLATION")) then
         return notice((err and err.message) or "章节打开失败，请重试。")
+    end
+    -- Already reading the original: a neighbour without a translation continues in it unasked.
+    local pub = self.port.publication
+    if not candidate and pub and pub.profile_key == Reading.originalProfile("web").key then
+        return self:openChapter(book, chapter_id, target, {profile = Reading.originalProfile("web")})
     end
     local settings = candidate or self.app:languageSettings()
     local dialog
@@ -360,6 +366,11 @@ function Controller:languageItems()
     local pub, context = self.port.publication, self.port.context
     local wenku = pub.kind == "wenku"
     local available
+    -- What the open file is in, which a one-off original or an older download can make differ from the settings.
+    if self.shown_key ~= pub.profile_key then
+        self.shown_key, self.shown = pub.profile_key, Language.fromKey(wenku and "wenku" or "web", pub.profile_key)
+    end
+    local shown = self.shown or self.app:languageSettings()
     if wenku and context and context.detail then
         for _, volume in ipairs(context.detail.volumes or {}) do
             if volume.volume_id == pub.family_key and next(volume.counts or {}) then
@@ -376,13 +387,13 @@ function Controller:languageItems()
     end
     for _, m in ipairs(MODES) do
         if not wenku or m[1] ~= "ja" then
-            modes[#modes + 1] = choice(m[2], {mode = m[1]}, function() return self.app:languageSettings().mode == m[1] end)
+            modes[#modes + 1] = choice(m[2], {mode = m[1]}, function() return shown.mode == m[1] end)
         end
     end
     for _, name in ipairs(Language.TRANSLATORS) do
         if not wenku or name ~= "baidu" and (not available or available[name]) then
             first[#first + 1] = choice(NAMES[name], {first_translator = name},
-                function() return self.app:languageSettings().translators[1] == name end)
+                function() return shown.translators[1] == name end)
         end
     end
     return modes, first

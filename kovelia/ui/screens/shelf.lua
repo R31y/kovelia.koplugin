@@ -82,6 +82,10 @@ local function reading(screens, view, mode)
                 local subtitle = Browse.shelf(book, "reading").left
                 local profile = book.resume_profile_key and Language.fromKey(book.kind, book.resume_profile_key)
                 local language = (profile or app:languageSettings()).mode
+                -- A chapter last read in the original reopens in it; the settings do not describe that.
+                local pub_id = not profile and book.kind == "web" and book.progress.position and book.progress.position.pub_id
+                local last = pub_id and app:account():getPublication(pub_id)
+                if last and last.profile_key == Language.original("web").key then language = "ja" end
                 for _, pair in ipairs(Meta.modes) do if pair[1] == language then language = pair[2] end end
                 local conflict = book.kind == "web" and not app:isOffline() and app.sync:conflict(book.ref)
                 local function resume() screens:resumeBook(book) end

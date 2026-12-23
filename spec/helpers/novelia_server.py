@@ -30,7 +30,7 @@ WEB = {
     "syosetu/n200": {"title": "第二部", "chapters": ["a1", "a2"]},
     "kakuyomu/300": {"title": "第三部", "chapters": ["k1"]},
 }
-WENKU = {"64a0000000000000000000a1": {"title": "测试文库", "volumes": ["第一卷.epub", "第二卷.txt"]}}
+WENKU = {"64a0000000000000000000a1": {"title": "测试文库", "volumes": ["第二卷.txt", "第一卷.epub"]}}  # Out of order, like the site.
 
 
 def fresh_users():
@@ -328,7 +328,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif op == "serial":
                 WEB[c["key"]] = {"title": c.get("title", "连载"), "chapter_title": c.get("chapter_title"),
                                  "chapters": [str(i + 1) for i in range(c["count"])],
-                                 "first": c.get("first", "1")}
+                                 "first": c.get("first", "1"), "untranslated": c.get("untranslated", False)}
             elif op == "clear_log":
                 state["log"] = []
             elif op in ("status", "drop", "delay"):
@@ -472,6 +472,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 dto = {"titleJp": w["title"] + "JP", "titleZh": w["title"], "authors": [{"name": "作者"}],
                        "attentions": [], "keywords": [], "introductionJp": "简介", "glossary": {}, "toc": toc,
                        "visited": 1, "syncAt": 1700000000, "jp": 5, "baidu": 0, "youdao": 1, "gpt": 2, "sakura": 5}
+                if w.get("untranslated"):
+                    dto.update(youdao=0, gpt=0, sakura=0)
                 if state.get("ui_catalog"):
                     dto.update(type="连载", totalCharacters=12345, keywords=["冒险", "魔法"])
                     if key == "syosetu/n200":
