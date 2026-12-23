@@ -1,15 +1,20 @@
--- A fixed action area and a variable, whole-row preview. Rounding is done per widget, never
--- on the sum of logical dimensions (notably, 44 on a Paperwhite rounds up to 93 pixels).
+-- Not read yet: what the story is about comes first. Being read: where to go on. Every block is measured
+-- and the remaining height handed out in whole rows, never computed from logical sizes (44 on a
+-- Paperwhite rounds up to 93 pixels).
 local K = require("kovelia.core.ui.kit")
 local Rows = require("kovelia.core.ui.rows")
 local Messages = require("kovelia.core.ui.messages")
 local Meta = require("kovelia.domain.novelia_meta")
 local Language = require("kovelia.domain.language")
 local Volume = require("kovelia.domain.volume")
+local Browse = require("kovelia.domain.browse")
+local Search = require("kovelia.ui.screens.search")
 local Catalog = require("kovelia.ui.screens.toc")
 local Downloads = require("kovelia.ui.screens.downloads")
 local Center = require("ui/widget/container/centercontainer")
 local Left = require("ui/widget/container/leftcontainer")
+local Right = require("ui/widget/container/rightcontainer")
+local Overlap = require("ui/widget/overlapgroup")
 local Frame = require("ui/widget/container/framecontainer")
 local H = require("ui/widget/horizontalgroup")
 local V = require("ui/widget/verticalgroup")
@@ -31,78 +36,98 @@ local function coverage(counts)
     end
     return table.concat(parts, " · ")
 end
-local function info(d)
-    local authors, tags = {}, {}
+local function join(...)
+    local out = {}
+    for i = 1, select("#", ...) do
+        local value = select(i, ...)
+        if value and value ~= "" then out[#out + 1] = value end
+    end
+    return table.concat(out, " · ")
+end
+local function byline(d)
+    local authors = {}
     for i, a in ipairs(d.authors or {}) do authors[i] = type(a) == "table" and a.name or a end
-    for _, list in ipairs({d.attentions or {}, d.keywords or {}}) do
-        for _, tag in ipairs(list) do tags[#tags + 1] = tag end
-    end
     local source = Meta.sources[d.provider_id]
-    local by = #authors > 0 and "作者 " .. table.concat(authors, "、") or ""
-    if source then by = by .. " · " .. source.label end
-    if d.artists and #d.artists > 0 then by = by .. " · 插画 " .. table.concat(d.artists, "、") end
-    if d.publisher then by = by .. " · " .. d.publisher end
-    return by, table.concat(tags, "  ")
+    return join(table.concat(authors, "、"), source and source.label,
+        d.artists and #d.artists > 0 and "插画 " .. table.concat(d.artists, "、"), d.publisher)
 end
-
-function Detail:_header(width)
-    return slot(width, px(72) - px(1), Rows._header(self, width))
-end
-
-function Detail:_hero(w, height, original)
-    local d = self.book.detail
-    local cover_h = math.min(px(148), height)
-    local cover_w = cover_h == px(148) and px(104) or math.floor(cover_h * 104 / 148 + 0.5)
-    local room = w - cover_w - px(14)
-    local by, tags = info(d)
-    local meta = V:new{align = "left", K.box(Meta.workTitle(d), {width = room, size = 18, bold = true, lines = 2})}
-    local function add(text)
-        if not text or text == "" then return end
-        local label = line(text, room, 13)
-        if meta:getSize().h + px(7) + label:getSize().h > height then label:free(); return end
-        meta[#meta + 1] = K.vspace(px(7))
-        meta[#meta + 1] = label
-        meta:resetLayout()
+local function siteTags(d)
+    local out, seen = {}, {}
+    for _, list in ipairs({d.attentions or {}, d.keywords or {}}) do
+        for _, tag in ipairs(list) do
+            if tag ~= "" and tag ~= "オリジナル" and not seen[tag] then seen[tag] = true; out[#out + 1] = tag end
+        end
     end
-    if original and d.title_zh then add(d.title_jp) end
-    add(by); add(tags)
+    return out
+end
+local function introText(d)
+    local out = {}
+    for text in (d.intro_zh or d.intro_jp or d.intro or ""):gsub("　", " "):gmatch("[^\r\n]+") do
+        text = text:match("^%s*(.-)%s*$")
+        if text ~= "" then out[#out + 1] = "　　" .. text end
+    end
+    return table.concat(out, "\n")
+end
+
+-- The page is about the book, so its title is the heading.
+function Detail:_header(width)
+    local title = self.title
+    self.title = " "
+    local header = Rows._header(self, width)
+    self.title = title
+    return header
+end
+
+function Detail:_hero(w)
+    local d = self.book.detail
+    local cover = not self.book.toc
+    local cover_w, cover_h, gap = px(104), px(148), px(14)
+    local room = cover and w - cover_w - gap or w
+    local meta = V:new{align = "left", K.box(Meta.workTitle(d), {width = room, size = 21, bold = true, lines = 2})}
+    local function add(text, size, color)
+        if not text or text == "" then return end
+        meta[#meta + 1] = K.vspace(px(5))
+        meta[#meta + 1] = K.text(text, {size = size, width = room, color = color})
+    end
+    if d.title_zh and d.title_jp ~= d.title_zh then add(d.title_jp, 13, K.MUTED) end
+    self.byline, self.statistics = byline(d), self:_statistics()
+    add(self.byline, 14); add(self.statistics, 14)
+    if not cover then
+        self.cover_slot, self.cover_widgets = nil, {}
+        return meta
+    end
     self.cover_slot = K.cover{book = self.cover_book, width = cover_w, height = cover_h}
     self.cover_widgets = {{id = self.book.ref.key, widget = self.cover_slot}}
-    return slot(w, height, H:new{align = "center", self.cover_slot, K.hspace(px(14)), meta})
+    return slot(w, math.max(cover_h, meta:getSize().h), H:new{align = "center", self.cover_slot, K.hspace(gap), meta})
 end
 
 function Detail:queueCovers()
     local book = self.book
-    if book and book.detail.cover and not self.cover_slot.has_real_cover then
+    if book and self.cover_slot and book.detail.cover and not self.cover_slot.has_real_cover then
         self.screens:scheduleCovers(self, {{id = book.ref.key, cover_url = book.detail.cover}})
     end
 end
 function Detail:onPageChanged() self:queueCovers() end
 
-function Detail:_statistics(w, h, compact)
-    local d, parts = self.book.detail, {}
-    if d.type then parts[#parts + 1] = d.type end
-    parts[#parts + 1] = self.total .. " " .. self.unit
-    if d.total_characters then parts[#parts + 1] = d.total_characters .. " 字" end
-    local updated = d.sync_at or d.latest_publish_at
-    if updated then parts[#parts + 1] = os.date("%Y-%m-%d", updated) .. " 更新" end
-    local text, tr = table.concat(parts, " · "), coverage(d.counts)
-    local lines = V:new{align = "left"}
-    if compact and tr ~= "" then text = text .. " · " .. tr end
-    lines[1] = line(text, w, compact and 12 or 15, true)
-    if not compact and tr ~= "" then lines[2] = line("译文  " .. tr, w, 13) end
-    return slot(w, h, lines)
+function Detail:_statistics()
+    local d, now = self.book.detail, self.screens.app.clock()
+    local updated = self.book.toc and self.book.toc.updated_at or d.latest_publish_at or d.sync_at
+    local chars = d.total_characters
+    if updated then
+        local days = math.floor((now - updated) / 86400)
+        updated = (days < 1 and "今天" or days < 30 and days .. " 天前" or os.date("%Y-%m-%d", updated)) .. "更新"
+    end
+    return join(d.type, self.total .. " " .. self.unit,
+        chars and (chars >= 10000 and "约 " .. math.floor(chars / 10000 + 0.5) .. " 万字" or chars .. " 字"), updated)
 end
 
 function Detail:_progress(w)
     local n = self.current
-    local ratio = n and n / self.total or 0
-    local text = "未读"
-    if n and self.book.toc then text = string.format("本机读到 第 %d / %d %s", n, self.total, self.unit)
-    elseif n then text = "本机读到 " .. Volume.label(self.book.detail.volumes[n]) end
-    local left, right = line(text, math.floor(w * 0.6), 13), line(n and math.floor(ratio * 100) .. "%" or "", px(56), 14, true)
-    local gap = px(10)
-    return slot(w, px(36), H:new{align = "center", left, K.hspace(gap),
+    local text = self.book.toc and string.format("读到第 %d / %d %s", n, self.total, self.unit)
+        or "读到 " .. Volume.label(self.book.detail.volumes[n])
+    local ratio, gap = n / self.total, px(10)
+    local left, right = line(text, math.floor(w * 0.6), 13), line(math.floor(ratio * 100) .. "%", px(56), 14, true)
+    return slot(w, px(32), H:new{align = "center", left, K.hspace(gap),
         K.progressBar(w - left:getSize().w - right:getSize().w - 2 * gap, ratio), K.hspace(gap), right})
 end
 
@@ -217,30 +242,23 @@ end
 function Detail:_actions(w)
     local book, screens = self.book, self.screens
     local app, ref = screens.app, book.ref
-    local group, focus, gap = H:new{align = "center"}, {}, px(6)
+    local group, focus, gap = H:new{align = "center"}, {}, px(1)
     local count = book.toc and 4 or 3
     local width = math.floor((w - (count - 1) * gap) / count)
     self.buttons = {}
     local function add(key, title, sub, fn)
         local lines = V:new{align = "center", line(title, width - px(8), 15, true)}
         if sub then lines[2] = line(sub, width - px(8), 12) end
-        local border = px(1)
-        local button = Frame:new{padding = 0, margin = 0, bordersize = border, radius = px(4), color = K.BLACK,
-            slot(width - 2 * border, px(52) - 2 * border, lines, true)}
+        local button = Frame:new{padding = 0, margin = 0, bordersize = 0, slot(width, px(52), lines, true)}
         if fn then
             button = K.tap(button, function() if not self.closed then fn() end end)
             focus[#focus + 1] = button
         end
         button.text, button.subtitle = title, sub
         self.buttons[key] = button
-        if #group > 0 then group[#group + 1] = K.hspace(gap) end
+        if #group > 0 then group[#group + 1] = K.rule(gap, {h = px(30)}) end
         group[#group + 1] = button
     end
-    if book.toc then add("toc", "目录", self.total .. " 话", function() screens:openToc(ref, book) end) end
-    add("download", "下载", "已下 " .. self.download_count .. " " .. self.unit, function()
-        if book.toc then return Catalog.downloadMenu(screens, book, self.snapshot) end
-        return volumePicker(screens, book, self.profiles, self.downloaded, self)
-    end)
     local pending, folder = app.sync:pendingFavorite(ref), book.detail.favored
     if pending then folder = pending.folder_id end
     local subtitle = folder and app.catalog:folderName(ref.kind, folder)
@@ -248,12 +266,22 @@ function Detail:_actions(w)
     local signed = app.session:isSignedIn() and not app.session:isExpired()
     add("favorite", folder and "★ 已收藏" or "收藏", subtitle, (not signed or app.sync:canWriteFavorites())
         and function() self:favorite() end or nil)
+    add("download", "下载", self.download_count > 0 and "已下 " .. self.download_count .. " " .. self.unit, function()
+        if book.toc then return Catalog.downloadMenu(screens, book, self.snapshot) end
+        return volumePicker(screens, book, self.profiles, self.downloaded, self)
+    end)
+    if book.toc then add("toc", "目录", self.total .. " 话", function() screens:openToc(ref, book) end) end
     local comments = app.catalog:commentCount(ref)
     add("comments", "评论", comments and comments .. " 条", function()
         screens:openComments(ref, book, function() if not self.closed then self:refreshBody() end end)
     end)
     self.layout[#self.layout + 1] = focus
-    return group
+    return V:new{align = "left", group, K.rule(w)}
+end
+
+function Detail:showIntro()
+    local text = introText(self.book.detail)
+    self.screens:fullText("作品简介", text ~= "" and text or "暂无简介")
 end
 
 function Detail:more()
@@ -278,7 +306,9 @@ function Detail:more()
                 Downloads.remove(screens, ref.key, Meta.workTitle(book), function() self:downloadsChanged() end)
             end}})
     end
-    screens:menu("更多", {{text = "语言与译源", callback = language},
+    local translated = coverage(book.detail.counts)
+    screens:menu("更多", {{text = "作品简介", callback = function() self:showIntro() end},
+        {text = "语言与译源", subtitle = translated ~= "" and "网站译文：" .. translated or nil, callback = language},
         {text = "更新已下载内容", callback = function() Downloads.update(screens, book) end},
         {text = "缓存信息", callback = cache}})
 end
@@ -292,24 +322,35 @@ function Detail:read(i, resume)
     self.screens:readTarget(book, id, resume and self.original_only)
 end
 
+-- How much of the work the selected language covers, below the main button.
+function Detail:_coverage()
+    local settings = self.book.fixed_profile or self.screens.app:languageSettings()
+    local text = settings.mode
+    for _, m in ipairs(Meta.modes) do if m[1] == settings.mode then text = m[2] end end
+    local counts, most = self.book.detail.counts, 0
+    if settings.mode == "ja" or not self.book.toc or not counts then return text end
+    for _, name in ipairs(settings.translators or {}) do most = math.max(most, counts[name] or 0) end
+    if most > 0 and most < self.total then text = text .. " · 已译 " .. most .. " / " .. self.total .. " 话" end
+    return text
+end
+
 function Detail:_primary(w)
-    local mode = (self.book.fixed_profile or self.screens.app:languageSettings()).mode
-    for _, m in ipairs(Meta.modes) do if mode == m[1] then mode = m[2] end end
     local start = self.current or 1
     if self.book.downloaded_ordinals and not self.snapshot.downloaded_set[self.book.toc.chapters[start].id] then
         start = self.book.downloaded_ordinals[1]
     end
-    local enabled, label = self.total > 0
+    local enabled, sub = self.total > 0, self:_coverage()
+    local label
     self.original_only = false
     if self.book.toc then
-        label = start == self.current and ("继续阅读 · 第 " .. self.current .. " " .. self.unit) or "开始阅读"
+        local again = start == self.current
         local profile, err = self.screens.app.reading:profile(self.book)
-        if profile then label = label .. " · " .. mode
-        elseif err.code == "NO_SELECTED_TRANSLATION" and next(self.book.detail.counts or {})
+        if not profile and err.code == "NO_SELECTED_TRANSLATION" and next(self.book.detail.counts or {})
             and not next(Language.availableFromCounts(self.book.detail.counts)) then
             self.original_only = true
-            label = (start == self.current and "继续读日文原文 · 第 " .. self.current .. " " .. self.unit or "读日文原文") .. "（还没有中文译文）"
-        end
+            label, sub = again and "继续读日文原文 · 第 " .. start .. " 话" or "读日文原文", "还没有中文译文"
+        else label = again and "继续读第 " .. start .. " 话" or "从第 " .. start .. " 话开始读" end
+        if not enabled then label, sub = "还没有章节", nil end
     else
         -- The first volume that can be read, by its own name: the list starts with whatever was sorted first.
         if not self.current then
@@ -317,98 +358,171 @@ function Detail:_primary(w)
             for i = 1, self.total do if self.profiles[i] then start = i; break end end
         end
         if start then
-            label = (start == self.current and "继续阅读 · " or "开始阅读 · ") .. Volume.label(self.book.detail.volumes[start]) .. " · " .. mode
+            label = (start == self.current and "继续读 " or "开始读 ") .. Volume.label(self.book.detail.volumes[start])
         else
             local err = self.errors[1]
-            enabled, label = false, err and err.code ~= "NO_VOLUME_TRANSLATION" and Messages.text(err) or "还没有中文译文"
+            enabled, sub = false, nil
+            label = err and err.code ~= "NO_VOLUME_TRANSLATION" and Messages.text(err) or "还没有中文译文"
         end
     end
-    self.primary = K.primaryButton{width = w, height = px(56) - 2 * px(2), text = label,
+    self.primary = K.primaryButton{width = w, height = px(60) - 2 * px(2), text = label, subtext = sub,
         show_parent = self, enabled = enabled, callback = function() if not self.closed then self:read(start, true) end end}
     return self.primary
 end
 
-function Detail:_bottom(w)
-    local book, screens = self.book, self.screens
-    local d, side = book.detail, px(116)
-    local text = d.intro_zh or d.intro_jp or d.intro or ""
-    if text == "" then text = "暂无简介" end
-    local room = book.toc and w - side or w
-    self.intro = K.tap(slot(room, px(44), line("简介  " .. text:gsub("%s+", " "), room - px(6), 13)),
-        function() screens:fullText("作品简介", text) end)
-    local row = {self.intro}
-    if book.toc then
-        self.all = self:_button("全部 " .. self.total .. " 话 ›", side, px(44), function() screens:openToc(book.ref, book) end,
-            {size = 14, bold = true})
-        row[2] = self.all
+-- As many whole tags as fit into `lines` lines; a tag searches for works like this one.
+function Detail:_tags(w, lines)
+    local tags, group, row, used = siteTags(self.book.detail), V:new{align = "left"}, nil, 0
+    local gap = px(6)
+    for _, tag in ipairs(tags) do
+        local callback = Search.isTag(tag) and function()
+            if not self.closed then self.screens:openTag(self.book.ref.kind, tags, tag) end
+        end or nil
+        local chip = K.chip(Browse.tag(tag), false, callback, 13)
+        local size = chip:getSize().w
+        if size > w then chip:free()
+        else
+            if not row or used + gap + size > w then
+                if #group == lines then chip:free(); break end
+                row, used = H:new{}, -gap
+                group[#group + 1] = row
+                self.tag_focus[#group] = {}
+            end
+            if #row > 0 then row[#row + 1] = K.hspace(gap) end
+            row[#row + 1] = chip
+            chip.tag = tag
+            if callback then table.insert(self.tag_focus[#group], chip) end
+            used = used + gap + size
+        end
     end
-    self.layout[#self.layout + 1] = row
-    return H:new{align = "center", unpack(row)}
+    return #group > 0 and group or nil
+end
+
+-- At most `lines` lines within `height`; nil when not even two lines fit.
+function Detail:_intro(w, height, lines)
+    local text = introText(self.book.detail)
+    if text == "" then return end
+    local pad, more_h = px(8), px(24)
+    local line_h = math.ceil(K.face(15).size * 1.35)
+    lines = math.min(lines, math.floor((height - 2 * pad - more_h) / line_h))
+    if lines < 2 then return end
+    local box = K.box(text, {width = w, size = 15, lines = lines})
+    local block = V:new{align = "left", K.vspace(pad), box}
+    self.intro_cut = #box.vertical_string_list > box.lines_per_page
+    if self.intro_cut then block[3] = slot(w, more_h, K.text("展开全文 ›", {size = 13, bold = true})) end
+    block[#block + 1] = K.vspace(pad)
+    if block:getSize().h < px(44) then block[#block + 1] = K.vspace(px(44) - block:getSize().h); block:resetLayout() end
+    self.intro = K.tap(block, function() if not self.closed then self:showIntro() end end)
+    return self.intro
+end
+
+function Detail:_volumeRow(i, w)
+    local hit, volume = px(44), self.book.detail.volumes[i]
+    local err, most = self.errors[i], 0
+    for _, n in pairs(volume.counts or {}) do most = math.max(most, n) end
+    local label = self.downloaded[i] and "✓ 已下载" or err and (err.code == "NO_VOLUME_TRANSLATION" and "暂无译文" or Messages.text(err))
+        or volume.total and most > 0 and most < volume.total and "已译 " .. most .. " / " .. volume.total or ""
+    if i == self.current then label = "读到这里" .. (label ~= "" and " · " or "") .. label end
+    local value = K.text(label, {size = 12, color = K.MUTED, width = math.floor(w * 0.55)})
+    local title = K.text(Volume.label(volume), {size = 15, width = w - value:getSize().w - px(10), bold = i == self.current,
+        color = (self.profiles[i] or self.downloaded[i]) and K.BLACK or K.MUTED})
+    local d = Geom:new{w = w, h = hit - px(1)}
+    return K.tap(V:new{align = "left", Overlap:new{dimen = d, allow_mirroring = false, Left:new{dimen = d:copy(), title},
+        Right:new{dimen = d:copy(), value}}, K.rule(w)}, function() self:read(i) end, function() self:volumeMenu(i) end)
+end
+
+-- Around the current chapter while reading, the newest ones before that, and whatever is on the device
+-- when nothing else can be known.
+function Detail:_chapters(count)
+    local book, out = self.book, {}
+    if book.downloaded_ordinals then
+        for i = 1, math.min(count, #book.downloaded_ordinals) do out[i] = book.downloaded_ordinals[i] end
+    elseif self.current then
+        local first = math.max(1, math.min(self.current - (count == 1 and 0 or 1), self.total - count + 1))
+        for i = first, math.min(self.total, first + count - 1) do out[#out + 1] = i end
+    else for i = self.total, math.max(1, self.total - count + 1), -1 do out[#out + 1] = i end end
+    return out
 end
 
 function Detail:pageCount() return self.volume_pages or 1 end
-function Detail:needsPager(_, height)
-    return self.book and not self.book.toc and self.total * px(44) > height - px(168) - px(56) - px(36) - px(56) - px(52) - px(44)
+-- The pager takes room from the list it turns: measure once per layout whether all volumes fit without it.
+function Detail:needsPager(width, height)
+    if not self.book or self.book.toc then return false end
+    local key = table.concat({width, height, tostring(self.current), self.total, K.px(1000)}, ":")
+    if self._pager_book ~= self.book or self._pager_key ~= key then
+        local layout, page = self.layout, self.page
+        self.layout = {}
+        self:renderBody(width, height):free()
+        self.layout, self.page = layout, page
+        self._pager_book, self._pager_key, self._pager_needed = self.book, key, self.volume_pages > 1
+    end
+    return self._pager_needed
 end
 
 function Detail:renderBody(width, height)
     local book, screens = self.book, self.screens
     if not book then return slot(width, height, K.text(self.empty_text), true) end
     local w, hit = width - 2 * px(18), px(44)
-    local primary = self:_primary(w)
-    local room = height - primary:getSize().h - px(52) - px(36) - hit - (self.conflict and hit or 0)
-    local hero, stats = px(168), px(56)
-    local original = room >= hero + stats + hit
-    if not original then hero = px(148) end
-    local compact = room < hero + stats + hit
-    if compact then stats = px(28); hero = math.min(hero, room - stats - hit) end
-    local capacity = math.max(1, math.floor((room - hero - stats) / hit))
-    self.show_original, self.compact_stats = original, compact
-    local group = V:new{align = "left", self:_hero(w, hero, original), self:_statistics(w, stats, compact), self:_progress(w)}
+    self.intro, self.intro_cut, self.tag_focus = nil, nil, {}
+    local group = V:new{align = "left", K.vspace(px(10)), self:_hero(w), K.vspace(px(8))}
+    if self.current then group[#group + 1] = self:_progress(w) end
     if self.conflict then
         self.conflict_button = self:_button(screens:conflictText(book.ref, self.conflict) .. " · 选择进度 ›", w, hit,
             function() self:read(self.current, true) end, {size = 14, bold = true})
         group[#group + 1] = self.conflict_button
         self.layout[#self.layout + 1] = {self.conflict_button}
-    end
-    group[#group + 1] = primary
-    self.layout[#self.layout + 1] = {primary}
-    local gap = math.min(px(6), math.max(0, room - hero - stats - capacity * hit))
-    group[#group + 1] = K.vspace(gap)
+    else self.conflict_button = nil end
+    group[#group + 1] = self:_primary(w)
+    self.layout[#self.layout + 1] = {self.primary}
     group[#group + 1] = self:_actions(w)
+
+    local listed = book.downloaded_ordinals and #book.downloaded_ordinals or self.total
+    local rest = height - group:getSize().h - (book.toc and hit or 0)
+    -- Rows that must stay come first, then the story in the space left, then more rows.
+    local rows = math.min(listed, self.current and 3 or book.toc and 2 or 4)
+    local spare = rest - rows * hit
+    local tags = spare >= hit and self:_tags(w, (self.current or not book.toc or spare < 5 * hit) and 1 or 2) or nil
+    if tags then spare = spare - tags:getSize().h end
+    local intro = self:_intro(w, spare, self.current and 3 or book.toc and 99 or 5)
+    if intro then spare = spare - intro:getSize().h end
+    rows = math.max(1, math.floor((rows * hit + spare) / hit))
+
+    local story, list = {intro, tags or nil}, {}
+    if not intro then story = {tags} end
+    local story_focus = {}
+    if intro then story_focus[1] = {intro} end
+    for i = 1, tags and #tags or 0 do if #self.tag_focus[i] > 0 then story_focus[#story_focus + 1] = self.tag_focus[i] end end
     self.preview = {}
-    local first = math.max(1, math.min((self.current or 1) - (capacity == 1 and 0 or 1), self.total - capacity + 1))
-    if not book.toc then
-        self.volume_pages = math.max(1, math.ceil(self.total / capacity))
-        self.page = math.min(self.page, self.volume_pages)
-        first = (self.page - 1) * capacity + 1
-    end
-    local ordinals = book.downloaded_ordinals
-    if ordinals then first = 1 end
-    for index = first, math.min(first + capacity - 1, ordinals and #ordinals or self.total) do
-        local i = ordinals and ordinals[index] or index
-        local row
-        if book.toc then
-            row = self:_tocChapter(Catalog.chapterRow(screens, book, self.snapshot, book.toc.chapters[i]), w)
-        else
-            local volume = book.detail.volumes[i]
-            local err, most = self.errors[i], 0
-            for _, n in pairs(volume.counts or {}) do most = math.max(most, n) end
-            local label = self.downloaded[i] and "已下载" or err and (err.code == "NO_VOLUME_TRANSLATION" and "暂无译文" or Messages.text(err))
-                or volume.total and most > 0 and most < volume.total and "已译 " .. most .. " / " .. volume.total or ""
-            local side = math.floor(w * (err and err.code ~= "NO_VOLUME_TRANSLATION" and 0.55 or 0.25))
-            local title = K.text(Volume.label(volume), {size = 15, width = w - side - px(8), bold = i == self.current,
-                color = (self.profiles[i] or self.downloaded[i]) and K.BLACK or K.MUTED})
-            row = K.tap(H:new{align = "center", slot(w - side, hit, title), slot(side, hit, line(label, side, 12))},
-                function() self:read(i) end, function() self:volumeMenu(i) end)
+    local list_focus = {}
+    if book.toc then
+        self.all = self:_button("全部目录 ›", px(96), hit, function() screens:openToc(book.ref, book) end, {size = 14, bold = true})
+        local d = Geom:new{w = w, h = hit - px(1)}
+        list[1] = V:new{align = "left", Overlap:new{dimen = d, allow_mirroring = false,
+            Left:new{dimen = d:copy(), K.text(book.downloaded_ordinals and "已下载" or self.current and "目录" or "最近更新", {size = 15, bold = true})},
+            Right:new{dimen = d:copy(), self.all}}, K.rule(w, {color = K.BLACK})}
+        list_focus[1] = {self.all}
+        for _, i in ipairs(self:_chapters(rows)) do
+            local row = self:_tocChapter(Catalog.chapterRow(screens, book, self.snapshot, book.toc.chapters[i]), w)
+            row.ordinal = i
+            self.preview[#self.preview + 1] = row
         end
-        row.ordinal = i
-        self.preview[#self.preview + 1] = row
-        self.layout[#self.layout + 1] = {row}
-        group[#group + 1] = row
+    else
+        self.volume_pages = math.max(1, math.ceil(self.total / rows))
+        self.page = math.min(self.page, self.volume_pages)
+        for i = (self.page - 1) * rows + 1, math.min(self.page * rows, self.total) do
+            local row = self:_volumeRow(i, w)
+            row.ordinal = i
+            self.preview[#self.preview + 1] = row
+        end
     end
-    group[#group + 1] = K.vspace(height - hit - group:getSize().h)
-    group[#group + 1] = self:_bottom(w)
+    for _, row in ipairs(self.preview) do list[#list + 1] = row; list_focus[#list_focus + 1] = {row} end
+    -- Going on is what a started book is opened for; a new one is judged by its story.
+    local blocks = self.current and book.toc and {list, story} or {story, list}
+    local focus = self.current and book.toc and {list_focus, story_focus} or {story_focus, list_focus}
+    for n = 1, 2 do
+        for _, widget in ipairs(blocks[n]) do group[#group + 1] = widget end
+        for _, row in ipairs(focus[n]) do self.layout[#self.layout + 1] = row end
+    end
     group:resetLayout()
     return Frame:new{width = width, height = height, padding = 0, padding_left = px(18), margin = 0, bordersize = 0, group}
 end

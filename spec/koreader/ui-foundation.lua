@@ -56,13 +56,19 @@ do
     local BB = require("ffi/blitbuffer")
     local width, height = W - 2 * K.px(18), K.px(44)
     local item = {kind="toc_chapter", ordinal=7, title="标题", current=true, downloaded=true,
-        translators={"sakura", "gpt"}, check=false, callback=function() end}
+        date=os.time{year=2026, month=3, day=4}, check=false, callback=function() end}
     reset()
     assert(Rows:_height(item, width) == height and counts.text == 0)
     local tap = Rows:_tocChapter(item, width)
     local cell = tap[1]
     assert(tap:getSize().w == width and tap:getSize().h == height)
-    assert(#cell == 3 and cell[1].text == "7  标题" and cell[2].text == "读到这里 · 已下载 · S G")
+    assert(#cell == 3 and cell[1].text == "7  标题" and cell[2].text == "读到这里 · ✓ 2026-03-04")
+    for _, title in ipairs({"第7話 始", "７．始", "007 始", "【7】始"}) do
+        local row = Rows:_tocChapter({ordinal=7, title=title}, width)
+        assert(row[1].text == title and row[2].text == "", "repeated ordinal: " .. row[1].text); row:free()
+    end
+    local other = Rows:_tocChapter({ordinal=7, title="70年代", translators={}}, width)
+    assert(other[1].text == "7  70年代" and other[2].text == "无译文"); other:free()
     assert(cell[3].background == K.WHITE)
     local bb = BB.new(width, height, BB.TYPE_BB8)
     local function paint_row()

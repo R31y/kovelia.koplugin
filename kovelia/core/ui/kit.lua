@@ -15,6 +15,7 @@ local T = require("kovelia.core.ui.tokens")
 local TitlePage = require("kovelia.core.ui.title_page")
 local TextBoxWidget = require("ui/widget/textboxwidget")
 local TextWidget = require("ui/widget/textwidget")
+local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
 local Screen = Device.screen
 
@@ -111,6 +112,12 @@ function K.primaryButton(o)
     button.enable = function(self) Button.enable(self); style_primary(self) end
     button.disable = function(self) Button.disable(self); style_primary(self) end
     style_primary(button)
+    if o.subtext then
+        -- Views rebuild this button instead of enabling it in place, so the second line survives.
+        button.subtext = o.subtext
+        button.label_container[1] = VerticalGroup:new{align="center", button.label_widget,
+            K.text(o.subtext, {size=12, color=button.enabled and K.WHITE or K.MUTED, width=o.width - K.px(24)})}
+    end
     return button
 end
 K.stylePrimary = style_primary

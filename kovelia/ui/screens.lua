@@ -302,7 +302,7 @@ function Screens:load(view, request, render, opts)
             notice = notice or {text = Messages.text(err)}
             notice.action, notice.callback = "重试", opts.retry
             if not view.has_data then
-                view.empty_title, view.empty_text = "加载失败", Messages.text(err)
+                view.empty_title, view.empty_text, view.empty_action = "加载失败", Messages.text(err), nil
                 view:refreshBody()
             end
         elseif value.toc or meta.partial or not (failure and view.has_data) then
@@ -395,8 +395,9 @@ function Screens:bookList(view, request, options)
         end
         local lead = options.prepare and options.prepare(books, old_size + 1)
         view.on_next = pages[last].more and next_page or nil
+        local none = view.no_match
         view.empty_title = options.empty or "暂无内容"
-        view.empty_text = ""
+        view.empty_text, view.empty_action = none and none.text or "", none and none.action
         if page == 0 then view.advance_pending = nil end
         view:updateBooks(books, anchor, true, page == 0, lead)
         anchor = nil
@@ -696,6 +697,12 @@ function Screens:openDiscover(tab, hint)
 end
 function Screens:openSearch(kind) return require("kovelia.ui.screens.search").open(self, kind) end
 
+-- tags: the site's words of one work; tag: the one to start with.
+function Screens:openTag(kind, tags, tag)
+    local Search, list = require("kovelia.ui.screens.search"), {tag}
+    for _, other in ipairs(tags) do if other ~= tag and Search.isTag(other) then list[#list+1] = other end end
+    return Search.open(self, kind, nil, {list = list, on = {[tag] = true}})
+end
 function Screens:openDetail(ref)
     return page(require("kovelia.ui.screens.detail").open(self, ref), function(screens) return screens:openDetail(ref) end)
 end

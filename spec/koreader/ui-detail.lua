@@ -103,15 +103,15 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     geometry(view, view.height)
     assert(not view.dithered and not view.buttons.comments.subtitle)
     h.tap(view.buttons.favorite); assert(h.top().ok_text == "登录" and h.top().text:find("需要先登录", 1, true)); h.confirm(false)
-    assert(view.primary.label_widget.fgcolor == K.WHITE and view.preview[1].ordinal == 1)
+    assert(view.primary.label_widget.fgcolor == K.WHITE and view.preview[1].ordinal == view.total and view.preview[2].ordinal == view.total - 1)
     assert(app:account():getSeen(web.key) == 8)
     for _, req in ipairs(h.log()) do assert(not req.path:find("comment")) end
     h.tap(view.buttons.comments)
     h.page("评论"):close()
     assert(view.buttons.comments.subtitle == "13 条")
     h.manager:forceRePaint()
-    h.tap(view.intro)
-    assert(h.top().text == "简介")
+    h.tap(view.action_buttons.more); h.pick("作品简介")
+    assert(h.top().text == "　　简介")
     h.manager:close(h.top())
     view:close()
     h.tap(screens.root.nav_buttons[3])
@@ -124,13 +124,14 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(view.conflict_button and view.preview[2].ordinal == 25 and store:getSeen(long.key) == 80)
     geometry(view, view.height)
     -- Paint the actual body at three decreasing viewport budgets, retaining native pixel rounding.
-    for i, n in ipairs({514, 490, 465}) do
+    for _, n in ipairs({640, 520, 465}) do
         local height = K.px(n)
         view._body_h = height
         view._viewport.dimen.h = height
         view:refreshBody(); h.manager:forceRePaint()
-        assert(#view.preview == 1 and view.preview[1].ordinal == 25, "one current chapter at " .. n)
-        assert(view.show_original == (i == 1) and view.compact_stats == (i == 3), "degradation " .. n)
+        local shown = {}
+        for _, row in ipairs(view.preview) do shown[row.ordinal] = true end
+        assert(#view.preview >= 1 and shown[25], "current chapter at " .. n)
         geometry(view, view._top_h + height)
     end
     view:refresh(); h.manager:forceRePaint()
@@ -159,7 +160,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.buttons.favorite); h.pick("取消收藏")
     h.wait(function() return view.buttons.favorite.text == "收藏" and not view.buttons.favorite.subtitle end, "favorite removed")
     h.tap(view.action_buttons.more); h.pick("语言与译源"); h.pick("阅读语言"); h.pick("中文 + 日文对照")
-    assert(app:languageSettings().mode == "zh_ja" and view.primary.text:find("中文 + 日文", 1, true))
+    assert(app:languageSettings().mode == "zh_ja" and view.primary.subtext:find("中文 + 日文", 1, true))
     h.tap(view.action_buttons.more); h.pick("缓存信息")
     assert(h.top().rows[2].text == "离线可读 0 话"); h.top():close()
     local job = assert(app.download:enqueue(view.book, {kind = "range", chapter_ids = {"1"}}))
@@ -263,7 +264,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(port:position().chapter_id == "partial" and app:languageSettings().translators[1] == "gpt")
     assert(#reader.document:findAllText("第一段", false, 0, 10, false) > 0)
     reader:onClose()
-    local marks = partialRow().child[2].text
-    assert(marks:find("G") and not marks:find("有"), "partial markers: " .. marks)
-    print("PASS TOC: retry the same chapter under GPT and show only renderable translators: " .. marks)
+    partialRow()
+    local marks = table.concat(h.top().snapshot.translators_by_chapter.partial, ",")
+    assert(marks:find("gpt") and not marks:find("youdao"), "partial translators: " .. marks)
+    print("PASS TOC: retry the same chapter under GPT and record only renderable translators: " .. marks)
 end)

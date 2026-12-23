@@ -15,6 +15,9 @@ local zh = {
     ["恋愛"]="恋爱", ["スローライフ"]="慢生活", ["ダンジョン攻略"]="迷宫攻略", ["ライトノベル"]="轻小说",
 }
 
+-- A site tag as shown; searching needs the original word.
+function Browse.tag(tag) return zh[tag] or tag end
+
 local trim = Meta.trimTitle
 function Browse.title(book)
     local original = trim(Meta.workTitle(book))

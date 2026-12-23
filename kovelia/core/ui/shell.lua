@@ -368,7 +368,10 @@ function Shell:_chips(width)
                 self.chip_buttons[item.key] = chip
             end
             local w = chip:getSize().w
-            if used > 0 and used + w > width - 2 * margin then flush() end
+            if used > 0 and used + w > width - 2 * margin then
+                if self.single_chip_line then chip:free(); break end
+                flush()
+            end
             if used > 0 then line[#line+1] = K.hspace(gap); used = used + gap end
             line[#line+1] = chip; focus[#focus+1] = chip; used = used + w
         end

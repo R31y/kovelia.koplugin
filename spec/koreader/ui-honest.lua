@@ -36,7 +36,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.ctl{op = "serial", key = "hameln/raw", count = 2, title = "没有译文", untranslated = true}
     local raw = Identity.book("web", "hameln", "raw")
     local view = detail(raw)
-    assert(view.primary.text == "读日文原文（还没有中文译文）", view.primary.text)
+    assert(view.primary.text == "读日文原文" and view.primary.subtext == "还没有中文译文", view.primary.text)
     h.tap(view.primary)
     h.reader(); h.wait(at("1"), "original opened")
     assert(port().publication.profile_key == original and app:languageSettings().mode == "zh")
@@ -68,7 +68,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
 
     h.ctl{op = "serial", key = "hameln/broken", count = 2, title = "打不开"}
     view = detail(Identity.book("web", "hameln", "broken"))
-    assert(view.primary.text == "开始阅读 · 中文", view.primary.text)
+    assert(view.primary.text == "从第 1 话开始读" and view.primary.subtext:find("^中文"), view.primary.text)
     h.tap(view.primary); h.reader(); h.wait(at("1"), "translated chapter")
     h.ctl{op = "status", prefix = "/api/novel/hameln/broken/chapter/2", status = 500, times = 9}
     local reader = current()
@@ -79,7 +79,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
 
     local wenku = Identity.book("wenku", nil, "64a0000000000000000000a1")
     view = detail(wenku)
-    assert(view.book.detail.volumes[1].volume_id == "第一卷.epub" and view.primary.text == "开始阅读 · 第 1 卷 · 中文", view.primary.text)
+    assert(view.book.detail.volumes[1].volume_id == "第一卷.epub" and view.primary.text == "开始读 第 1 卷" and view.primary.subtext == "中文", view.primary.text)
     h.ctl{op = "slow_transfer", prefix = "/files-temp/wenku/"}
     h.tap(view.primary)
     h.wait(function() return tostring(h.top().text):find("正在下载 第 1 卷", 1, true) end, "download window")

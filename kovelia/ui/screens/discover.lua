@@ -90,7 +90,7 @@ local function ranks(screens, state)
     return filters, copy(rank), source.single_page
 end
 
-function Discover.results(screens, view, kind, params, query, hint, single_page)
+function Discover.results(screens, view, kind, params, query, hint, single_page, tags)
     local app = screens.app
     local function prepare(books, first)
         for i = first, #books do
@@ -104,6 +104,7 @@ function Discover.results(screens, view, kind, params, query, hint, single_page)
     return screens:bookList(view, function(page, done, opts)
         local p = copy(params)
         p.page = page
+        opts.unrecorded = tags ~= nil
         if query then app.search:search(kind, query, p, done, opts)
         elseif kind == "web" then app.catalog:webList(p, done, opts)
         elseif kind == "wenku" then app.catalog:wenkuList(p, done, opts)

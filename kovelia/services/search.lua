@@ -20,7 +20,7 @@ function Search:search(kind, query, params, done, opts)
     for k, v in pairs(params or {}) do p[k] = v end
     p.query = query
     local store = self.account()
-    if store and not (opts and opts.probe) and (p.page or 0) == 0 then
+    if store and not (opts and (opts.probe or opts.unrecorded)) and (p.page or 0) == 0 then
         store:addSearchHistory(kind, query, Search.HISTORY_SIZE)
     end
     if kind == "wenku" then return self.catalog:wenkuList(p, done, opts) end

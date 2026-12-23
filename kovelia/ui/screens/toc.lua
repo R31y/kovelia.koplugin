@@ -29,7 +29,7 @@ function Catalog.snapshot(app, book)
 end
 
 function Catalog.chapterRow(screens, book, snapshot, chapter)
-    return {kind = "toc_chapter", ordinal = chapter.ordinal, title = chapter.title, current = snapshot.current == chapter.ordinal,
+    return {kind = "toc_chapter", ordinal = chapter.ordinal, title = chapter.title, date = chapter.created_at, current = snapshot.current == chapter.ordinal,
         downloaded = snapshot.downloaded_set[chapter.id], translators = snapshot.translators_by_chapter[chapter.id],
         callback = function() screens:readTarget(book, chapter.id) end}
 end
@@ -109,9 +109,8 @@ end
 function Catalog:_chips(width)
     if not self.book then return end
     local s = self.snapshot
-    local prefix = self.book.offline_fallback and "已下载" or "当前语言可读"
-    local text = s.error and Messages.text(s.error) or string.format(prefix .. " %d / %d 话 · 连续可读到第 %d 话",
-        s.readable, s.total, s.contiguous_to)
+    local text = s.error and Messages.text(s.error) or string.format("✓ 已下载 %d / %d 话", s.readable, s.total)
+    if not s.error and s.contiguous_to > 0 then text = text .. " · 断网可连续读到第 " .. s.contiguous_to .. " 话" end
     local w, h, margin = K.px(132), K.px(48), K.px(18)
     self.fill = self:_button("补齐后续 50 话", w, h, function()
         selectRange(self.screens, self.book, s, "next_n", 50)

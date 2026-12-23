@@ -5,6 +5,7 @@ domain; core depends on nothing above it. Only main.lua and kovelia/worker_boots
 require kovelia.adapters.*. ESJReader and v0.1 namespaces never appear, and every FFI struct the
 plugin defines carries the kvl_ prefix so it cannot collide with another plugin in ffi.C.
 """
+import os
 import pathlib
 import re
 import shutil
@@ -14,7 +15,12 @@ import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
 SKIP = {".work", "dist", ".git"}
-files = sorted(p for p in root.rglob("*.lua") if not SKIP.intersection(p.relative_to(root).parts))
+files = []
+for folder, folders, names in os.walk(root):
+    # Prune instead of filtering afterwards: .work holds hundreds of test profiles.
+    folders[:] = [name for name in folders if name not in SKIP]
+    files += [pathlib.Path(folder) / name for name in names if name.endswith(".lua")]
+files.sort()
 runtime = sorted(p for p in files if p.relative_to(root).parts[0] == "kovelia" or p.name in {"main.lua", "_meta.lua"})
 
 # layer -> layers it may require

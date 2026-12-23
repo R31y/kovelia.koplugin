@@ -108,7 +108,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
                 and px >= 12 and px * 167 / screen:getDPI() >= 12, "title page font " .. tostring(px) .. " < " .. floor_px)
             result.title_page_min_font_px = math.min(result.title_page_min_font_px or px, px)
             result.title_page_min_dpi_floor = stats.min_dpi_floor
-        elseif name == "detail-web" then check(false, "missing title page raster") end
+        elseif name == "detail-web" then check(stats.rasters == 0, "web detail draws a title page") end
         if view.__kovelia_grid then
             check(stats.rasters == 0, "list rasterized a title page")
             for _, row in ipairs(view.layout) do
@@ -187,6 +187,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     covers(view, 8); inspect("discover-wenku", view)
     local detail_view = tap(view.cells[1], "作品详情")
     assert(#detail_view.preview > 0 and detail_view.cover_slot.has_real_cover)
+    assert(detail_view.byline:find("插画", 1, true) and detail_view.statistics:find("^%d+ 卷 · .+更新$"), detail_view.byline .. detail_view.statistics)
     inspect("detail-wenku", detail_view); detail_view:close(); h.manager:forceRePaint()
     assert(app:setUiPref("grid_density", "standard"))
     view = tap(view.chip_buttons.rank, "发现", "rank")

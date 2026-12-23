@@ -328,7 +328,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif op == "serial":
                 WEB[c["key"]] = {"title": c.get("title", "连载"), "chapter_title": c.get("chapter_title"),
                                  "chapters": [str(i + 1) for i in range(c["count"])],
-                                 "first": c.get("first", "1"), "untranslated": c.get("untranslated", False)}
+                                 "first": c.get("first", "1"), "untranslated": c.get("untranslated", False),
+                                 "tags": c.get("tags", []), "intro": c.get("intro")}
             elif op == "clear_log":
                 state["log"] = []
             elif op in ("status", "drop", "delay"):
@@ -446,7 +447,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return 200, {"items": [], "pageNumber": 0}, None
             keys = [k for k in WEB if k.split("/")[0] in q["provider"].split(",")]
             if q.get("query"):
-                keys = [k for k in keys if q["query"] in WEB[k]["title"]]
+                # "tag$" is an exact tag; words are combined with "and".
+                keys = [k for k in keys if all(word[:-1] in WEB[k].get("tags", []) if word.endswith("$") else word in WEB[k]["title"]
+                                               for word in q["query"].split(" "))]
             return 200, {"items": [outline(k, user) for k in keys], "pageNumber": 1 if keys else 0}, None
         if len(parts) == 4 and parts[:3] == ["api", "novel", "rank"]:
             provider = parts[3]
@@ -482,7 +485,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if w.get("untranslated"):
                     dto.update(youdao=0, gpt=0, sakura=0)
                 if state.get("ui_catalog"):
-                    dto.update(type="连载", totalCharacters=12345, keywords=["冒险", "魔法"])
+                    dto.update(type="连载", totalCharacters=12345, keywords=w.get("tags") or ["冒险", "魔法"])
+                    if w.get("intro"):
+                        dto["introductionZh"] = w["intro"]
                     if key == "syosetu/n200":
                         dto.update(titleZh=w["title"] * 100, toc=toc[:1] + [
                             {"titleZh": "话%d" % i, "chapterId": "a%d" % i} for i in range(1, 81)])

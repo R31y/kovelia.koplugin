@@ -54,23 +54,26 @@ function ChapterCell:paintTo(bb, x, y)
     if self.invert then bb:invertRect(x, y, w, self.dimen.h) end
 end
 
-local initials = {sakura="S", gpt="G", youdao="有", baidu="百"}
-function Rows:_tocChapter(item, inner)
-    local status = "未知"
-    if item.translators then
-        local names = {}
-        for _, source in ipairs(item.translators) do names[#names+1] = initials[source] end
-        status = #names == 0 and "无译文" or table.concat(names, " ")
+-- "第12話", "12. ", "【12】": the title already says which chapter this is.
+local function numbered(title, ordinal)
+    if title:find("\239\188[\144-\153]") then
+        title = title:gsub("\239\188([\144-\153])", function(c) return string.char(c:byte() - 0x60) end)
     end
-    if item.downloaded then status = "已下载 · " .. status end
-    if item.current then status = "读到这里 · " .. status end
+    return tonumber(title:match("^[第【#%s]*0*(%d+)")) == ordinal
+end
+function Rows:_tocChapter(item, inner)
+    local status = item.date and os.date("%Y-%m-%d", item.date) or ""
+    if item.translators and #item.translators == 0 then status = "无译文" end
+    if item.downloaded then status = "✓ " .. status end
+    if item.current then status = "读到这里" .. (status ~= "" and " · " or "") .. status end
     local value = K.text(status, {size=T.FONT.meta, color=K.MUTED, width=math.floor(inner * 0.48)})
     local value_size = value:getSize()
     local check = item.check ~= nil and K.checkbox(item.check) or nil
     local check_size = check and check:getSize()
     local gap = K.px(10)
     local inset = check_size and check_size.w + gap or 0
-    local title = K.text(tostring(item.ordinal) .. "  " .. (item.title or item.text or ""),
+    local name = item.title or item.text or ""
+    local title = K.text(numbered(name, item.ordinal) and name or item.ordinal .. "  " .. name,
         {size=T.FONT.body, bold=item.current, width=inner - inset - value_size.w - gap})
     return row_tap(self, item, ChapterCell:new{
         dimen=Geom:new{w=inner, h=K.px(T.HIT_MIN)}, rule=K.px(1), inset=inset,

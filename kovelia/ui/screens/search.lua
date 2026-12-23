@@ -1,11 +1,19 @@
 local Rows = require("kovelia.core.ui.rows")
 local Discover = require("kovelia.ui.screens.discover")
+local Browse = require("kovelia.domain.browse")
 local Search = {}
 
--- query: results to show again after reading, instead of asking for one.
-function Search.open(screens, kind, query)
+-- The site's exact form is the original word followed by "$"; a space means "and also", so a tag that
+-- contains one cannot be asked for.
+function Search.isTag(tag)
+    return tag ~= "" and not tag:find("[%s$|]") and not tag:find("　", 1, true) and tag:sub(1, 1) ~= "-"
+end
+
+-- query: results to show again after reading, instead of asking for one. tags: {list = the site's words,
+-- on = {[word] = true}, filters}, a search by tags in which others of the same work can be added.
+function Search.open(screens, kind, query, tags)
     local app, view = screens.app
-    local again = query ~= nil
+    local again = query ~= nil or tags ~= nil
     local saved, err = app:uiPref("search_filters")
     if not saved then return screens:error(err) end
     kind = kind or "web"
@@ -14,11 +22,11 @@ function Search.open(screens, kind, query)
         if view.closed then return end
         text = text:match("^%s*(.-)%s*$")
         if text == "" then return screens:notify("请输入搜索内容") end
-        query = text
+        query, tags = text, nil
         show()
     end
     local function edit()
-        screens:input("搜索", query, "请输入关键词", submit, {submit = "搜索"})
+        screens:input("搜索", not tags and query or nil, "请输入关键词", submit, {submit = "搜索"})
     end
     local function history()
         local rows = {}
@@ -38,6 +46,7 @@ function Search.open(screens, kind, query)
         history()
     end
     local function change_filters(filters)
+        if tags then tags.filters = filters; return show() end
         local updated = {web = saved.web, wenku = saved.wenku}
         updated[kind] = filters
         local ok, e = app:setUiPref("search_filters", updated)
@@ -51,10 +60,25 @@ function Search.open(screens, kind, query)
         local function switch(value)
             if kind ~= value then kind = value; show() end
         end
-        local options = {title = query or "搜索", search_kind = kind, back = true, edit_title = edit,
+        local title, chips = query or "搜索", nil
+        if tags then
+            local words, names = {}, {}
+            chips = {}
+            for i, tag in ipairs(tags.list) do
+                local on = tags.on[tag]
+                if on then words[#words+1], names[#names+1] = tag .. "$", Browse.tag(tag) end
+                chips[i] = {key = tag, text = Browse.tag(tag), active = on, callback = function()
+                    if on and #words == 1 then return end
+                    tags.on[tag] = not on or nil
+                    show()
+                end}
+            end
+            query, title = table.concat(words, " "), "标签：" .. table.concat(names, "、")
+        end
+        local options = {title = title, search_kind = kind, back = true, edit_title = edit,
             actions = {{key = "search", icon = "appbar.search", text = "搜索", callback = edit}}}
         if not query then
-            local chips = {}
+            chips = {}
             for i, scope in ipairs(scopes) do
                 chips[i] = {key = scope.value, text = scope.text, active = scope.value == kind, callback = function() switch(scope.value) end}
             end
@@ -63,21 +87,30 @@ function Search.open(screens, kind, query)
             view = screens:showWindow(Rows:new(options))
             history()
         else
-            local filters, params = Discover.filters(screens, kind, saved[kind], true, change_filters)
-            table.insert(filters, 1, {key = "scope", text = kind == "web" and "网络小说" or "文库", emphasis = true,
-                callback = function() screens:choose("搜索范围", scopes, kind, switch) end})
+            local filters, params = Discover.filters(screens, kind, tags and tags.filters or not tags and saved[kind], not tags, change_filters)
+            -- Web tags are Japanese and wenku tags Chinese: the other scope would find nothing.
+            if not tags then table.insert(filters, 1, {key = "scope", text = kind == "web" and "网络小说" or "文库", emphasis = true,
+                callback = function() screens:choose("搜索范围", scopes, kind, switch) end}) end
             if old and old.query and old.search_kind == kind then
                 -- Keep the last successful viewport until this query has an answer, including on failure.
-                view.title, view.filters, view.on_next, view.advance_pending = query, filters, nil, nil
+                view.title, view.filters, view.on_next, view.advance_pending = title, filters, nil, nil
+                view.chip_rows = tags and {chips} or nil
                 view:refresh()
             else
                 options.filters, options.cover_grid = filters, kind == "wenku"
+                options.chip_rows, options.single_chip_line = tags and {chips} or nil, true
                 options.empty_text, options.empty_title = "正在搜索…", "正在搜索…"
                 view = screens:showWindow(screens:bookView(options))
             end
             view.query = query
-            view.reopen = function(target) return Search.open(target, kind, query) end
-            Discover.results(screens, view, kind, params, query)
+            view.reopen = function(target) return Search.open(target, kind, query, tags) end
+            local narrowed = {}
+            for _, filter in ipairs(filters) do if filter.non_default then narrowed[#narrowed+1] = filter.text end end
+            view.no_match = #narrowed > 0 and {text = "当前筛选：" .. table.concat(narrowed, "、"), action = {text = "清除筛选", callback = function() change_filters({}) end}}
+                or not tags and {text = "可以换个说法再试。", action = {text = "改搜" .. (kind == "web" and "文库" or "网络小说"),
+                    callback = function() switch(kind == "web" and "wenku" or "web") end}}
+                or {text = "可以在上方去掉一个标签。"}
+            Discover.results(screens, view, kind, params, query, nil, nil, tags)
         end
         if old and old ~= view then old:close() end
     end
