@@ -46,6 +46,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     end
     for _, request in ipairs(h.log()) do assert(not request.path:match("^/api/wenku/"), "decorative detail request") end
     h.call(function(cb) h.app.catalog:wenkuDetail(view.books[1].ref, cb) end)
+    h.tap(view.cells[1], "hold"); h.pick("下载")
+    h.page("选择卷"):close(); h.manager:forceRePaint()
     h.tap(view.action_buttons.refresh)
     view = h.page("发现")
     assert(view.books[1].meta:find("2 卷", 1, true) and not view.books[2].volumes_count)
@@ -112,6 +114,9 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.choose(view, "provider_id", "Kakuyomu")
     view = h.page("发现")
     assert(not view.filter_buttons.type and view.filters[2].text == "综合" and not view.on_next)
+    h.tap(view.cells[1], "hold")
+    for _, row in ipairs(h.top().rows) do assert(row.text ~= "下载") end
+    h.top():close()
     view:onNextPage()
     assert(view.page == 1 and #view.books == 1 and view.books[1].meta == "#1 · Kakuyomu")
     local count = 0

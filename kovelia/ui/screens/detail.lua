@@ -144,19 +144,65 @@ function Detail:downloadsChanged()
     self:refreshBody()
 end
 
-function Detail:volumeMenu(i)
-    local screens, book = self.screens, self.book
-    local id, profile = book.detail.volumes[i].volume_id, self.profiles[i]
-    if not profile then return screens:error(self.errors[i]) end
-    local spec = {kind = "wenku", volume_id = id, family_key = id, title = id, profile = profile}
-    if self.downloaded[i] then
-        return Downloads.remove(screens, book.ref.key, id, function() self:downloadsChanged() end, {volume_id = id, profile_key = profile.key})
+local function volumeStatus(app, book)
+    local pinned, profiles, errors, downloaded = {}, {}, {}, {}
+    for _, pub in ipairs(app:account():listPublications(book.ref.key) or {}) do
+        if pub.pinned then pinned[pub.family_key .. pub.profile_key] = true end
     end
+    for i, volume in ipairs(book.detail.volumes) do
+        local id = volume.volume_id
+        local profile, err = app.reading:profile(book, id)
+        profiles[i], errors[i] = profile, err
+        downloaded[i] = profile and pinned[id .. profile.key]
+    end
+    return profiles, errors, downloaded
+end
+
+local function confirmVolume(screens, book, id, profile)
+    local spec = {kind = "wenku", volume_id = id, family_key = id, title = id, profile = profile}
     screens:confirm("下载「" .. id .. "」？", function()
         local job, e = screens.app.download:enqueue(book, spec)
         if not job then return screens:error(e) end
         screens:notify("已加入下载队列")
     end, {ok_text = "下载"})
+end
+
+function Detail:volumeMenu(i)
+    local screens, book = self.screens, self.book
+    local id, profile = book.detail.volumes[i].volume_id, self.profiles[i]
+    if not profile then return screens:error(self.errors[i]) end
+    if self.downloaded[i] then
+        return Downloads.remove(screens, book.ref.key, id, function() self:downloadsChanged() end, {volume_id = id, profile_key = profile.key})
+    end
+    confirmVolume(screens, book, id, profile)
+end
+
+local function volumePicker(screens, book, profiles, downloaded, detail)
+    local choices = {}
+    for i, v in ipairs(book.detail.volumes) do
+        if detail or profiles[i] and not downloaded[i] then
+            choices[#choices + 1] = {text = v.volume_id, value = downloaded[i] and "已下载", callback = function()
+                if detail then return detail:volumeMenu(i) end
+                confirmVolume(screens, book, v.volume_id, profiles[i])
+            end}
+        end
+    end
+    if #choices > 0 then return function() screens:menu("选择卷", choices) end end
+end
+
+function Detail.downloadAction(screens, book)
+    if book.toc then
+        local snapshot = Catalog.snapshot(screens.app, book)
+        if snapshot.error then return end
+        for _, chapter in ipairs(book.toc.chapters) do
+            if not snapshot.downloaded_set[chapter.id] then
+                return function() Catalog.downloadMenu(screens, book, snapshot) end
+            end
+        end
+    else
+        local profiles, _, downloaded = volumeStatus(screens.app, book)
+        return volumePicker(screens, book, profiles, downloaded)
+    end
 end
 
 function Detail:_actions(w)
@@ -184,11 +230,8 @@ function Detail:_actions(w)
     if book.toc then add("toc", "目录", self.total .. " 话", function() screens:openToc(ref, book) end) end
     add("download", "下载", "已下 " .. self.download_count .. " " .. self.unit, function()
         if book.toc then return Catalog.downloadMenu(screens, book, self.snapshot) end
-        local choices = {}
-        for i, v in ipairs(book.detail.volumes) do
-            choices[i] = {text = v.volume_id, value = self.downloaded[i] and "已下载", callback = function() self:volumeMenu(i) end}
-        end
-        screens:menu("选择卷", choices)
+        local pick = volumePicker(screens, book, self.profiles, self.downloaded, self)
+        if pick then pick() end
     end)
     local pending, folder = app.sync:pendingFavorite(ref), book.detail.favored
     if pending then folder = pending.folder_id end
@@ -348,20 +391,11 @@ function Detail:update(book)
         self.conflict = not app:isOffline() and app.sync:conflict(ref)
     else
         self.current, self.total, self.unit = nil, #d.volumes, "卷"
-        self.profiles, self.errors, self.downloaded = {}, {}, {}
+        self.profiles, self.errors, self.downloaded = volumeStatus(app, book)
         local target = self.screens:resumeTarget(store:getProgress(ref.key))
-        local pinned = {}
-        for _, pub in ipairs(store:listPublications(ref.key) or {}) do
-            if pub.pinned then pinned[pub.family_key .. pub.profile_key] = true end
-        end
         for i, volume in ipairs(d.volumes) do
-            local id = volume.volume_id
-            if id == target then self.current = i end
-            local profile, err = app.reading:profile(book, id)
-            self.profiles[i], self.errors[i] = profile, err
-            if profile and pinned[id .. profile.key] then
-                self.downloaded[i], self.download_count = true, self.download_count + 1
-            end
+            if volume.volume_id == target then self.current = i end
+            if self.downloaded[i] then self.download_count = self.download_count + 1 end
         end
     end
     self.cover_book = {ref = ref, title_zh = d.title_zh, title_jp = d.title_jp, type = d.type,

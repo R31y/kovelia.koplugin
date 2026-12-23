@@ -370,6 +370,27 @@ function Screens:bookList(view, request, options)
     return view
 end
 
+function Screens:cardDownload(book)
+    local app, ref = self.app, book.ref
+    if app:isOffline() then return end
+    local Detail = require("kovelia.ui.screens.detail")
+    local cached = app.catalog:cachedDetail(ref)
+    if cached then return Detail.downloadAction(self, cached) end
+    if ref.kind == "web" and book.total == 0 or ref.kind == "wenku" and book.volumes_count == 0 then return end
+    local owner = UIManager._window_stack[#UIManager._window_stack].widget
+    return function()
+        local account, generation, page = app:account(), self.generation, owner.page
+        app.catalog:freshDetail(ref, function(detail, err)
+            local top = UIManager._window_stack[#UIManager._window_stack]
+            if generation ~= self.generation or account ~= app:account() or owner.closed or page ~= owner.page
+                or not top or top.widget ~= owner or app:isOffline() then return end
+            if not detail then return self:error(err) end
+            local open = Detail.downloadAction(self, detail)
+            if open then open() else self:notify("没有可下载的内容") end
+        end)
+    end
+end
+
 function Screens:bookMenu(book, remove)
     local ref, items = book.ref, {}
     local progress = self.app:account():getProgress(ref.key)
@@ -381,6 +402,8 @@ function Screens:bookMenu(book, remove)
     end
     items[#items+1] = {text = "详情", callback = function() self:openDetail(ref, book) end}
     if ref.kind == "web" then items[#items+1] = {text = "目录", callback = function() self:openToc(ref, book) end} end
+    local download = self:cardDownload(book)
+    if download then items[#items+1] = {text = "下载", callback = download} end
     if remove then items[#items+1] = {text = "移出", callback = remove} end
     return self:menu(Meta.workTitle(book), items)
 end
