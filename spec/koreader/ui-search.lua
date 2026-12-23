@@ -33,13 +33,15 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.ctl{op = "clear_log"}
     h.tap(view.cells[1], "hold")
     assert(#h.log() == 0)
-    h.pick("下载")
+    h.ctl{op = "delay", prefix = "/api/novel/hameln/100", seconds = 0.4}
+    h.pick("下载", "hold")
+    assert(h.screens.download_request, "hold_release cancelled download")
     h.wait(function() return h.top().title == "下载范围 · 测试网络小说" end, "web download ranges")
     assert(#h.log() == 1 and h.log()[1].path == "/api/novel/hameln/100")
     h.pick("本卷"); assert(h.top().text:find("已选")); h.confirm(false)
     h.tap(view.cells[1], "hold"); h.pick("下载")
     assert(h.page("下载范围 · 测试网络小说") and #h.log() == 1); h.top():close()
-    print("PASS search: long press fetches only on demand and reuses the cached range picker")
+    print("PASS search: hold and release fetch only on demand and reuse the cached range picker")
     h.choose(view, "sort", "点击")
     view = h.page("测试")
     h.choose(view, "scope", "文库")
@@ -155,7 +157,12 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         delay(1)
         local got_a = arrived(1)
         assert(not got_a() and app.catalog:cachedDetail(b), "ownership fixtures")
-        if action == "menu" then
+        if action == "swipe" then
+            h.manager:sendEvent(require("ui/event"):new("Gesture", {ges = "swipe", direction = "north",
+                time = require("ui/time").now(), pos = require("ui/geometry"):new{x = 250, y = 350, w = 0, h = 0}}))
+        elseif action == "key" then
+            h.manager:sendEvent(require("ui/event"):new("KeyPress", require("device/key"):new("K", {})))
+        elseif action == "menu" then
             h.tap(view.cells[8], "hold"); h.page("并发8"):close()
         elseif action == "reader" then
             local pub = assert(app:account():listPublications(b.key)[1])
@@ -186,8 +193,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         if action == "reader" then h.wait(function() return h.top() == view end, "reader notifications dismissed") end
         assert(h.top() == view and #app:account():listJobs(a.key) == 0, "download resurfaced after " .. action)
     end
-    for _, action in ipairs({"detail", "toc", "menu", "confirm", "reader"}) do covered(action) end
-    print("PASS download ownership: cached detail, TOC, cancelled menu, B-only enqueue and reader return")
+    for _, action in ipairs({"swipe", "key", "detail", "toc", "menu", "confirm", "reader"}) do covered(action) end
+    print("PASS download ownership: swipe, key, cached detail, TOC, cancelled menu, B-only enqueue and reader return")
     delay(3); h.tap(view.next_button); h.tap(view.prev_button)
     h.wait(arrived(3), "page turn")
     assert(view.page == 1 and h.top() == view, "returned to stale download")

@@ -89,13 +89,15 @@ function H.page(title)
     H.wait(function() return not view.loading end, "loading " .. tostring(view.title))
     return view
 end
-function H.pick(label)
+function H.pick(label, gesture)
     local menu = H.top()
     for i, row in ipairs(menu.rows) do
         if row.text == label then
             menu:goToIndex(i)
             UIManager:forceRePaint()
-            H.tap(menu._entry_of[i].widget)
+            local widget = menu._entry_of[i].widget
+            H.tap(widget, gesture)
+            if gesture == "hold" then H.tap(widget, "hold_release") end
             return
         end
     end

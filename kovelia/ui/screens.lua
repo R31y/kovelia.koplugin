@@ -67,7 +67,8 @@ function Screens:showWindow(view)
         local handle = view.handleEvent
         view.handleEvent = function(grid, event)
             local name = event.handler
-            if name == "onGesture" or name == "onKeyPress" or name == "onKeyRepeat" or name == "onShowingReader" then
+            if name == "onGesture" and event.args[1].ges ~= "hold_release"
+                or name == "onKeyPress" or name == "onKeyRepeat" or name == "onShowingReader" then
                 self.download_request = nil
             end
             return handle(grid, event)
