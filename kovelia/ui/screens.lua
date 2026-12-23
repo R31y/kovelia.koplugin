@@ -307,7 +307,7 @@ function Screens:loadWork(view, ref, refresh, render, context)
             end
             done(book, err, meta)
         end
-        if context and context.detail and context.ref.key == ref.key and (context.toc and context.toc.volumes or context.detail.volumes)
+        if context and context.detail and context.ref.key == ref.key and context.toc and context.toc.volumes
             and (opts.cache_only or not catalog:needsRefresh(context)) then
             return done(context, nil, {cached = true})
         end

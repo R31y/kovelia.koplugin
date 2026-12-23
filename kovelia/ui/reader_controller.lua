@@ -349,9 +349,8 @@ function Controller:openPage(method)
     local ref = Identity.fromKey(pub.book_key)
     if not ref then return end
     local screens = self.open_screens()
-    local book = self.port.context
-    if method == "openToc" or method == "openDetail" then book = self.app.catalog:cachedDetail(ref) or book end
-    screens[method](screens, ref, book)
+    if method == "openToc" then return screens:openToc(ref, self.app.catalog:cachedDetail(ref) or self.port.context) end
+    screens[method](screens, ref)
 end
 
 function Controller:openToc() self:openPage("openToc") end

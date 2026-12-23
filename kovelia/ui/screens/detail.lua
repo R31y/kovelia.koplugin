@@ -403,7 +403,7 @@ function Detail:update(book)
     self:queueCovers()
 end
 
-function Detail.open(screens, ref, context)
+function Detail.open(screens, ref)
     local view
     local function render(book) view:update(book) end
     local function reload() screens:loadWork(view, ref, true, render) end
@@ -415,7 +415,7 @@ function Detail.open(screens, ref, context)
     end)
     view.on_close = function() unsubscribe(); screens.app.covers:drop(view) end
     screens:showWindow(view)
-    screens:loadWork(view, ref, false, render, context)
+    screens:loadWork(view, ref, false, render)
     return view
 end
 

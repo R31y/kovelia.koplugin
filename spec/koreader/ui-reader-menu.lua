@@ -46,6 +46,23 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         end
         error("missing reader group")
     end
+    local function expireDetail(ref)
+        local store, catalog = h.app:account(), h.app.catalog
+        local key = catalog.cacheKey(ref.kind .. "_detail", {provider_id = ref.provider_id, novel_id = ref.novel_id})
+        local cache = assert(store:getCache(key))
+        assert(store:putCache(key, cache.kind, ref.key, cache.value, catalog.clock() - 1801))
+    end
+    local function returnDetail(opened, path)
+        h.ctl{op = "clear_log"}
+        choose(opened, "返回详情")
+        local page, requests = h.page("作品详情"), h.log()
+        if path then
+            assert(#requests == 1 and requests[1].path == path, "expired detail did not request " .. path .. " exactly once")
+        else
+            assert(#requests == 0, "unexpected reader detail request")
+        end
+        return page
+    end
     local function dispatch(key)
         Dispatcher:execute({["kovelia_" .. key] = true})
         h.manager:forceRePaint()
@@ -138,10 +155,32 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         page:close(); h.plugin:onNetworkDisconnected(); h.ctl{op = "clear_log"}
         dispatch("toc"); page = h.page("目录")
         assert(page.positions[11] and page.positions[12] and store:getSeen(ref.key) == 12, "older reader context replaced cache")
-        page:close(); choose(opened, "返回详情"); detail = h.page("作品详情")
-        assert(detail.total == 12 and #h.log() == 0 and h.plugin.port():position().xpointer == position, "offline after refresh")
-        detail:close(); opened:onClose(); h.plugin:onNetworkConnected()
+        page:close(); expireDetail(ref)
+        choose(opened, "返回详情"); detail = h.page("作品详情")
+        assert(detail.total == 12 and not detail.book.offline_fallback and #h.log() == 0, "expired offline detail after refresh")
+        assert(h.plugin.port():position().xpointer == position, "offline position after refresh")
+        detail:close(); h.plugin:onNetworkConnected()
         print("PASS offline TOC: history, detail, lead, offline enqueue and position, reconnect queues 11,12, offline again keeps 12")
+
+        local path = "/api/novel/hameln/offline"
+        h.ctl{op = "serial", key = "hameln/offline", title = "离线续读", count = 13}
+        assert(not app.catalog:needsRefresh(app.catalog:cachedDetail(ref)))
+        detail = returnDetail(opened, path)
+        assert(detail.total == 13 and not detail.notice, "expired reader detail was not refreshed")
+        detail:close()
+        detail = returnDetail(opened)
+        assert(detail.total == 13 and not detail.notice, "fresh reader detail")
+        detail:close(); expireDetail(ref)
+        h.ctl{op = "status", prefix = path, status = 500}
+        detail = returnDetail(opened, path)
+        assert(detail.total == 13 and detail.notice.text == "目录未能更新，当前显示已缓存的 13 话", "reader detail 500 fallback")
+        detail:close(); h.plugin:onNetworkDisconnected()
+        assert(app:clearStorage("page_cache") and not app.catalog:cachedDetail(ref))
+        detail = returnDetail(opened)
+        assert(detail.book.offline_fallback and detail.book.downloads["10"] and detail.notice.text == "离线 · 仅显示已下载内容",
+            "reader detail did not use downloads")
+        detail:close(); opened:onClose(); h.plugin:onNetworkConnected()
+        print("PASS reader detail: expired 12 to 13, fresh cache, 500 notice, offline reconstruction from downloads")
     end
     offlineCatalog()
     local function nativeHistory()
@@ -191,6 +230,15 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(#items[2].sub_item_table == 3 and #items[3].sub_item_table == 2)
     for _, item in ipairs(items[2].sub_item_table) do assert(item.text ~= "日文原文") end
     for _, item in ipairs(items[3].sub_item_table) do assert(item.text ~= "百度" and item.text ~= "GPT") end
+    local wenku = detail.book.ref
+    expireDetail(wenku)
+    detail = returnDetail(reader, "/api/wenku/" .. wenku.novel_id)
+    assert(detail.book.ref.key == wenku.key and #detail.preview == 2, "online wenku detail")
+    detail:close(); expireDetail(wenku); h.plugin:onNetworkDisconnected()
+    detail = returnDetail(reader)
+    assert(detail.book.ref.key == wenku.key and #detail.preview == 2 and not detail.book.offline_fallback, "offline wenku detail")
+    detail:close(); h.plugin:onNetworkConnected()
+    print("PASS reader detail: expired wenku refresh online and two cached volumes offline")
     local function hostCover(show, close)
         local covers = h.app.covers
         assert(covers:clear(covers.COVER))
