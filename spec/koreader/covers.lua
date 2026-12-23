@@ -287,6 +287,19 @@ local scenario = function()
     app:onResume()
     wait_until(function() local c = 0; for _ in pairs(more_updates) do c = c + 1 end; return c == 6 end, 30, "after resume")
     print("PASS covers: suspend pauses the queue, resume completes it")
+
+    -- TurboJPEG cannot output gray from a four-component JPEG. MuPDF accepts the same bytes.
+    ctl{op = "image_file", name = "cmyk.jpg", path = root .. "/spec/fixtures/novelia/cmyk.jpg"}
+    local fallback = Covers.new{store = function() return app.global end, bus = bus, key_of = covers.key_of}
+    local url = base .. "/img/cmyk.jpg"
+    fallback:schedule{id = "cmyk", books = {{id = "cmyk", cover_url = url}}}
+    wait_until(function() return fallback:inFlight() == 0 end, 10, "CMYK cover")
+    local stats = fallback.stats
+    assert(stats.fetched == 1 and server_paths("/img/cmyk.jpg") == 1)
+    assert(stats.decode_attempts == 2 and stats.decode_successes == 1, "JPEG fallback missing from decode counts")
+    assert(fallback:image(fallback:coverKey(url))):free()
+    assert(stats.decodes == 1 and stats.decode_attempts == 2)
+    print("PASS covers: CMYK JPEG, 2 attempts, 1 success, 1 commit, 1 cache decompression")
     bus:shutdown()
 end
 

@@ -31,7 +31,7 @@ end
 -- Still WebP decodes with libwebp's one-shot decoder into a single RGBA buffer (about half the
 -- peak memory of the animation decoder, which keeps its own canvas and copies each frame).
 local webp_lib
-local function decode_webp_gray(bytes)
+local function decode_webp_gray(bytes, stats)
     local ffi = require("ffi")
     if not webp_lib then
         pcall(ffi.cdef, "uint8_t* WebPDecodeRGBA(const uint8_t* data, size_t data_size, int* width, int* height);")
@@ -39,8 +39,10 @@ local function decode_webp_gray(bytes)
         webp_lib = ffi.loadlib("webp", "7")
     end
     local w, h = ffi.new("int[1]"), ffi.new("int[1]")
+    stats.decode_attempts = stats.decode_attempts + 1
     local rgba = webp_lib.WebPDecodeRGBA(ffi.cast("const uint8_t*", bytes), #bytes, w, h)
     if rgba == nil then return nil end -- e.g. animated: handled by the animation decoder
+    stats.decode_successes = stats.decode_successes + 1
     local Blitbuffer = require("ffi/blitbuffer")
     local ok, gray = pcall(function()
         -- Borrowed view of libwebp's buffer (straight alpha, RGBA byte order = BBRGB32).
@@ -72,7 +74,7 @@ local function turbojpeg()
 end
 
 local SCALES = {8, 4, 2, 1}
-local function decode_jpeg_gray(bytes, w, h, tw, th)
+local function decode_jpeg_gray(bytes, w, h, tw, th, stats)
     local lib = turbojpeg()
     if not lib then return nil end
     local ffi = require("ffi")
@@ -82,6 +84,7 @@ local function decode_jpeg_gray(bytes, w, h, tw, th)
         or function(t) return lib.tj3InitVersion(t, lib.TURBOJPEG_VERSION_NUMBER) end
     local handle = init(lib.TJINIT_DECOMPRESS)
     if handle == nil then return nil end
+    stats.decode_attempts = stats.decode_attempts + 1
     local gray
     local ok = pcall(function()
         local data = ffi.cast("const unsigned char*", bytes)
@@ -100,14 +103,16 @@ local function decode_jpeg_gray(bytes, w, h, tw, th)
         if gray then pcall(gray.free, gray) end
         return nil
     end
+    stats.decode_successes = stats.decode_successes + 1
     return gray
 end
 
 -- A BB8 of tw x th, owned by the caller.
-local function render_gray(bytes, mime, tw, th, w, h)
+local function render_gray(bytes, mime, tw, th, w, h, stats)
+    stats = stats or {decode_attempts = 0, decode_successes = 0}
     local Mupdf = require("ffi/mupdf")
     if mime == "image/jpeg" and w and h then
-        local gray = decode_jpeg_gray(bytes, w, h, tw, th)
+        local gray = decode_jpeg_gray(bytes, w, h, tw, th, stats)
         if gray then
             if gray:getWidth() == tw and gray:getHeight() == th then return gray end
             local ok, scaled = pcall(Mupdf.scaleBlitBuffer, gray, tw, th)
@@ -116,12 +121,15 @@ local function render_gray(bytes, mime, tw, th, w, h)
         end
     end
     if mime == "image/webp" then
-        local gray = decode_webp_gray(bytes)
+        local gray = decode_webp_gray(bytes, stats)
         if not gray then
             -- libwebp yields straight alpha: flatten the (borrowed) frame first, then scale the gray copy.
+            stats.decode_attempts = stats.decode_attempts + 1
             local doc = require("ffi/webp").fromData(bytes, #bytes)
             local ok, err = pcall(function()
-                gray = assert(ZstdBB.flattenToBB8(doc:getFrameImage(1, true), {max_side = ImageProbe.SIDE_LIMIT}))
+                local frame = assert(doc:getFrameImage(1, true))
+                stats.decode_successes = stats.decode_successes + 1
+                gray = assert(ZstdBB.flattenToBB8(frame, {max_side = ImageProbe.SIDE_LIMIT}))
             end)
             pcall(doc.close, doc)
             if not ok then
@@ -140,7 +148,9 @@ local function render_gray(bytes, mime, tw, th, w, h)
         error("COVER_TOO_LARGE", 0)
     end
     -- MuPDF yields premultiplied alpha.
-    local image = Mupdf.renderImage(bytes, #bytes, tw, th)
+    stats.decode_attempts = stats.decode_attempts + 1
+    local image = assert(Mupdf.renderImage(bytes, #bytes, tw, th))
+    stats.decode_successes = stats.decode_successes + 1
     local ok, gray = pcall(ZstdBB.flattenToBB8, image, {premultiplied = true})
     pcall(image.free, image)
     if not ok or not gray then error("flatten", 0) end
@@ -155,7 +165,7 @@ function CoverCodec.encode(bytes, mime, opts)
     local tw, th = fit(w, h, opts.max_w or CoverCodec.MAX_W, opts.max_h or CoverCodec.MAX_H)
     local gray
     local ok, packed = pcall(function()
-        gray = render_gray(bytes, mime, tw, th, w, h)
+        gray = render_gray(bytes, mime, tw, th, w, h, opts.stats)
         return assert(ZstdBB.compressToString(gray))
     end)
     if gray then pcall(gray.free, gray) end

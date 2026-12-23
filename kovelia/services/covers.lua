@@ -37,7 +37,7 @@ function Covers.new(opts)
         max_in_flight = math.max(1, math.min(tonumber(opts.max_in_flight) or 2, 8)),
         _known = {}, _mem = {}, _mem_bytes = 0, _mem_seq = 0, _touched = {}, _corrupt = {},
         _jobs = {}, _in_flight = 0, _failed = {}, _retry_at = {}, _views = {}, _target = nil,
-        stats = {decodes = 0, disk_reads = 0, fetched = 0}}, Covers)
+        stats = {decodes = 0, disk_reads = 0, fetched = 0, decode_attempts = 0, decode_successes = 0}}, Covers)
 end
 
 function Covers:coverKey(url) return type(url) == "string" and self.key_of(url) or nil end
@@ -288,6 +288,9 @@ function Covers:_submit(key, url)
         done = true
         self._jobs[key] = nil
         self._in_flight = math.max(0, self._in_flight - 1)
+        local receipt = res or err or {}
+        self.stats.decode_attempts = self.stats.decode_attempts + (receipt.decode_attempts or 0)
+        self.stats.decode_successes = self.stats.decode_successes + (receipt.decode_successes or 0)
         local committed
         if not res then
             local code = err and err.code
