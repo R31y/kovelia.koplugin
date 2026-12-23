@@ -231,9 +231,35 @@ function Kovelia:controller()
     return self.reader_controller
 end
 
+-- Closing a book makes the host show the folder it is in; for a publication that is Kovelia's own
+-- storage. This one reader goes back to the user's folder and the Kovelia page reading started from.
+local function return_to_kovelia(ui)
+    if rawget(ui, "showFileManager") then return end
+    local show = ui.showFileManager
+    ui.showFileManager = function(reader, file, selected_files)
+        local shown = file or not reader.last_dir_for_file_browser and G_reader_settings:readSetting("lastfile")
+        if selected_files or not Kovelia.ownsFile(shown) then return show(reader, file, selected_files) end
+        local FileManager = require("apps/filemanager/filemanager")
+        local is_dir = require("util").directoryExists
+        local dir
+        local back = shared_screens and shared_screens.back
+        for _, path in ipairs({back and back.dir or false, G_reader_settings:readSetting("lastdir") or false}) do
+            if path and is_dir(path) and not Kovelia.ownsFile(path .. "/x") then dir = path; break end
+        end
+        FileManager:showFiles(dir or require("apps/filemanager/filemanagerutil").getDefaultDir())
+        local plugin = FileManager.instance and FileManager.instance[Config.namespace]
+        if plugin then plugin:onKoveliaReturn() end
+    end
+end
+
 function Kovelia:onReaderReady()
     local doc = self.ui and self.ui.document
-    if not (doc and Kovelia.ownsFile(doc.file)) then return end
+    if not doc then return end
+    if not Kovelia.ownsFile(doc.file) then
+        if shared_screens then shared_screens.back = nil end
+        return
+    end
+    return_to_kovelia(self.ui)
     local c = self:controller()
     if c:onReaderReady() then active_controller = c end
 end
@@ -302,6 +328,12 @@ end
 function Kovelia:onKoveliaOpen()
     Kovelia.app():onOpened()
     self:screens():open()
+    return true
+end
+
+function Kovelia:onKoveliaReturn()
+    Kovelia.app():onOpened()
+    self:screens():returnFromReader()
     return true
 end
 

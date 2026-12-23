@@ -109,7 +109,7 @@ function Discover.results(screens, view, kind, params, query, hint, single_page)
         elseif kind == "wenku" then app.catalog:wenkuList(p, done, opts)
         else app.catalog:rank(p, done, opts) end
     end, {single_page = single_page, hint = hint, empty = query and "无匹配结果" or "暂无作品",
-        prepare = prepare})
+        prepare = prepare, keep = true})
 end
 
 function Discover.open(screens, tab, hint)

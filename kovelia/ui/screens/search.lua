@@ -2,8 +2,10 @@ local Rows = require("kovelia.core.ui.rows")
 local Discover = require("kovelia.ui.screens.discover")
 local Search = {}
 
-function Search.open(screens, kind)
-    local app, view, query = screens.app
+-- query: results to show again after reading, instead of asking for one.
+function Search.open(screens, kind, query)
+    local app, view = screens.app
+    local again = query ~= nil
     local saved, err = app:uiPref("search_filters")
     if not saved then return screens:error(err) end
     kind = kind or "web"
@@ -74,12 +76,13 @@ function Search.open(screens, kind)
                 view = screens:showWindow(screens:bookView(options))
             end
             view.query = query
+            view.reopen = function(target) return Search.open(target, kind, query) end
             Discover.results(screens, view, kind, params, query)
         end
         if old and old ~= view then old:close() end
     end
     show()
-    edit()
+    if not again then edit() end
     return view
 end
 

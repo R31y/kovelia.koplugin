@@ -133,6 +133,34 @@ function Screens:exit()
     self.host, self.login_request = nil, nil
 end
 
+-- Before a book opens: which pages to show again once it is closed. Pages opened over a reader have no
+-- root below them; closing that reader still leads back to where reading started.
+function Screens:remember()
+    local pages = {}
+    for _, entry in ipairs(UIManager._window_stack) do
+        local view = entry.widget
+        if self.windows[view] and view.reopen then
+            pages[#pages + 1] = {root = view == self.root, reopen = view.reopen, list = view.list_state and view.list_state()}
+        end
+    end
+    if not pages[1] or not pages[1].root then return end
+    local manager = package.loaded["apps/filemanager/filemanager"]
+    local chooser = manager and manager.instance and manager.instance.file_chooser
+    self.back = {pages = pages, account = self.app.session:accountKey(), dir = chooser and chooser.path or self.back and self.back.dir}
+end
+
+function Screens:returnFromReader()
+    local back = self.back
+    self.back = nil
+    if not back or back.account ~= self.app.session:accountKey() or not self.app:account() then return self:open() end
+    self:dismissOverlays()
+    for _, page in ipairs(back.pages) do
+        self.restoring = page.list
+        page.reopen(self)
+        self.restoring = nil
+    end
+end
+
 function Screens:nav(active)
     return {active = active, items = {
         {key = "shelf", text = "书架", callback = function() self:openShelf() end},
@@ -336,41 +364,47 @@ end
 -- its records and advancing only for an explicit page turn, never for a Grid prefetch.
 function Screens:bookList(view, request, options)
     options = options or {}
-    local pages, last = {}, -1
-    local function fetch(page, advance, refresh)
-        if view.closed then return end
-        local function next_page(_, explicit)
-            if not view.loading then fetch(last + 1, explicit ~= false) end
+    local pages, last, restored, fetch = {}, -1, self.restoring, nil
+    self.restoring = nil
+    local anchor = restored and restored.anchor
+    local function next_page(_, explicit)
+        if not view.loading then fetch(last + 1, explicit ~= false) end
+    end
+    local function place(page, result, meta)
+        -- A cache hit and its refresh replace the same website page, never append it twice.
+        local chunk = {more = not options.single_page and (result.has_more or meta.has_more)}
+        for _, book in ipairs(result.items or result) do
+            book.ref = book.ref or Identity.book(book.kind, book.provider_id, book.novel_id)
+            if not options.include or options.include(book) then chunk[#chunk+1] = book end
         end
-        local function render(result, meta)
-            -- A cache hit and its refresh replace the same website page, never append it twice.
-            local chunk = {more = not options.single_page and (result.has_more or meta.has_more)}
-            for _, book in ipairs(result.items or result) do
-                book.ref = book.ref or Identity.book(book.kind, book.provider_id, book.novel_id)
-                if not options.include or options.include(book) then chunk[#chunk+1] = book end
-            end
-            pages[page] = chunk
-            if not chunk.more then
-                for i = page + 1, last do pages[i] = nil end
-                last = page
-            else last = math.max(last, page) end
-            local books, old_size = {}, 0
-            local seen = {}
-            for i = 0, last do
-                if i == page then old_size = #books end
-                for _, book in ipairs(pages[i]) do
-                    if not seen[book.ref.key] then
-                        books[#books+1] = book
-                        seen[book.ref.key] = true
-                    end
+        pages[page] = chunk
+        if not chunk.more then
+            for i = page + 1, last do pages[i] = nil end
+            last = page
+        else last = math.max(last, page) end
+        local books, old_size = {}, 0
+        local seen = {}
+        for i = 0, last do
+            if i == page then old_size = #books end
+            for _, book in ipairs(pages[i]) do
+                if not seen[book.ref.key] then
+                    books[#books+1] = book
+                    seen[book.ref.key] = true
                 end
             end
-            local lead = options.prepare and options.prepare(books, old_size + 1)
-            view.on_next = pages[last].more and next_page or nil
-            view.empty_title = options.empty or "暂无内容"
-            view.empty_text = ""
-            if page == 0 then view.advance_pending = nil end
-            view:updateBooks(books, nil, true, page == 0, lead)
+        end
+        local lead = options.prepare and options.prepare(books, old_size + 1)
+        view.on_next = pages[last].more and next_page or nil
+        view.empty_title = options.empty or "暂无内容"
+        view.empty_text = ""
+        if page == 0 then view.advance_pending = nil end
+        view:updateBooks(books, anchor, true, page == 0, lead)
+        anchor = nil
+    end
+    fetch = function(page, advance, refresh)
+        if view.closed then return end
+        local function render(result, meta)
+            place(page, result, meta)
             advance = false
         end
         self:load(view, function(done, opts) request(page, done, opts) end, render,
@@ -378,7 +412,15 @@ function Screens:bookList(view, request, options)
                 retry = function() view.advance_pending = advance; fetch(page, advance, true) end})
     end
     view.reload = function() fetch(0, false, true) end
-    fetch(0)
+    -- Website lists come back as they were. Device lists are read again: reading changed them.
+    view.list_state = function()
+        return {anchor = view:_anchor(), pages = options.keep and last >= 0 and pages or nil, last = last}
+    end
+    if restored and restored.pages then
+        pages, last = restored.pages, restored.last
+        place(last, pages[last], {has_more = pages[last].more})
+        view.has_data = #view.books > 0
+    else fetch(0) end
     return view
 end
 
@@ -593,6 +635,7 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, 
                 if not site then return self:error(se) end
                 if on_change then on_change() end
             end
+            self:remember()
             self:exit()
             require("kovelia.core.koreader.reader_port").open(pub, {user = true,
                 context = (detail.toc or ref.kind == "wenku") and detail or nil,
@@ -637,14 +680,34 @@ function Screens:open()
     return self:openShelf("reading")
 end
 
-function Screens:openShelf(tab) return require("kovelia.ui.screens.shelf").open(self, tab) end
-function Screens:openDiscover(tab, hint) return require("kovelia.ui.screens.discover").open(self, tab, hint) end
+local function page(view, reopen)
+    if view then view.reopen = reopen end
+    return view
+end
+function Screens:openShelf(tab)
+    local view = require("kovelia.ui.screens.shelf").open(self, tab)
+    -- The book just read moves to the top of this tab.
+    if view and view.tab == "reading" then view.list_state = nil end
+    return page(view, function(screens) return screens:openShelf(view.tab) end)
+end
+function Screens:openDiscover(tab, hint)
+    local view = require("kovelia.ui.screens.discover").open(self, tab, hint)
+    return page(view, function(screens) return screens:openDiscover(view.tab) end)
+end
 function Screens:openSearch(kind) return require("kovelia.ui.screens.search").open(self, kind) end
 
-function Screens:openDetail(...) return require("kovelia.ui.screens.detail").open(self, ...) end
-function Screens:openToc(...) return require("kovelia.ui.screens.toc").open(self, ...) end
-function Screens:openDownloads() return require("kovelia.ui.screens.downloads").open(self) end
-function Screens:openSettings() return require("kovelia.ui.screens.settings").open(self) end
+function Screens:openDetail(ref)
+    return page(require("kovelia.ui.screens.detail").open(self, ref), function(screens) return screens:openDetail(ref) end)
+end
+function Screens:openToc(ref, book)
+    return page(require("kovelia.ui.screens.toc").open(self, ref, book), function(screens) return screens:openToc(ref) end)
+end
+function Screens:openDownloads()
+    return page(require("kovelia.ui.screens.downloads").open(self), Screens.openDownloads)
+end
+function Screens:openSettings()
+    return page(require("kovelia.ui.screens.settings").open(self), Screens.openSettings)
+end
 function Screens:openComments(...) return require("kovelia.ui.screens.comments").open(self, ...) end
 
 return Screens
