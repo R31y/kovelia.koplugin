@@ -26,6 +26,9 @@ local BACKGROUND_STEPS = {0.50, 1.00}
 -- does not use one up. They apply only while a foreground job is in flight; the pace afterwards stays
 -- INTERACTIVE_STEPS.
 local FOREGROUND_EARLY = {0.03, 0.06}
+-- Interactive API responses can be ready within one frame. Move the first look forward
+-- without adding a poll or changing the cadence for chapter, cover and download work.
+local INTERACTIVE_EARLY = {0.006, 0.06}
 local DEFAULT_MAX_IN_FLIGHT = 32
 local bus_instance_seq = 0
 
@@ -226,7 +229,7 @@ function Bus:_needsPoll()
         or (self._writer ~= nil and self._writer:hasPending())
 end
 
-function Bus:_schedulePoll(reset_backoff)
+function Bus:_schedulePoll(reset_backoff, interactive_submit)
     if self._suspended or self._shutting_down then
         self:_stopTimer()
         return
@@ -239,7 +242,7 @@ function Bus:_schedulePoll(reset_backoff)
     if reset_backoff then
         self._poll_step = 1
         self._early_at = {}
-        for i, t in ipairs(FOREGROUND_EARLY) do self._early_at[i] = now + t end
+        for i, t in ipairs(interactive_submit and INTERACTIVE_EARLY or FOREGROUND_EARLY) do self._early_at[i] = now + t end
     end
     local interactive = self:_hasInteractiveInFlight()
     local steps = interactive and INTERACTIVE_STEPS or BACKGROUND_STEPS
@@ -664,7 +667,7 @@ function Bus:_sendReq(job_id, job)
     job.epoch, job.sent = self._epoch, self._reqs_sent
     self._jobs[job_id] = job
     self._in_flight = self._in_flight + 1
-    self:_schedulePoll(job.lane == "interactive" or job.foreground)
+    self:_schedulePoll(job.lane == "interactive" or job.foreground, job.lane == "interactive")
     return true
 end
 
