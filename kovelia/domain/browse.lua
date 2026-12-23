@@ -15,11 +15,9 @@ local zh = {
     ["恋愛"]="恋爱", ["スローライフ"]="慢生活", ["ダンジョン攻略"]="迷宫攻略", ["ライトノベル"]="轻小说",
 }
 
-local function trim(text) return text:gsub("[%c]+", " "):match("^%s*(.-)%s*$") end
+local trim = Meta.trimTitle
 function Browse.title(book)
-    local original = trim(book.title_zh or "")
-    if original == "" then original = trim(book.title_jp or "") end
-    if original == "" then original = book.title or "未命名作品" end
+    local original = trim(Meta.workTitle(book))
     local text = original
     while text:find("^【") do
         local rest = text:match("^【.-】%s*(.*)$")
@@ -32,7 +30,8 @@ function Browse.title(book)
         if not main then break end
         text = trim(main)
     end
-    text = trim(text):gsub("　", " "):gsub("〜", "～"):gsub("~", "～"):gsub("%s*～%s*", "～"):gsub("～$", "")
+    text = trim(text):gsub("〜", "～"):gsub("~", "～"):gsub("%s*～%s*", "～"):gsub("～$", "")
+    text = trim(text)
     return text ~= "" and text or original
 end
 

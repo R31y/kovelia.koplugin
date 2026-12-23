@@ -52,9 +52,13 @@ Meta.translators = {sakura = "Sakura", gpt = "GPT", youdao = "有道", baidu = "
 Meta.modes = {{"zh", "中文"}, {"zh_ja", "中文 + 日文对照"}, {"ja_zh", "日文 + 中文对照"}, {"ja", "日文原文"}}
 
 -- Neither access path reads host overrides or strips subtitles like the rasterized title page.
+function Meta.trimTitle(value)
+    return (value or ""):gsub("　", " "):gsub(" ", " "):gsub("[%c]+", " "):match("^%s*(.-)%s*$")
+end
+
 function Meta.realTitle(value)
     if type(value) ~= "string" then return end
-    local trimmed = value:gsub("　", " "):gsub(" ", " "):match("^%s*(.-)%s*$")
+    local trimmed = Meta.trimTitle(value)
     if trimmed ~= "" and trimmed ~= "未命名作品" then return value end
 end
 
