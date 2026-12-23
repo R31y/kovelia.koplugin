@@ -1,6 +1,5 @@
--- Cover grid page. Rendering never performs a network request.
+-- Paginated text and cover cards. Rendering never performs a network request.
 local CenterContainer = require("ui/widget/container/centercontainer")
-local TopContainer = require("ui/widget/container/topcontainer")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
@@ -10,9 +9,7 @@ local Button = require("ui/widget/button")
 local K = require("kovelia.core.ui.kit")
 local T = require("kovelia.core.ui.tokens")
 local Shell = require("kovelia.core.ui.shell")
-local Screen = require("device").screen
-
-local TitlePage = require("kovelia.core.ui.title_page")
+local Cell = require("kovelia.core.ui.book_cell")
 
 local function book_id(book)
     if not book then return nil end
@@ -20,35 +17,31 @@ local function book_id(book)
     return book.key or ((book.provider_id or book.kind or "") .. "\0" .. book.novel_id)
 end
 
-local title = K.bookTitle
-local function ratio(book)
-    return book.ratio or (book.ordinal and book.total and book.total > 0 and book.ordinal / book.total) or 0
-end
-local function meta_line(book)
-    if book.meta then return book.meta end
-    if book.site_only then return "网站记录" end
-    if book.volume_index and book.volumes_count then
-        return string.format("文库 · 第 %d / %d 卷", book.volume_index, book.volumes_count)
+local CARD_COLUMNS = 2
+local Grid = Shell:extend{__kovelia_grid=true, name="kovelia_grid", page_size=10}
+-- The lead consumes a full row of slots, but is never duplicated in the ordered list.
+function Grid:_setBooks(books, lead)
+    self.lead, self.offset = lead, lead and CARD_COLUMNS or 0
+    if not lead then self.books = books; return end
+    self.books = {}
+    local id = book_id(lead.book)
+    for _, book in ipairs(books) do
+        if book_id(book) ~= id then self.books[#self.books+1] = book end
     end
-    local parts = {}
-    if book.ordinal then parts[#parts+1] = "读到 " .. book.ordinal end
-    if book.new_k and book.new_k > 0 then parts[#parts+1] = "新 " .. book.new_k end
-    if book.ratio or book.ordinal and book.total and book.total > 0 then
-        parts[#parts+1] = math.floor(ratio(book) * 100) .. "%"
-    end
-    return #parts > 0 and table.concat(parts, " · ") or book.subtitle or book.title_jp or ""
 end
-
-local Grid = Shell:extend{__kovelia_grid=true, name="kovelia_grid", page_size=12}
 function Grid:init()
-    self.books = self.books or {}
+    self:_setBooks(self.books or {}, self.lead)
     Shell.init(self)
+end
+function Grid:_range(page)
+    return math.max(1, (page-1)*self.page_size+1-self.offset), math.min(#self.books, page*self.page_size-self.offset)
 end
 -- Page of a book id under the current page size, or nil.
 function Grid:_pageOf(id)
     if not id then return nil end
+    if self.lead and book_id(self.lead.book) == id then return 1 end
     for n, book in ipairs(self.books) do
-        if book_id(book) == id then return math.ceil(n / self.page_size) end
+        if book_id(book) == id then return math.ceil((n+self.offset) / self.page_size) end
     end
 end
 -- After a repack (notice strip, rotation): bring the given book back on screen.
@@ -76,11 +69,12 @@ end
 -- While more website pages exist, only full screens are shown; the remainder waits
 -- for the next page so no screen is ever half empty.
 function Grid:pageCount()
-    local full = math.max(1, math.ceil(#self.books / self.page_size))
-    if self.on_next and #self.books >= self.page_size then
+    local count = #self.books + self.offset
+    local full = math.max(1, math.ceil(count / self.page_size))
+    if self.on_next and count >= self.page_size then
         -- A refresh anchored on the trailing partial screen keeps it until more books arrive.
         if self._keep_partial or self._show_partial then return full end
-        return math.floor(#self.books / self.page_size)
+        return math.floor(count / self.page_size)
     end
     return full
 end
@@ -108,7 +102,8 @@ function Grid:onNextPage()
 end
 function Grid:visibleBooks()
     local result = {}
-    for n = (self.page - 1) * self.page_size + 1, math.min(self.page * self.page_size, #self.books) do
+    local first, last = self:_range(self.page)
+    for n = first, last do
         result[#result+1] = self.books[n]
     end
     return result
@@ -129,60 +124,47 @@ function Grid:_empty(width, height)
     end
     return CenterContainer:new{dimen=Geom:new{w=width, h=height}, group}
 end
--- Keep the page size stable when the first page has a resume card. A list may explicitly
--- request three rows for the catalog, subject to the same minimum cell height.
 function Grid:_grid(height)
-    local w, h, dpi = Screen:getWidth(), Screen:getHeight(), Screen:getDPI()
-    if not dpi or dpi <= 0 then dpi = 160 end
-    local cols = T.gridColumns(w, h, dpi, self.density)
-    local target = self.grid_rows or (math.min(w, h) / dpi >= 5.5 and 3 or 2)
-    if self.density == "compact" then target = target + 1 end
-    local available = height - (self.lead and K.px(96) or 0) - K.px(8)
-    local rows = math.max(1, math.min(target, math.floor(available / K.px(135))))
-    self.cols, self.rows, self.page_size = cols, rows, cols * rows
-    return cols, rows
+    local extra = self.density == "compact" and 1 or self.density == "comfortable" and -1 or 0
+    local rows = 5 + extra
+    self.cols, self.title_lines = CARD_COLUMNS, 3-extra
+    if self.cover_grid then self.cols, rows = 4+extra, 2 end
+    self.top_gap = K.px(self.cover_grid and 16 or 10)
+    self.row_gap = K.px(self.cover_grid and 12 or 8)
+    local available = height-self.top_gap-K.px(1)
+    local minimum = K.px(self.cover_grid and 130 or 44+self.title_lines*17)
+    while rows > 1 and available < rows*minimum+(rows-1)*self.row_gap do rows = rows-1 end
+    self.page_size = self.cols*rows
+    self.cell_height = math.floor((available-(rows-1)*self.row_gap)/rows)
+    if not self.cover_grid and not self.edit_title and extra == 0 then self.cell_height = math.min(K.px(108), self.cell_height) end
 end
 
-function Grid:_cover(book, w, h, compact)
-    local slot = K.cover{book=book, covers=self.covers, width=w, height=h, source_style=book.source_style, compact=compact}
+function Grid:_cover(book, w, h)
+    local slot = K.cover{book=book, covers=self.covers, width=w, height=h, list=true}
     self.cover_widgets[#self.cover_widgets+1] = {book=book, id=book_id(book), widget=slot}
     return slot
 end
 
 function Grid:_lead(width)
-    local lead = self.lead
-    local book = lead.book or lead
-    local margin, gap = K.px(T.MARGIN), K.px(12)
-    local cover_w, button_w = K.px(54), K.px(96)
-    local text_w = width - 2 * margin - 2 * gap - cover_w - button_w
+    local lead, book = self.lead, self.lead.book
     local function resume()
         if self.closed then return end
         if lead.conflict then return lead.on_conflict(book, lead.conflict) end
         return lead.callback(book)
     end
-    local subtitle = lead.subtitle or string.format("第 %s / %s 话 · %s", book.ordinal or "—", book.total or "—", lead.language or "")
-    local texts = VerticalGroup:new{align="left",
-        K.text(title(book), {size=T.FONT.book_title, bold=true, width=text_w}),
-        K.text(subtitle, {size=T.FONT.meta, color=K.MUTED, width=text_w})}
-    if lead.conflict then
-        texts[#texts+1] = K.text(lead.conflict_text or "网站与本机进度不同，请选择", {size=T.FONT.meta, bold=true, width=text_w})
-    end
-    texts[#texts+1] = K.vspace(K.px(4))
-    texts[#texts+1] = K.progressBar(text_w, ratio(book))
-    local go = K.primaryButton{text="继续", width=button_w, show_parent=self, callback=resume}
-    local content = HorizontalGroup:new{align="center", self:_cover(book, cover_w, math.floor(cover_w * TitlePage.RATIO), true),
-        K.hspace(gap), texts, K.hspace(gap), go}
-    local tap = K.tap(content, resume)
+    local function menu() if not self.closed and self.on_hold then self.on_hold(book) end end
+    local go = K.primaryButton{text="继续阅读", width=K.px(112), height=K.px(53), size=17, radius=0,
+        show_parent=self, callback=resume, hold_callback=menu}
+    local h = math.min(self.cell_height, K.px(lead.conflict and 108 or 98))
+    local tap = K.tap(Cell.build(self, book, width, h, go), resume, menu, {invert_child=true})
     self.lead_widget, self.lead_button = tap, go
     self.layout[#self.layout+1] = {go}
-    return FrameContainer:new{padding=0, padding_left=margin, padding_top=K.px(8), padding_bottom=K.px(8),
-        margin=0, bordersize=0, tap}
+    return tap
 end
 function Grid:renderBody(width, height)
-    self.cells = {}
-    self.cover_widgets = {}
+    self.cells, self.cover_widgets = {}, {}
     self.lead_widget, self.lead_button = nil, nil
-    local cols, rows = self:_grid(height)
+    self:_grid(height)
     -- Reopened lists (local shelf refresh) start on the page of the book that was shown first.
     if self.anchor then
         local page = self:_pageOf(self.anchor)
@@ -195,74 +177,42 @@ function Grid:renderBody(width, height)
     end
     self.page = math.max(1, math.min(self.page, self:pageCount()))
     local visible = self:visibleBooks()
-    local lead = self.lead and self.page == 1 and self:_lead(width) or nil
+    local lead = self.lead and self.page == 1
+    self.rows = self.page_size/self.cols - (lead and 1 or 0)
     if #visible == 0 and not lead then return self:_empty(width, height) end
-    local grid_h = height - (lead and lead:getSize().h or 0)
-    local margin = K.px(14)
-    local border = K.FOCUS_BORDER()
-    local cell_w = math.floor((width - 2 * margin) / cols)
-    local cell_h = math.floor((grid_h - K.px(8)) / rows)
-    local inner_w = cell_w - 2 * border
-    local inner_h = cell_h - 2 * border
-    local text_w = cell_w - K.px(8) - 2 * border
-    local title_sample, meta_sample = K.text("书", {size=T.FONT.book_title}), K.text("章", {size=T.FONT.meta})
-    local progress_h = self.hide_progress and 0 or K.px(4)
-    local caption_h = title_sample:getSize().h + meta_sample:getSize().h + progress_h + 2 * K.px(5)
-    title_sample:free(); meta_sample:free()
-    local cover_w = math.max(1, math.min(text_w, math.floor((inner_h - caption_h) / TitlePage.RATIO)))
-    local cover_h = math.floor(cover_w * TitlePage.RATIO)
+    local margin, gap = K.px(19), K.px(self.cover_grid and 19 or 11)
+    local inner = width-2*margin
+    local cell_w = math.floor((inner-(self.cols-1)*gap)/self.cols)
     local grid = VerticalGroup:new{align="left"}
-    if lead then grid[#grid+1] = lead end
-    for row = 1, rows do
-        local line, focus = HorizontalGroup:new{align="top"}, {}
-        for col = 1, cols do
-            local book = visible[(row - 1) * cols + col]
-            if book then
-                local cover = self:_cover(book, cover_w, cover_h)
-                local content = VerticalGroup:new{align="center", K.vspace(K.px(5)), cover, K.vspace(K.px(5)),
-                    K.text(title(book), {width=text_w, size=T.FONT.book_title, bold=true}),
-                    K.text(meta_line(book), {width=text_w, size=T.FONT.meta, color=K.MUTED})}
-                if not self.hide_progress then content[#content+1] = K.progressBar(text_w, ratio(book)) end
-                -- Top-align and center horizontally inside each cell so covers on the same row
-                -- share a horizontal baseline without clipping captions past cell_h.
-                local cell = K.tap(TopContainer:new{dimen=Geom:new{w=inner_w, h=inner_h}, align="top", content},
-                    function() if not self.closed and self.on_select then self.on_select(book) end end,
-                    function() if not self.closed then (self.on_hold or self.on_select or function() end)(book) end end,
-                    {focus_border=true})
-                cell.book = book
-                line[#line+1] = cell; focus[#focus+1] = cell; self.cells[#self.cells+1] = cell
-            else line[#line+1] = K.hspace(cell_w) end
+    if lead then grid[1] = self:_lead(inner) end
+    for i, book in ipairs(visible) do
+        if (i-1)%self.cols == 0 then
+            if #grid > 0 then grid[#grid+1] = K.vspace(self.row_gap) end
+            grid[#grid+1] = HorizontalGroup:new{align="top"}
+            self.layout[#self.layout+1] = {}
         end
-        if #focus > 0 then
-            local wrapped = FrameContainer:new{padding=0, padding_left=margin, margin=0, bordersize=0, line}
-            grid[#grid+1] = wrapped; self.layout[#self.layout+1] = focus
-        end
+        local line, focus = grid[#grid], self.layout[#self.layout]
+        local content = Cell.build(self, book, cell_w, self.cell_height)
+        local cell = K.tap(content,
+            function() if not self.closed and self.on_select then self.on_select(book) end end,
+            function() if not self.closed then (self.on_hold or self.on_select or function() end)(book) end end,
+            {invert_child=true})
+        cell.book = book
+        if #line > 0 then line[#line+1] = K.hspace(gap) end
+        line[#line+1] = cell; focus[#focus+1] = cell; self.cells[i] = cell
     end
-    -- Top-left aligned; a short last page leaves the bottom-right empty.
-    return FrameContainer:new{padding=0, padding_top=K.px(4), margin=0, bordersize=0, grid}
-end
--- What the current page shows: a list update that leaves it unchanged (a prefetched website page
--- appended after it) repaints only the pager.
-function Grid:_pageSignature()
-    local parts = {self.page, self.lead and self.page == 1 and self.lead.title or ""}
-    for _, book in ipairs(self:visibleBooks()) do
-        parts[#parts+1] = table.concat({tostring(book_id(book)), title(book), meta_line(book),
-            ratio(book), book.cover or "", book.total or "", book.type or ""}, "\1")
-    end
-    return table.concat(parts, "\2")
+    return FrameContainer:new{padding=0, padding_left=margin, padding_top=self.top_gap, margin=0, bordersize=0, grid}
 end
 -- Replace the list. The first visible book stays on screen (refresh, rotation) unless a
 -- requested next page is being appended; with reset_missing, a list without it starts at page 1.
-function Grid:updateBooks(books, anchor, reset_missing, changed)
+function Grid:updateBooks(books, anchor, reset_missing, changed, lead)
     if self.closed then return false end
-    local before = self._viewport and self:_pageSignature()
+    local old_page, old_lead = self.page, self.lead
     local shown = self:visibleBooks()
     local first = anchor or book_id(shown[1])
-    self.books = books or {}
+    local was_partial = #shown + (self.page == 1 and self.offset or 0) < self.page_size
+    self:_setBooks(books or {}, lead)
     if self.defer_layout and not self._viewport then return true end
-    -- Whether the screen being left was short (a refresh-anchored trailing screen): measured on
-    -- the screen itself, so a repack since then cannot make a stale answer.
-    local was_partial = #shown > 0 and #shown < self.page_size
     self._keep_partial, self._show_partial = nil, nil
     if self.advance_pending and not was_partial then
         self.advance_pending = nil
@@ -279,7 +229,7 @@ function Grid:updateBooks(books, anchor, reset_missing, changed)
     self.page = math.max(1, math.min(self.page, self:pageCount()))
     -- Mounted cards keep closures over their book tables: the pager-only path needs the very same
     -- records on screen (an append), not merely equal-looking ones (a refresh).
-    local same = not changed and before ~= nil and before == self:_pageSignature()
+    local same = not changed and self._viewport and old_page == self.page and old_lead == self.lead
     if same then
         local now = self:visibleBooks()
         same = #now == #shown
@@ -312,10 +262,10 @@ function Grid:queueCovers()
                 tiers[id] = tier
             end
         end
-        if self.lead and page == 1 then add(self.lead.book or self.lead, 1) end
-        for i = (page - 1) * self.page_size + 1, math.min((page + 1) * self.page_size, #books) do
-            add(books[i], i <= page * self.page_size and 1 or 2)
-        end
+        if self.lead and page == 1 then add(self.lead.book, 1) end
+        local first, last = self:_range(page)
+        local _, next_last = self:_range(page+1)
+        for i = first, next_last do add(books[i], i <= last and 1 or 2) end
         -- A previous page's prefetch can finish between mounting the slots and this delayed call.
         self:refreshCovers(tiers)
         if self.schedule_covers then return self.schedule_covers(self, images, tiers) end

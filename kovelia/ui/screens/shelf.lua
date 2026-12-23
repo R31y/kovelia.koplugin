@@ -1,13 +1,14 @@
+local Browse = require("kovelia.domain.browse")
 local Identity = require("kovelia.domain.identity")
 local Language = require("kovelia.domain.language")
 local Meta = require("kovelia.domain.novelia_meta")
 local Shelf = {}
 
 local tabs = {{"reading", "在读"}, {"follow", "追更"}, {"favorites", "收藏"}, {"downloaded", "已下载"}}
-local function selector(screens, key, title, choices, current, change, right)
+local function selector(screens, key, title, choices, current, change)
     local label = title
     for _, option in ipairs(choices) do if option.value == current then label = option.text end end
-    return {key = key, text = label, right = right, non_default = choices[1].value ~= current,
+    return {key = key, text = label, non_default = choices[1].value ~= current,
         callback = function() screens:choose(title, choices, current, change) end}
 end
 
@@ -34,11 +35,11 @@ local function downloads(app, done)
         if not seen[key] and (pub.archived or pub.pinned) then
             seen[key] = true
             local counts, ref = summary.by_book[key], Identity.fromKey(key)
-            local parts = {}
-            if counts.archived_count > 0 then parts[#parts+1] = "受保护归档 " .. counts.archived_count end
-            if counts.pinned_count > 0 then parts[#parts+1] = "已下载 " .. Downloads.size(counts.downloaded_bytes) end
+            local storage = counts.archived_count > 0 and ("受保护归档 " .. counts.archived_count)
+                or Downloads.size(counts.downloaded_bytes)
             books[#books+1] = {kind = ref.kind, ref = ref, provider_id = ref.provider_id, novel_id = ref.novel_id,
-                title = pub.work_title, meta = table.concat(parts, " · "), downloaded = true, pinned = counts.pinned_count > 0}
+                title = pub.work_title, storage = storage, archived_count = counts.archived_count > 0 and counts.archived_count or nil,
+                downloaded = true, pinned = counts.pinned_count > 0}
         end
     end
     local projected, pe = app.history:projectProgress(books)
@@ -49,41 +50,20 @@ local function downloads(app, done)
             local d = cached and cached.detail or {}
             book.title_zh, book.title_jp, book.cover, book.type = d.title_zh, d.title_jp, d.cover, d.type
             book.total = cached and cached.toc and #cached.toc.chapters
-            book.meta = book.meta .. " · 未读"
+            book.volumes_count = cached and cached.volumes_count
         end
         if not book.title_zh and not book.title_jp then book.title_zh = book.title end
     end
     done(books)
 end
 
-local function progress_line(book, seen, status)
-    local ref, target = book.ref, book.target
-    local parts, subtitle = {}, nil
-    if status then
-        if status.has_protected_archive then parts[#parts+1] = "受保护归档"
-        elseif status.downloaded then parts[#parts+1] = "已下载" end
+local function mark_updates(app, books)
+    local seen = app:account():listSeen() or {}
+    for _, book in ipairs(books) do
+        if not book.title_zh and not book.title_jp then book.title_zh = book.title end
+        local previous = seen[book.ref.key]
+        book.new_k = previous and book.total and book.total > previous and book.total-previous or nil
     end
-    if book.site_only then parts[#parts+1] = "网站记录"
-    elseif book.kind == "wenku" then
-        subtitle = book.volume_index and string.format("文库 · 第 %d / %d 卷", book.volume_index, book.volumes_count)
-            or ("文库 · " .. (target or "卷次未知"))
-        parts[#parts+1] = subtitle
-    else
-        local n, total = book.ordinal, book.total
-        subtitle = string.format("第 %s / %s 话", n or "—", total or "—")
-        parts[#parts+1] = "读到 " .. (n or target or "—")
-        if seen[ref.key] and total and total > seen[ref.key] then
-            book.new_k = total - seen[ref.key]
-            parts[#parts+1] = "新 " .. book.new_k
-        end
-        if book.ratio then
-            parts[#parts+1] = math.floor(book.ratio * 100) .. "%"
-        end
-    end
-    if not book.title_zh and not book.title_jp then book.title_zh = book.title end
-    book.meta = table.concat(parts, " · ")
-    if not target then return end
-    return subtitle
 end
 
 local function reading(screens, view, mode)
@@ -96,18 +76,16 @@ local function reading(screens, view, mode)
                 return left > right
             end)
         end
-        local seen = app:account():listSeen() or {}
-        local badges = app:account():shelfStatus() or {}
-        view.lead = nil
+        mark_updates(app, books)
         for _, book in ipairs(books) do
-            local subtitle = progress_line(book, seen, badges[book.ref.key])
-            if not view.lead and subtitle and (not app:isOffline() or book.resume_covered) then
+            if book.target and (not app:isOffline() or book.resume_covered) then
+                local subtitle = Browse.shelf(book, "reading").left
                 local profile = book.resume_profile_key and Language.fromKey(book.kind, book.resume_profile_key)
                 local language = (profile or app:languageSettings()).mode
                 for _, pair in ipairs(Meta.modes) do if pair[1] == language then language = pair[2] end end
                 local conflict = book.kind == "web" and not app:isOffline() and app.sync:conflict(book.ref)
                 local function resume() screens:resumeBook(book) end
-                view.lead = {book = book, subtitle = subtitle .. " · " .. language, callback = resume,
+                return {book = book, subtitle = subtitle .. "    " .. language, callback = resume,
                     conflict = conflict, on_conflict = resume, conflict_text = conflict and screens:conflictText(book.ref, conflict)}
             end
         end
@@ -142,14 +120,14 @@ function Shelf.open(screens, tab)
     local kind, mode = state.kind or "web", signed and (state.mode or "merged") or "local"
     local folder, sort = state[kind] or "all", state.sort or "update"
     if tab == "reading" then
-        local choices = {{text = "合并", value = "merged"}, {text = "本机", value = "local"}, {text = "网站", value = "site"}}
-        filters = {signed and selector(screens, "mode", "阅读记录", choices, mode, change("mode"), true)
-            or {key = "mode", text = "本机", action = true, right = true}}
+        local choices = {{text = "本机和网站", value = "merged"}, {text = "本机", value = "local"}, {text = "网站", value = "site"}}
+        filters = {signed and selector(screens, "mode", "阅读记录", choices, mode, change("mode"))
+            or {key = "mode", text = "本机", action = true}}
     elseif tab == "favorites" and signed then
         filters = {
-            selector(screens, "kind", "收藏类型", {{text = "网络", value = "web"}, {text = "文库", value = "wenku"}}, kind, change("kind")),
-            {key = "folder", text = folder == "all" and "全部" or app.catalog:folderName(kind, folder) or "收藏夹",
-                right = true, non_default = folder ~= "all", callback = function()
+            selector(screens, "kind", "收藏类型", {{text = "网络小说", value = "web"}, {text = "文库", value = "wenku"}}, kind, change("kind")),
+            {key = "folder", text = folder == "all" and "全部收藏夹" or app.catalog:folderName(kind, folder) or "收藏夹",
+                max_width = 260, non_default = folder ~= "all", callback = function()
                     app.catalog:folders(function(folders, e)
                         if view.closed then return end
                         if not folders then return screens:error(e) end
@@ -159,7 +137,7 @@ function Shelf.open(screens, tab)
                     end, {max_age = app.catalog.MAX_AGE.folders, cache_only = app:isOffline()})
                 end},
             selector(screens, "sort", "排序", {{text = "更新时间", value = "update"}, {text = "收藏时间", value = "create"}},
-                sort, change("sort"), true),
+                sort, change("sort")),
         }
     elseif tab == "downloaded" then
         filters = {{key = "manage", text = "管理", action = true, right = true, callback = function() screens:openDownloads() end}}
@@ -174,12 +152,12 @@ function Shelf.open(screens, tab)
         screens:bookMenu(book, remove)
     end
     local login = tab == "favorites" and not signed
-    view = screens:bookView(tab == "follow" and "rows" or "grid", {title = "书架", tab = tab, nav = screens:nav("shelf"),
+    view = screens:bookView{title = "书架", card = Browse.shelf, tab = tab, nav = screens:nav("shelf"),
         defer_layout = tab == "reading", actions = screens:rootActions(function() if view.reload then view.reload() else screens:openShelf(tab) end end),
-        chip_rows = {chips}, filters = filters, on_hold = hold, notice = screens:offlineNotice(),
+        segments = chips, filters = filters, on_hold = hold, notice = screens:offlineNotice(),
         search_kind = tab == "favorites" and kind or "web", empty_title = login and "登录 Novelia 后查看收藏" or "正在加载…",
         empty_action = login and {text = "登录", callback = function() screens:loginDialog() end} or nil,
-        empty_text = login and "" or "正在加载…"})
+        empty_text = login and "" or "正在加载…"}
     if tab == "reading" then
         -- A synchronous local or cached answer can populate the very first layout.
         reading(screens, view, mode)
@@ -199,7 +177,14 @@ function Shelf.open(screens, tab)
                 if not items then return done(nil, e) end
                 done(result, nil, meta)
             end, opts)
-        end, {empty = "暂无收藏", include = function(book)
+        end, {empty = "暂无收藏", prepare = function(books, first)
+            if kind == "web" then return mark_updates(app, books) end
+            for i = first, #books do
+                local book = books[i]
+                local cached = app.catalog:cachedDetail(book.ref)
+                book.volumes_count = cached and cached.volumes_count
+            end
+        end, include = function(book)
             local pending = app.sync:pendingFavorite(book.ref)
             return not pending or pending.folder_id and (folder == "all" or pending.folder_id == folder)
         end})

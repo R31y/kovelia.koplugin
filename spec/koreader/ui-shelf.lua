@@ -46,7 +46,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(view.filters[3].text == "收藏时间")
     h.choose(view, "kind", "文库")
     view = h.page("书架")
-    assert(view.books[1].novel_id == nid and view.filters[2].text == "全部")
+    assert(view.books[1].novel_id == nid and view.filters[2].text == "全部收藏夹")
     print("PASS shelf: empty landing, guest login, separate web and wenku folders and sorts")
 
     local store = app:account()
@@ -57,20 +57,23 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(app.history:markSeen(require("kovelia.domain.identity").book("web", "syosetu", "n200").key, 1))
     h.tap(view.chip_buttons.follow)
     view = h.page("书架")
-    assert(#view.rows == 2 and view.rows[1].book.new_k == 1 and view.rows[2].book.new_k == 3)
-    assert(view.rows[1].book.updated_at > view.rows[2].book.updated_at)
+    assert(#view.cells == 2 and view.cells[1].book.new_k == 1 and view.cells[2].book.new_k == 3)
+    assert(view.cells[1].child.left.text == "未读" and view.cells[1].child.badge.text == "新 1" and view.cells[2].child.left.text == "读到第 2 话")
+    assert(view.cells[2].child.badge.text == "新 3" and not view.cells[2].child.progress and not view.filters)
+    assert(view.cells[1].book.updated_at > view.cells[2].book.updated_at)
     h.tap(view.chip_buttons.reading)
     view = h.page("书架")
-    assert(#view.books == 2 and view.filters[1].text == "合并" and view.books[2].meta == "网站记录")
-    assert(view.books[1].meta == "读到 2 · 新 3 · 25%" and view.lead_button.text == "继续")
+    assert(#view.books == 1 and view.filters[1].text == "本机和网站" and view.cells[1].child.left.text == "网站记录")
+    assert(view.lead.book.new_k == 3 and view.lead.book.ratio == 0.25 and view.lead_button.text == "继续阅读")
+    assert(view.rows == 4 and not view.cells[1].child.progress and view.lead_widget.child.progress)
     assert(view.lead_button.dimen.h >= K.px(52) and view.lead_button.label_widget.fgcolor == K.WHITE)
     h.choose(view, "mode", "网站")
     view = h.page("书架")
     assert(#view.books == 1 and view.books[1].site_only and not view.lead)
     h.choose(view, "mode", "本机")
     view = h.page("书架")
-    assert(#view.books == 1 and view.books[1].ordinal == 2)
-    h.tap(view.cells[1], "hold"); h.pick("下载")
+    assert(#view.books == 0 and #view.cells == 0 and view.lead.book.ordinal == 2)
+    h.tap(view.lead_widget, "hold"); h.pick("下载")
     h.page("下载范围"):close(); h.manager:forceRePaint()
     h.tap(view.lead_button)
     ready()
@@ -102,8 +105,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         if req.path == "/api/user/read-history" then requests = requests + 1 end
         assert(not req.path:match("^/api/novel/"), "unexpected detail request")
     end
-    assert(requests == 2 and view.rows[1].book.novel_id == "531" and view.rows[2].book.novel_id == "501")
-    assert(view.rows[1].book.new_k == 2 and view.rows[2].book.new_k == 2)
+    assert(requests == 2 and view.cells[1].book.novel_id == "531" and view.cells[2].book.novel_id == "501")
+    assert(view.cells[1].book.new_k == 2 and view.cells[2].book.new_k == 2)
     h.tap(view.chip_buttons.reading)
     view = h.page("书架")
     print("PASS follow: two history pages include unfavorited works without detail requests")
@@ -120,11 +123,11 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         assert(store:invalidateCache{kinds = {"favorites", "history"}})
         h.ctl{op = "clear_log"}
         local no_io = h.measureShelf()
-        for _, mode in ipairs({"网站", "合并"}) do
+        for _, mode in ipairs({"网站", "本机和网站"}) do
             h.choose(view, "mode", mode); view = h.page("书架")
             assert(h.shelfRatio(view, ref) == 10/12, "old catalog replaced newer history total")
             local item = view.lead.book
-            assert(item.ref.key == ref.key and item.total == 12 and item.new_k == 2 and item.meta:find("新 2 · 83%%"))
+            assert(item.ref.key == ref.key and item.total == 12 and item.new_k == 2 and math.floor(item.ratio*100) == 83)
         end
         h.choose(view, "mode", "本机"); view = h.page("书架")
         for _, req in ipairs(h.log()) do assert(not req.path:match("^/api/novel/"), "unexpected detail request") end
@@ -153,7 +156,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(require("docsettings"):findSidecarFile(first.path) and h.plugin.isProtected(first.path))
     h.tap(view.chip_buttons.downloaded)
     view = h.page("书架")
-    assert(#view.books == 1 and K.bookTitle(view.books[1]) == "测试文库" and view.books[1].meta:find("已下载", 1, true))
+    assert(#view.books == 1 and K.bookTitle(view.books[1]) == "测试文库" and view.cells[1].child.right.text == view.books[1].storage and view.cells[1].child.progress)
     h.tap(view.cells[1], "hold")
     h.pick("移出")
     local confirmation = h.top()
@@ -164,7 +167,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     view = h.page("书架")
     assert(store:getPublication(first.pub_id).archived and app.library:exists(first.path))
     assert(not store:getPublication(second.pub_id) and not app.library:exists(second.path))
-    assert(store:getProgress(wenku.ref.key) and view.books[1].meta:find("受保护归档", 1, true))
+    assert(store:getProgress(wenku.ref.key) and view.cells[1].child.right.text == "受保护归档 1")
     print("PASS shelf: aggregated volumes, real bookmark sidecar protected, ordinary revision removed, progress retained")
 
     local range = assert(app.download:enqueue(book, {kind = "range", chapter_ids = {"1", "2", "3"}}))
@@ -178,7 +181,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(h.shelfRatio(view, book.ref) == web_ratio and h.shelfRatio(view, wenku.ref) == volume_ratio, "download progress")
     view = screens:openShelf("favorites"); h.page("书架")
     assert(h.shelfRatio(view, wenku.ref) == volume_ratio, "wenku favorite progress")
-    h.choose(view, "kind", "网络")
+    h.choose(view, "kind", "网络小说")
     view = h.page("书架")
     h.ctl{op = "clear_log"}
     h.choose(view, "folder", "全部")
@@ -197,7 +200,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.chip_buttons.favorites)
     view = h.page("书架")
     assert(view.books[1].novel_id == nid)
-    h.choose(view, "kind", "网络")
+    h.choose(view, "kind", "网络小说")
     view = h.page("书架")
     h.tap(view.cells[1], "hold")
     h.pick("移出")
@@ -215,7 +218,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.call(function(cb) app.session:login("bob", "pw-b", cb) end)
     assert(search.closed and view.closed and not h.find(function(w) return w == login or w._input_widget end))
     view = h.page("书架")
-    assert(#view.books == 0 and view.filters[1].text == "网络" and view.filters[2].text == "全部")
+    assert(#view.books == 0 and view.filters[1].text == "网络小说" and view.filters[2].text == "全部收藏夹")
     app.session:logout()
     assert(view.closed)
     view = h.page("书架")
@@ -223,7 +226,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.ctl{op = "clear_log"}
     h.tap(view.chip_buttons.follow)
     view = h.page("书架")
-    assert(#h.log() == 0 and #view.rows == 0, "guest follow requested site history")
+    assert(#h.log() == 0 and #view.cells == 0, "guest follow requested site history")
     h.plugin:onNetworkDisconnected()
     h.tap(view.nav_buttons[2])
     view = h.page("发现")
@@ -484,6 +487,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         local function checkShelf(tab)
             local shelf = screens:openShelf(tab)
             h.wait(function() return h.top() == shelf and not shelf.loading end, "title on shelf")
+            if shelf.lead and shelf.lead.book.ref.key == ref.key then return assert(K.bookTitle(shelf.lead.book) == title) end
             for _, item in ipairs(shelf.books) do
                 if item.ref.key == ref.key then return assert(K.bookTitle(item) == title, "wrong work title: " .. K.bookTitle(item)) end
             end

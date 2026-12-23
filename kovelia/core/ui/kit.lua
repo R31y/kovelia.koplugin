@@ -50,15 +50,11 @@ end
 function K.vspace(h) return VerticalSpan:new{width=math.max(0, h)} end
 function K.hspace(w) return HorizontalSpan:new{width=math.max(0, w)} end
 
--- A tappable region; focus inverts it so keyboard/page-key devices stay usable. Cards that
--- show a cover image use an outline instead (UX_SPEC §1.2: focus never inverts a cover); the
--- outline's width is always reserved, so focusing does not change the layout.
+-- The child can handle focus itself, including an outline that leaves real covers uninverted.
 local Tap = InputContainer:extend{}
 function Tap:init()
-    local border = self.focus_border and K.px(2) or 0
-    -- A child that paints its own inversion needs no extra focus frame.
-    self.frame = self.invert_child and not self.focus_border and self.child
-        or FrameContainer:new{padding=0, margin=0, bordersize=border, color=K.WHITE, self.child}
+    self.frame = self.invert_child and self.child
+        or FrameContainer:new{padding=0, margin=0, bordersize=0, self.child}
     self[1] = self.frame
     local size = self.frame:getSize()
     self.dimen = Geom:new{w=size.w, h=size.h}
@@ -68,19 +64,17 @@ end
 function Tap:onTapItem() if self.callback then self.callback() end; return true end
 function Tap:onHoldItem() (self.hold_callback or self.callback or function() end)(); return true end
 function Tap:onFocus()
-    if self.focus_border then self.frame.color = K.BLACK else self.frame.invert = true end
+    self.frame.invert = true
     return true
 end
 function Tap:onUnfocus()
-    if self.focus_border then self.frame.color = K.WHITE else self.frame.invert = false end
+    self.frame.invert = false
     return true
 end
 K.Tap = Tap
 function K.tap(child, callback, hold, o)
-    return Tap:new{child=child, callback=callback, hold_callback=hold, focus_border=o and o.focus_border,
-        invert_child=o and o.invert_child}
+    return Tap:new{child=child, callback=callback, hold_callback=hold, invert_child=o and o.invert_child}
 end
-K.FOCUS_BORDER = function() return K.px(2) end
 
 -- Pill filter: the active state is inverted, readable without colour.
 function K.chip(label, active, callback, size)
@@ -112,7 +106,7 @@ function K.primaryButton(o)
     Button = Button or require("ui/widget/button")
     local button = Button:new{text=o.text, width=o.width, height=math.max(o.height or 0, K.px(T.HIT_PRIMARY)), radius=o.radius or K.px(6),
         bordersize=K.px(2), margin=0, padding=0, background=K.BLACK, text_font_size=o.size or 18,
-        text_font_bold=true, enabled=o.enabled ~= false, show_parent=o.show_parent, callback=o.callback}
+        text_font_bold=true, enabled=o.enabled ~= false, show_parent=o.show_parent, callback=o.callback, hold_callback=o.hold_callback}
     button.init = function(self) Button.init(self); style_primary(self) end
     button.enable = function(self) Button.enable(self); style_primary(self) end
     button.disable = function(self) Button.disable(self); style_primary(self) end
@@ -120,11 +114,6 @@ function K.primaryButton(o)
     return button
 end
 K.stylePrimary = style_primary
-
-function K.badge(label)
-    return FrameContainer:new{padding_left=K.px(5), padding_right=K.px(5), padding_top=0, padding_bottom=0,
-        margin=0, bordersize=0, background=K.BLACK, K.text(label, {size=T.FONT.min, bold=true, color=K.WHITE})}
-end
 
 function K.progressBar(width, ratio, opts)
     opts = opts or {}
@@ -152,14 +141,15 @@ function K.cover(o)
         return ImageWidget:new{image=bb, image_disposable=true, width=o.width, height=o.height,
             scale_factor=0, is_icon=not real, alpha=false}
     end
-    local bb = image or TitlePage.image(covers, book, o.width, o.height, o)
+    local bb = image or not o.list and TitlePage.image(covers, book, o.width, o.height, o)
+    local initial = bb and widget(bb, image ~= nil) or K.rule(o.width, {h=o.height, color=K.PAPER})
     local slot = FrameContainer:new{width=o.width, height=o.height, padding=0, margin=0, bordersize=0,
-        has_real_cover=image ~= nil, widget(bb, image ~= nil)}
+        has_real_cover=image ~= nil, initial}
     function slot:refreshCover()
         if self.has_real_cover or not key then return false end
         local arrived = covers:image(key)
         if not arrived then return false end
-        self[1]:free()
+        if self[1].free then self[1]:free() end
         self[1], self.has_real_cover = widget(arrived, true), true
         return true
     end

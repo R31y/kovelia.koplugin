@@ -44,28 +44,34 @@ function Search.open(screens, kind)
         show()
     end
     show = function()
-        local old, chips = view, {}
-        for _, scope in ipairs({{"web", "网络小说"}, {"wenku", "文库"}}) do
-            chips[#chips+1] = {key = scope[1], text = scope[2], active = scope[1] == kind, callback = function()
-                if kind ~= scope[1] then kind = scope[1]; show() end
-            end}
+        local old = view
+        local scopes = {{value = "web", text = "网络小说"}, {value = "wenku", text = "文库"}}
+        local function switch(value)
+            if kind ~= value then kind = value; show() end
         end
         local options = {title = query or "搜索", search_kind = kind, back = true, edit_title = edit,
-            chip_rows = {chips}, actions = {{key = "search", icon = "appbar.search", text = "搜索", callback = edit}}}
+            actions = {{key = "search", icon = "appbar.search", text = "搜索", callback = edit}}}
         if not query then
+            local chips = {}
+            for i, scope in ipairs(scopes) do
+                chips[i] = {key = scope.value, text = scope.text, active = scope.value == kind, callback = function() switch(scope.value) end}
+            end
+            options.chip_rows = {chips}
             options.empty_text, options.footer = "暂无搜索历史", {text = "清空历史", secondary = true, callback = clear}
             view = screens:showWindow(Rows:new(options))
             history()
         else
             local filters, params = Discover.filters(screens, kind, saved[kind], true, change_filters)
+            table.insert(filters, 1, {key = "scope", text = kind == "web" and "网络小说" or "文库", emphasis = true,
+                callback = function() screens:choose("搜索范围", scopes, kind, switch) end})
             if old and old.query and old.search_kind == kind then
                 -- Keep the last successful viewport until this query has an answer, including on failure.
                 view.title, view.filters, view.on_next, view.advance_pending = query, filters, nil, nil
                 view:refresh()
             else
-                options.filters, options.grid_rows, options.hide_progress = filters, 3, true
+                options.filters, options.cover_grid = filters, kind == "wenku"
                 options.empty_text, options.empty_title = "正在搜索…", "正在搜索…"
-                view = screens:showWindow(screens:bookView("grid", options))
+                view = screens:showWindow(screens:bookView(options))
             end
             view.query = query
             Discover.results(screens, view, kind, params, query)

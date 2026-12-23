@@ -1,0 +1,188 @@
+-- Flat book cards keep their real text, cover and button children for input and disposal.
+local BB = require("ffi/blitbuffer")
+local Geom = require("ui/geometry")
+local TextWidget = require("ui/widget/textwidget")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local K = require("kovelia.core.ui.kit")
+local T = require("kovelia.core.ui.tokens")
+local px = K.px
+local Cell = WidgetContainer:extend{}
+
+local function text(value, size, bold, color, width)
+    return TextWidget:new{text=value, face=K.face(size), bold=bold, padding=0,
+        fgcolor=color or K.BLACK, max_width=width}
+end
+
+function Cell:place(widget, x, y)
+    widget.cell_x, widget.cell_y = math.floor(x), math.floor(y)
+    self[#self+1] = widget
+end
+
+function Cell:paintTo(bb, x, y)
+    local w, h = self.dimen.w, self.dimen.h
+    if self.border then bb:paintBorder(x, y, w, h, self.border, self.ink, 0) end
+    for _, widget in ipairs(self) do
+        local xx, yy = x + widget.cell_x, y + widget.cell_y
+        if widget == self.badge then
+            bb:paintRect(xx - px(4), yy, widget:getWidth() + 2*px(4), widget:getSize().h, K.BLACK)
+        end
+        widget:paintTo(bb, xx, yy)
+    end
+    if self.cover then
+        local c = self.cover.dimen
+        if self.caption then bb:paintBorder(c.x, c.y, c.w, c.h, px(1), K.BLACK, 0)
+        else bb:paintRect(c.x+c.w, c.y, px(1), c.h, self.ink) end
+    end
+    if self.invert then
+        if self.cover then bb:paintBorder(x, y, w, h, px(3), K.BLACK, 0)
+        else bb:invertRect(x, y, w, h) end
+    end
+end
+
+-- Ask the same shaping engine that paints the line for its exact UTF-8 boundary.
+function Cell:titles(value, x, y, width, size, step, limit)
+    self.lines = {}
+    for i = 1, limit do
+        local line = text(value, size, true, K.BLACK, width)
+        line.truncate_with_ellipsis = i == limit or not line.use_xtext
+        if i < limit and line:isTruncated() then
+            local prefix = line:getFittedText()
+            if not line.use_xtext then line:free(); line = text(prefix, size, true) end
+            value = value:sub(#prefix+1):gsub("^%s+", "")
+        else value = "" end
+        self.lines[i] = line
+        self:place(line, x, math.max(self.border or 0, y + (i-1)*step + (step-line:getSize().h)/2))
+        if value == "" then break end
+    end
+    return y + #self.lines*step
+end
+
+function Cell:bottom(card, x, edge, y, width)
+    local gap = px(5)
+    if card.badge then self.badge = text(card.badge, 12, true, K.WHITE) end
+    local room = width - (self.badge and self.badge:getWidth()+2*px(4)+gap or 0) - (card.right and gap or 0)
+    self.left = text(card.left, 12)
+    if card.right then self.right = text(card.right, 12) end
+    local function fits() return self.left:getWidth() + (self.right and self.right:getWidth() or 0) <= room end
+    if card.short_left then
+        for _, value in ipairs(card.short_left) do
+            if fits() then break end
+            self.left:setText(value)
+        end
+    end
+    if card.short_right then
+        for _, value in ipairs(card.short_right) do
+            if fits() then break end
+            self.right:setText(value)
+        end
+    end
+    if self.right then
+        edge = edge - self.right:getWidth()
+        self:place(self.right, edge, y - self.right:getSize().h)
+        edge = edge - gap
+    end
+    if self.badge then
+        edge = edge - self.badge:getWidth() - px(4)
+        self:place(self.badge, edge, y - self.badge:getSize().h)
+        edge = edge - px(4) - gap
+    end
+    if not fits() then
+        local value = self.left.text
+        self.left:free()
+        self.left = text(value, 12, false, K.BLACK, math.max(1, edge-x))
+    end
+    self:place(self.left, x, y - self.left:getSize().h)
+    if card.tags then
+        self.tags = {}
+        local cursor = x
+        for _, name in ipairs(card.tags) do
+            local tag = text(name, 12, false, BB.COLOR_GRAY_5)
+            if cursor + tag:getWidth() <= x + width then
+                self:place(tag, cursor, y - px(18) - tag:getSize().h)
+                self.tags[#self.tags+1] = tag
+                cursor = cursor + tag:getWidth() + px(9)
+                if #self.tags == 4 then break end
+            else tag:free() end
+        end
+        y = y - px(18)
+    end
+    return y - self.left:getSize().h
+end
+
+function Cell:card(view, book, card, limit)
+    local w, h = self.dimen.w, self.dimen.h
+    local x, edge = px(11), w-px(11)
+    self.border, self.ink = px(1), BB.COLOR_DARK_GRAY
+    if card.cover then
+        local ch = h-2*self.border
+        local cw = math.floor(ch/1.42)
+        self.cover = view:_cover(book, cw, ch)
+        self:place(self.cover, self.border, self.border)
+        x = x + cw
+    elseif card.rank then
+        self.rank = text(tostring(card.rank), 19, true)
+        x = math.max(px(40), self.rank:getWidth()+px(8))
+        self:place(self.rank, (x-self.rank:getWidth())/2, px(4))
+    end
+    local width, bottom = edge-x, h-px(5)
+    if card.progress then
+        self.progress = K.progressBar(width, card.progress, {background=BB.COLOR_GRAY_D})
+        self:place(self.progress, x, bottom-px(4))
+        bottom = bottom-px(8)
+    end
+    local room = self:bottom(card, x, edge, bottom, width)
+    local top = math.min(px(5), math.max(px(1), room - limit*px(20)))
+    local step = math.min(px(20), math.floor((room-top)/limit))
+    local size = step < px(19) and 15 or T.FONT.book_title
+    self:titles(card.title, x, top, width, size, step, limit)
+end
+
+function Cell:wenku(view, book, card)
+    local w, h = self.dimen.w, self.dimen.h
+    local cw = math.min(w, math.floor((h-px(68))/1.42))
+    local ch, x = math.floor(cw*1.42), math.floor((w-cw)/2)
+    self.cover = view:_cover(book, cw, ch)
+    self:place(self.cover, x, 0)
+    local bottom = self:titles(card.title, x, ch+px(7), cw, 15, px(20), 2)
+    self.caption = text(card.caption, 12, false, BB.COLOR_GRAY_5, cw)
+    self:place(self.caption, x, bottom)
+end
+
+function Cell:resume(view, book, card, button)
+    local w, h = self.dimen.w, self.dimen.h
+    self.border, self.ink = px(1.5), K.BLACK
+    local x, gap = px(14), px(13)
+    if card.cover then
+        local ch = h-2*self.border
+        self.cover = view:_cover(book, math.floor(ch/1.42), ch)
+        self:place(self.cover, self.border, self.border)
+        x = x + self.cover.width
+    end
+    local b = button:getSize()
+    self:place(button, w-b.w-gap, (h-b.h)/2)
+    local width = w-b.w-2*gap-x
+    local lead = view.lead
+    local tip = lead.conflict and text(lead.conflict_text or "网站与本机进度不同，请选择", 12, true, K.BLACK, width)
+    local subtitle = text(lead.subtitle or card.left, 13, false, K.BLACK, width)
+    local bottom = subtitle:getSize().h + px(10) + (tip and tip:getSize().h or 0)
+    local step = math.min(px(23), math.floor((h-bottom-2*self.border)/2))
+    local y = self:titles(card.title, x, 0, width, step < px(22) and 16 or 18, step, 2)
+    local dy = math.floor((h-y-bottom)/2)
+    for _, line in ipairs(self.lines) do line.cell_y = line.cell_y + dy end
+    y = y + dy + px(3)
+    self:place(subtitle, x, y)
+    y = y + subtitle:getSize().h
+    if tip then self:place(tip, x, y); y = y + tip:getSize().h end
+    self.progress = K.progressBar(width, card.progress, {background=BB.COLOR_GRAY_D})
+    self:place(self.progress, x, y+px(3))
+end
+
+function Cell.build(view, book, width, height, button)
+    local cell = Cell:new{dimen=Geom:new{w=width, h=height}}
+    local card = view.card(book, view.tab)
+    if button then cell:resume(view, book, card, button)
+    elseif view.cover_grid then cell:wenku(view, book, card)
+    else cell:card(view, book, card, view.title_lines) end
+    return cell
+end
+return Cell

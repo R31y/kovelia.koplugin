@@ -108,9 +108,33 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
                 and px >= 12 and px * 167 / screen:getDPI() >= 12, "title page font " .. tostring(px) .. " < " .. floor_px)
             result.title_page_min_font_px = math.min(result.title_page_min_font_px or px, px)
             result.title_page_min_dpi_floor = stats.min_dpi_floor
-        elseif name == "discover-web" or name == "discover-rank" or name == "search-results" or name == "detail-web"
-                or name == "shelf-reading" or name == "shelf-fav" or name == "shelf-downloads" then
-            check(false, "missing title page raster")
+        elseif name == "detail-web" then check(false, "missing title page raster") end
+        if view.__kovelia_grid then
+            check(stats.rasters == 0, "list rasterized a title page")
+            for _, row in ipairs(view.layout) do
+                local edge = 0
+                for _, tap_widget in ipairs(row) do
+                    local d = rect[tap_widget]
+                    if d then
+                        check(d.x >= edge, "control overlap " .. d.path)
+                        edge = d.x+d.w
+                    end
+                end
+            end
+            for _, selector in pairs(view.filter_buttons or {}) do
+                check(not selector.label:isTruncated(), "truncated filter " .. selector.filter_key)
+            end
+            local function bounds(tap_widget)
+                local box = assert(rect[tap_widget])
+                check(box.y >= body.y and box.y+box.h <= body.y+body.h, "card outside viewport")
+                for _, child in ipairs(tap_widget.child) do
+                    local d = assert(rect[child])
+                    check(d.x >= box.x and d.y >= box.y and d.x+d.w <= box.x+box.w and d.y+d.h <= box.y+box.h,
+                        "card overflow " .. d.path .. " " .. (child.text or ""))
+                end
+            end
+            for _, cell in ipairs(view.cells) do bounds(cell) end
+            if view.lead_widget then bounds(view.lead_widget) end
         end
         if extra then return page end
         if dir then
@@ -149,7 +173,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.pick("未登录"); h.login()
     local store = app:account()
     local view = tap(h.page("我的").nav_buttons[2], "发现", "web")
-    assert(view.__kovelia_grid and view.hide_progress and not view.dithered and #view.filters == 5 and #view.cells >= 9)
+    assert(view.__kovelia_grid and not view.dithered and #view.filters == 5 and #view.cells == 10 and view.rows == 5 and view.cols == 2)
     inspect("discover-web", view)
     local books = view.books
     for i = 1, 9 do assert(app.history:markSeen(books[i].ref.key, math.max(0, books[i].total - i))) end
@@ -158,21 +182,20 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local function detail(ref) return h.call(function(done) app.catalog:freshDetail(ref, done) end) end
     local volume = detail(wenku)
     local id = volume.detail.volumes[1].volume_id
-    if width == 1986 then assert(app:setUiPref("grid_density", "comfortable")) end
     view = tap(view.chip_buttons.wenku, "发现", "wenku")
-    assert(view.cols == 3 and view.rows == 3 and view.books[1].volumes_count)
-    covers(view, 9); inspect("discover-wenku", view)
+    assert(view.cols == 4 and view.rows == 2 and view.books[1].volumes_count)
+    covers(view, 8); inspect("discover-wenku", view)
     local detail_view = tap(view.cells[1], "作品详情")
     assert(#detail_view.preview > 0 and detail_view.cover_slot.has_real_cover)
     inspect("detail-wenku", detail_view); detail_view:close(); h.manager:forceRePaint()
     assert(app:setUiPref("grid_density", "standard"))
     view = tap(view.chip_buttons.rank, "发现", "rank")
-    assert(view.__kovelia_grid and view.hide_progress and not view.dithered and view.books[1].rank_index == 1)
+    assert(view.__kovelia_grid and not view.dithered and view.books[1].rank_index == 1)
     inspect("discover-rank", view)
     begin_page()
     h.tap(view.action_buttons.search); h.submit("转生")
     local search = h.page("转生")
-    assert(search.__kovelia_grid and search.hide_progress and not search.dithered and search.chip_buttons.wenku and #search.books > 0)
+    assert(search.__kovelia_grid and not search.dithered and search.filter_buttons.scope and #search.cells == 10 and #search.filters == 6)
     inspect("search-results", search)
     search:close(); h.manager:forceRePaint()
     begin_page()
@@ -192,7 +215,13 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.ctl{op = "set_favorite", user = "alice", kind = "web", key = "hameln/100", folder = "default"}
     h.ctl{op = "set_favorite", user = "alice", kind = "wenku", key = wenku.novel_id, folder = "default"}
     assert(app.sync:recordReading(other.ref, "2", {}, K.bookTitle(other.detail), {intent = false}))
-    for i = 3, 5 do assert(app.sync:recordReading(books[i].ref, "1", {}, K.bookTitle(books[i]), {intent = false})) end
+    local Toc = require("kovelia.domain.toc")
+    for i = 3, 8 do
+        local toc = {}
+        for n = 1, books[i].total do toc[n] = {chapterId=tostring(n)} end
+        assert(store:putTocState(books[i].ref.key, Toc.normalize(toc).state))
+        assert(app.sync:recordReading(books[i].ref, tostring(books[i].total-i), {}, K.bookTitle(books[i]), {intent = false}))
+    end
     assert(app.sync:recordReading(wenku, nil, {volume_id = id}, volume.detail.title_zh))
     local novel = detail(web)
     local tick = os.time()
@@ -202,11 +231,14 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     view = tap(view.nav_buttons[1], "书架", "reading")
     local web_ratio, volume_ratio = h.shelfRatio(view, other.ref), h.shelfRatio(view, wenku)
     assert(web_ratio > 0 and volume_ratio > 0)
-    assert(view.lead_button and view.lead.book.ref.key == web.key); covers(view, 1); inspect("shelf-reading", view)
+    assert(view.lead_button and view.lead.book.ref.key == web.key and #view.cells == 8); covers(view, 1); inspect("shelf-reading", view)
     view = tap(view.chip_buttons.follow, "书架", "follow")
-    assert(view.rows[1].book.new_k > 0); inspect("shelf-follow", view)
+    assert(view.cells[1].book.new_k > 0 and not view.cells[1].child.progress); inspect("shelf-follow", view)
     view = tap(view.chip_buttons.favorites, "书架", "favorites")
-    assert(view.filter_buttons.folder and #view.books > 0); inspect("shelf-fav", view)
+    assert(view.filter_buttons.folder and #view.books > 0)
+    local unread = view.cells[1].child
+    assert(unread.left.text == "未读" and unread.right.text == books[1].total .. " 话" and not unread.progress and not unread.badge)
+    inspect("shelf-fav", view)
     assert(h.shelfRatio(view, other.ref) == web_ratio and h.shelfRatio(view, books[1].ref) == 0)
     h.choose(view, "kind", "文库"); view = h.page("书架")
     assert(h.shelfRatio(view, wenku) == volume_ratio)

@@ -184,22 +184,108 @@ assert(not footer.enabled and pick.action_buttons.select_all.text == "全选", "
 pick:close(); paint()
 print("PASS header action buttons dispatch the current callback")
 
+local Browse = require("kovelia.domain.browse")
+local function within(cell)
+    for _, widget in ipairs(cell) do
+        local d = widget:getSize()
+        assert(widget.cell_x >= 0 and widget.cell_x + d.w <= cell.dimen.w, "card width: " .. (widget.text or ""))
+        assert(widget.cell_y >= 0 and widget.cell_y + d.h <= cell.dimen.h, "card height: " .. widget.cell_y .. " " .. d.h .. " " .. cell.dimen.h)
+    end
+    local right = cell.badge or cell.right
+    if right then assert(cell.left.cell_x + cell.left:getWidth() <= right.cell_x, "bottom line overlap") end
+end
+
 do
-    local sources = Rows:new{sources=Meta.sources, offline=true, actions={{icon="close"}, {icon="refresh"}},
-        filters={{text="一般向", non_default=true}, {text="更新"}}, rows={
-            {kind="web_book", provider_id="syosetu", title_zh="中文名", title_jp="原題", type="连载", total=30,
-                counts={sakura=30, gpt=5, youdao=0}, keywords={"冒险"}},
-            {kind="web_book", rank_index=2, title_zh="", title_jp="原題", total=0}}}
-    UIManager:show(sources); paint()
-    local web, rank = sources.pages[1][1].widget, sources.pages[1][2].widget
-    assert(web:getSize().h >= K.px(44) and web.mark.text == "な" and #web.lines == 3 and #web.coverage == 5)
-    assert(web.coverage:getSize().w == 3 * K.px(12) + 2 * K.px(3) and web.coverage:getSize().h == K.px(12))
-    assert(web.coverage[1].background == K.BLACK and web.coverage[3].background == K.SHADOW and web.coverage[5].background == K.WHITE)
-    assert(rank.lines[1][1].text == "原題" and K.bookTitle(sources.rows[2]) == Meta.workTitle(sources.rows[2]))
-    assert(rank.mark.text == "2" and not rank.coverage and not rank.lines[3].text:find("话"))
-    assert(sources.notice_widget.text == "离线 · 显示缓存内容")
-    sources:close(); paint()
-    print("PASS web_book source mark, translation coverage, rankings and offline strip")
+    local books, long = {}, string.rep("超长书名与副标题", 20)
+    for i = 1, 20 do
+        books[i] = {key=tostring(i), provider_id="syosetu", title_zh=long, type="已完结", total=54321,
+            counts={sakura=12345, gpt=0, youdao=0}, keywords={"転生", long, "未知", "オリジナル"}}
+    end
+    books[2].keywords = nil
+    for _, density in ipairs({"standard", "compact", "comfortable"}) do
+        local extra = density == "compact" and 1 or density == "comfortable" and -1 or 0
+        local grid = Grid:new{books=books, density=density, card=Browse.catalog, segments={{key="web", text="网络小说", active=true}},
+            nav={items={{text="发现"}}}, filters={{text="全部来源"}}}
+        UIManager:show(grid); paint()
+        assert(grid.cols == 2 and grid.rows == 5+extra and #grid.cells == grid.page_size)
+        local cell = grid.cells[1].child
+        assert(#cell.lines == 3-extra and select(2, cell.lines[#cell.lines]:getFittedText()) == true, "title ellipsis")
+        assert(#cell.tags == 2 and cell.tags[1].text == "转生" and cell.tags[2].text == "未知" and #grid.cells[2].child.tags == 0)
+        assert(cell.badge.text == "完结" and cell.left.text == "成为小说家吧" and not cell.left:isTruncated())
+        assert(cell.right.text:find("已译 12345") and not cell.right:isTruncated())
+        within(cell)
+        if extra == 0 then
+            local BB = require("ffi/blitbuffer")
+            local tap = grid.cells[1]
+            local bb = BB.new(tap.dimen.w, tap.dimen.h, BB.TYPE_BB8)
+            bb:fill(K.WHITE); tap:paintTo(bb, 0, 0)
+            local normal = BB.tostring(bb)
+            bb:invertRect(0, 0, tap.dimen.w, tap.dimen.h)
+            local focused = BB.tostring(bb)
+            tap:onFocus(); bb:fill(K.WHITE); tap:paintTo(bb, 0, 0); assert(BB.tostring(bb) == focused)
+            tap:onUnfocus(); bb:fill(K.WHITE); tap:paintTo(bb, 0, 0); assert(BB.tostring(bb) == normal)
+            bb:free()
+            assert(grid:pageCount() == 2 and #grid.cells == 10)
+            grid:onNextPage(); paint()
+            assert(grid.cells[1].book == books[11] and grid.cells[10].book == books[20])
+            grid:setNotice({text="离线 · 显示缓存内容"}); paint()
+            assert(grid.cells[1].book == books[11] and grid.notice_widget.text == "离线 · 显示缓存内容")
+            within(grid.cells[1].child)
+        end
+        grid:close(); paint()
+        local covers = Grid:new{card=Browse.catalog, cover_grid=true, density=density, books={{key="w", kind="wenku", title_zh=long}}}
+        assert(covers.cols == 4+extra and covers.rows == 2 and #covers.cells[1].child.lines == 2)
+        within(covers.cells[1].child); covers:free()
+    end
+    local filters = {}
+    for i, value in ipairs({"网络小说", "成为小说家吧", "全部类型", "全部分级", "全部译文", "最近更新"}) do
+        filters[i] = {key=i, text=value, non_default=true}
+    end
+    local search = Grid:new{card=Browse.catalog, filters=filters, back=true, edit_title=function() end}
+    UIManager:show(search); paint()
+    local edge = 0
+    for _, button in ipairs(search.filter_buttons) do
+        local d = button.dimen
+        assert(d.x >= edge and d.w >= K.px(44) and d.h >= K.px(44) and not button.label:isTruncated())
+        edge = d.x + d.w
+    end
+    assert(edge <= W-K.px(T.MARGIN), "search filter overflow")
+    search:close(); paint()
+    print("PASS text/cover densities, whole tags, ellipsis, two screens and offline anchor")
+end
+
+-- Give the bottom line exactly enough room for each successive abbreviation.
+do
+    local Cell = require("kovelia.core.ui.book_cell")
+    local function fit(card, left, right)
+        local a, b = K.text(left, {size=12}), K.text(right, {size=12})
+        local w = a:getWidth() + b:getWidth() + K.px(5)
+        a:free(); b:free()
+        local cell = Cell:new{}
+        cell:bottom(card, 0, w, K.px(90), w)
+        assert(cell.left.text == left and cell.right.text == right, cell.left.text .. " | " .. cell.right.text)
+        assert(not cell.left:isTruncated() and not cell.right:isTruncated())
+        cell:free()
+    end
+    local book = {provider_id="syosetu", total=54321, counts={gpt=12345, sakura=0, youdao=0}}
+    for _, label in ipairs({"已译 12345 / 54321 话", "已译 12345/54321 话", "已译 12345/54321", "已译 12345 话"}) do
+        fit(Browse.catalog(book), "成为小说家吧", label)
+    end
+    book.counts.gpt = 0
+    fit(Browse.catalog(book), "成为小说家吧", "未译")
+    book.ordinal, book.storage, book.archived_count = 12345, "受保护归档 1", 1
+    for _, label in ipairs({"第 12345 / 54321 话", "第 12345/54321 话", "12345/54321 话", "12345/54321"}) do
+        fit(Browse.shelf(book, "downloaded"), label, "受保护归档 1")
+    end
+    fit(Browse.shelf(book, "downloaded"), "12345/54321", "归档 1")
+    local volume = {key="volume", kind="wenku", volume_index=12345, volumes_count=54321, storage="受保护归档 1", archived_count=1}
+    local grid = Grid:new{card=Browse.shelf, tab="downloaded", books={book, volume}}
+    for _, tap in ipairs(grid.cells) do
+        within(tap.child)
+        assert(tap.child.progress and not tap.child.left:isTruncated() and not tap.child.right:isTruncated())
+    end
+    grid:free()
+    print("PASS measured abbreviations and five-digit web/volume counts")
 end
 
 -- Inspect the actual labels at paint time, including fallback names and counts.
@@ -214,6 +300,16 @@ do
             return original(widget, ...)
         end
         local bb = TitlePage.draw({provider_id=provider, title_zh="长书名", type="连载中", total=668}, w, h)
+        if provider == "syosetu" then
+            local floor = math.max(12, math.floor(12 * Device.screen:getDPI() / 167 + 0.5))
+            local narrow = math.floor(floor * 7.5)
+            local detail_labels = labels
+            labels = {}
+            TitlePage.draw({provider_id=provider, title_zh="书", type="连载中", total=12345},
+                narrow, math.floor(narrow*1.42)):free()
+            assert(labels["成为小说家吧"] and labels["12345 话"], "narrow detail labels must use short forms")
+            labels = detail_labels
+        end
         TextWidget.paintTo = original
         local source = Meta.sources[provider]
         assert(labels[source.name] or labels[source.label], "missing detail source")
@@ -264,46 +360,62 @@ do
     end
     assert(TitlePage.stats.rasters == 4 and TitlePage.stats.font_violations == 0)
     local books = {}
-    for i = 1, 30 do books[i] = {key=tostring(i), title_zh="书 " .. i, cover=i == 1 and url or nil, ordinal=3, total=10} end
+    for i = 1, 30 do books[i] = {key=tostring(i), title_zh="书 " .. i, ordinal=3, total=10} end
+    books[1].cover, books[1].kind, books[2].cover, books[2].kind = url, "wenku", url, "wenku"
     local conflict = false
-    local grid = Grid:new{title="书架", books=books, covers=covers,
-        lead={book=books[1], language="中日对照", conflict=true, on_conflict=function() conflict=true end},
+    local lead = {book=books[2], conflict=true, on_conflict=function() conflict=true end}
+    local grid = Grid:new{title="书架", books=books, covers=covers, card=Browse.shelf, lead=lead,
         nav={active="shelf", items={{key="shelf", text="书架"}, {key="discover", text="发现"}, {key="mine", text="我的"}}}}
     UIManager:show(grid); paint()
-    assert(grid.cols == T.gridColumns(W, H, Device.screen:getDPI(), "standard"))
-    assert(grid.rows == (W == 1986 and 3 or 2) and #grid.cells == grid.page_size)
+    assert(grid.cols == 2 and grid.rows == 4 and #grid.cells == 8 and grid:pageCount() == 4, "lead slot offset")
+    assert(grid.cells[1].book == books[1] and grid.cells[2].book == books[3])
+    for _, density in ipairs({"compact", "comfortable"}) do
+        local rows_per_page = density == "compact" and 6 or 4
+        local shelf = Grid:new{card=Browse.shelf, books=books, lead=lead, density=density, filters={{text="本机"}},
+            nav={items={{text="书架"}}}, segments={{key="reading", text="在读", active=true}}}
+        assert(shelf.rows == rows_per_page-1 and #shelf.cells == (rows_per_page-1)*2)
+        within(shelf.lead_widget.child)
+        shelf:goToPage(2)
+        assert(shelf.rows == rows_per_page and #shelf.cells == rows_per_page*2)
+        shelf:free()
+    end
     assert(#grid.nav_buttons == 3 and grid.nav_buttons[1]:getSize().h >= K.px(52))
     assert(grid.lead_button.frame.background == K.BLACK and grid.lead_button.label_widget.fgcolor == K.WHITE)
     grid.lead_button.callback(); assert(conflict)
     local slot = grid.cover_widgets[2].widget
-    assert(not grid.dithered and not slot.has_real_cover and slot.height == math.floor(slot.width * 1.42))
-    assert(slot[1].image_disposable and slot[1].image ~= grid.cover_widgets[1].widget[1].image)
+    assert(not grid.dithered and not slot.has_real_cover and slot.width == math.floor(slot.height / 1.42))
     assert(K.progressBar(100, 0.4):getSize().h == K.px(4))
     assert(covers:put(covers:coverKey(url), covers.COVER, packed))
     reset(); grid:refreshCovers({["1"]=true}); paint()
-    assert(#dirty == 2 and not grid.dithered and slot.has_real_cover)
-    for _, d in ipairs(dirty) do assert(d.dither and d.region and d.region.w < W / 2 and d.region.h < H / 2) end
+    assert(#dirty == 1 and dirty[1].region == slot.dimen and dirty[1].dither and slot.has_real_cover)
+    grid:refreshCovers({["2"]=true}); paint()
     assert(slot[1].image_disposable and slot[1].image ~= grid.cover_widgets[1].widget[1].image)
-    reset(); grid:onNextPage(); paint()
-    assert(grid.page == 2 and not grid.dithered)
-    no_full_or_dither("title page grid", grid._top_h)
-    reset(); grid:onPrevPage(); paint()
-    assert(not grid.dithered and grid.cover_widgets[1].widget.has_real_cover)
-    no_full_or_dither("cached covers with text", grid._top_h)
-    local anchor = books[grid.page_size+1]
-    grid:onNextPage(); paint()
-    local extended = {unpack(books)}
-    table.insert(extended, 1, {key="new", title_jp="新刊"})
-    grid:updateBooks(extended); paint()
-    assert(grid:visibleBooks()[2] == anchor and grid.page == 2, "list update lost the visible anchor")
-    grid:close(); paint(); db:close()
-    for _, r in ipairs({{600, 800, 167, 3}, {1264, 1680, 300, 3}, {1986, 2648, 300, 4}}) do
-        assert(T.gridColumns(r[1], r[2], r[3], "standard") == r[4])
-        assert(T.gridColumns(r[2], r[1], r[3], "standard") > r[4])
-        assert(T.gridColumns(r[1], r[2], r[3], "compact") > r[4])
-        assert(T.gridColumns(r[1], r[2], r[3], "comfortable") < r[4])
+    local seen = {[books[2]]=true}
+    for page = 1, 4 do
+        if page > 1 then reset(); grid:onNextPage(); paint(); no_full_or_dither("shelf cards", grid._top_h) end
+        assert(grid.page == page and #grid.cells == (page == 1 and 8 or page == 4 and 1 or 10), "lead pagination")
+        for _, cell in ipairs(grid.cells) do assert(not seen[cell.book], "duplicate across pages"); seen[cell.book] = true end
     end
-    print("PASS grid geometry, resume conflict, three navigation targets and cover-only slot repaint")
+    for _, item in ipairs(books) do assert(seen[item], "missing book after lead") end
+    grid:goToPage(2); paint()
+    local anchor = grid.cells[1].book
+    assert(anchor == books[10])
+    grid:setNotice({text="离线"}); paint(); assert(grid.cells[1].book == anchor)
+    grid:updateBooks(books, nil, true, true, {book=books[3]}); paint()
+    assert(grid.cells[1].book == anchor and grid.books[2] == books[2])
+    grid:updateBooks(books, nil, true, true); paint()
+    assert(grid.rows == 5 and grid.cells[10].book == anchor and grid:pageCount() == 3)
+    grid:goToPage(2); paint(); anchor = grid.cells[1].book
+    grid:updateBooks(books, nil, true, true, lead); paint()
+    assert(grid.page == 2 and grid.cells[2].book == anchor)
+    grid:goToPage(4); grid.on_next = function() end
+    grid:updateBooks(books, nil, true, true, lead); paint()
+    assert(grid.page == 4 and grid.cells[1].book == books[30] and grid._keep_partial, "trailing partial anchor")
+    grid.on_next = nil
+    grid:updateBooks({books[2]}, nil, true, true, lead); paint()
+    assert(grid.lead_widget and #grid.cells == 0 and grid:pageCount() == 1)
+    grid:close(); paint(); db:close()
+    print("PASS lead deduplication, conflict, cover-only refresh, page offset and trailing partial anchor")
 end
 
 -- 5. Focus stays on an existing target when the next page is shorter.

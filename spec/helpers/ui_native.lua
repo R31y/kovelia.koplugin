@@ -133,6 +133,7 @@ function H.measureShelf()
 end
 
 function H.shelfRatio(view, ref)
+    if view.lead and view.lead.book.ref.key == ref.key then return view.lead.book.ratio or 0 end
     for _, book in ipairs(view.books) do
         if book.ref.key == ref.key then return book.ratio or 0 end
     end

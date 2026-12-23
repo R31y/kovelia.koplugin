@@ -27,7 +27,7 @@ function Discover.filters(screens, kind, saved, search, change)
         local choices, current, label, changed = {}, params[key]
         if key == "providers" then
             local id = #current == 1 and current[1]
-            label = id and Meta.sources[id].label or ("来源 " .. (#current == #def.providers and "全部" or #current))
+            label = id and Meta.sources[id].label or (#current == #def.providers and "全部来源" or "来源 " .. #current)
             current, changed = id or "all", #current ~= #def.providers
             choices[1] = {value = "all", text = "全部"}
             for _, provider in ipairs(def.providers) do
@@ -35,10 +35,12 @@ function Discover.filters(screens, kind, saved, search, change)
             end
         else
             label, changed = def[key][current], current ~= defaults[key]
-            if label == "全部" then label = names[key] .. " " .. label end
+            if label == "全部" then label = "全部" .. names[key] end
             for n = 0, #def[key] do choices[#choices+1] = {value = n, text = def[key][n]} end
         end
-        filters[#filters+1] = {key = key, text = label, non_default = changed, callback = function()
+        if key == "sort" and current == 0 then label = "最近更新" end
+        filters[#filters+1] = {key = key, text = label, non_default = changed,
+            short = not changed and label:find("^全部") and names[key] or nil, callback = function()
             screens:choose(names[key], choices, current, function(value)
                 if key == "level" and guest(value) then return screens:notify(def.guest_note) end
                 local updated = copy(params)
@@ -66,7 +68,8 @@ local function ranks(screens, state)
         local current = values[1]
         for _, choice in ipairs(values) do if choice.value == rank[key] then current = choice end end
         rank[key] = current.value
-        filters[#filters+1] = {key = key, text = current.text, non_default = current ~= values[1], callback = function()
+        filters[#filters+1] = {key = key, text = key == "status" and current.text == "全部" and "全部状态" or current.text,
+            emphasis = key == "provider_id", non_default = current ~= values[1], callback = function()
             screens:choose(label, values, current.value, function(value)
                 rank[key] = value
                 screens:openDiscover("rank")
@@ -87,61 +90,15 @@ local function ranks(screens, state)
     return filters, copy(rank), source.single_page
 end
 
--- Pick the translator with the highest count (Sakura > GPT > Youdao on ties) for grid subtitles.
-local function primary_coverage(book)
-    local counts = book.counts
-    if not counts or not (counts.sakura and counts.gpt and counts.youdao) then return nil end
-    local best_key, best_n
-    for _, key in ipairs({"sakura", "gpt", "youdao"}) do
-        local n = tonumber(counts[key]) or 0
-        if not best_n or n > best_n then best_key, best_n = key, n end
-    end
-    if not best_n or best_n == 0 then return "未译" end
-    local label = Meta.translators[best_key] or best_key
-    local total = tonumber(book.total)
-    if total and total > 0 then return string.format("%s %d/%d", label, best_n, total) end
-    return string.format("%s %d", label, best_n)
-end
-
-local function source_label(book)
-    local source = Meta.sources[book.provider_id]
-    return source and source.label or book.provider_id or ""
-end
-
 function Discover.results(screens, view, kind, params, query, hint, single_page)
     local app = screens.app
-    local prepare
-    if kind == "wenku" then
-        prepare = function(books, first)
-            for i = first, #books do
-                local book = books[i]
+    local function prepare(books, first)
+        for i = first, #books do
+            local book = books[i]
+            if kind == "wenku" then
                 local cached = app.catalog:cachedDetail(book.ref)
                 book.volumes_count = cached and cached.volumes_count
-                book.meta = (book.volumes_count and (book.volumes_count .. " 卷 · ") or "") .. book.title_jp
-            end
-        end
-    elseif kind == "rank" then
-        prepare = function(books, first)
-            for i = first, #books do
-                local book = books[i]
-                book.rank_index = i
-                local parts = {"#" .. i}
-                local src = source_label(book)
-                if src ~= "" then parts[#parts+1] = src end
-                book.meta = table.concat(parts, " · ")
-            end
-        end
-    else
-        prepare = function(books, first)
-            for i = first, #books do
-                local book = books[i]
-                local parts = {}
-                local src = source_label(book)
-                if src ~= "" then parts[#parts+1] = src end
-                local cov = primary_coverage(book)
-                if cov then parts[#parts+1] = cov end
-                book.meta = table.concat(parts, " · ")
-            end
+            elseif kind == "rank" then book.rank_index = i end
         end
     end
     return screens:bookList(view, function(page, done, opts)
@@ -151,7 +108,7 @@ function Discover.results(screens, view, kind, params, query, hint, single_page)
         elseif kind == "web" then app.catalog:webList(p, done, opts)
         elseif kind == "wenku" then app.catalog:wenkuList(p, done, opts)
         else app.catalog:rank(p, done, opts) end
-    end, {rank = kind == "rank", single_page = single_page, hint = hint, empty = query and "无匹配结果" or "暂无作品",
+    end, {single_page = single_page, hint = hint, empty = query and "无匹配结果" or "暂无作品",
         prepare = prepare})
 end
 
@@ -173,10 +130,10 @@ function Discover.open(screens, tab, hint)
         end)
     end
     local view
-    view = screens:bookView("grid", {title = "发现", tab = tab, hide_progress = true,
+    view = screens:bookView{title = "发现", tab = tab, cover_grid = tab == "wenku",
         nav = screens:nav("discover"), actions = screens:rootActions(function() view.reload() end),
-        search_kind = tab == "wenku" and "wenku" or "web", chip_rows = {chips}, filters = filters, grid_rows = 3,
-        notice = hint and {text = hint} or screens:offlineNotice(), empty_title = "正在加载…", empty_text = "正在加载…"})
+        search_kind = tab == "wenku" and "wenku" or "web", segments = chips, filters = filters,
+        notice = hint and {text = hint} or screens:offlineNotice(), empty_title = "正在加载…", empty_text = "正在加载…"}
     screens:showRoot(view)
     return Discover.results(screens, view, tab, params, nil, hint, single_page)
 end

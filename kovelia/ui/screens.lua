@@ -3,6 +3,7 @@ local UIManager = require("ui/uimanager")
 local K = require("kovelia.core.ui.kit")
 local Grid = require("kovelia.core.ui.grid")
 local Rows = require("kovelia.core.ui.rows")
+local Browse = require("kovelia.domain.browse")
 local Messages = require("kovelia.core.ui.messages")
 local Identity = require("kovelia.domain.identity")
 local Language = require("kovelia.domain.language")
@@ -256,7 +257,7 @@ function Screens:load(view, request, render, opts)
             end
         elseif meta.partial or not (failure and view.has_data) then
             render(value, meta)
-            view.has_data = not view.books or #view.books > 0
+            view.has_data = not view.books or #view.books > 0 or view.lead ~= nil
         else view.advance_pending = nil end
         view:setNotice(notice)
     end
@@ -296,16 +297,13 @@ function Screens:fullText(title, text)
     return self:showWindow(require("ui/widget/textviewer"):new{title = title, text = text})
 end
 
-function Screens:bookView(kind, options)
+function Screens:bookView(options)
     options.on_select = function(book) self:openDetail(book.ref, book) end
     options.on_hold = options.on_hold or function(book) self:bookMenu(book) end
-    if kind == "grid" then
-        options.covers, options.density = self.app.covers, self.app:uiPref("grid_density")
-        options.schedule_covers = function(...) self:scheduleCovers(...) end
-        return Grid:new(options)
-    end
-    options.sources = Meta.sources
-    return Rows:new(options)
+    options.card = options.card or Browse.catalog
+    options.covers, options.density = self.app.covers, self.app:uiPref("grid_density")
+    options.schedule_covers = function(...) self:scheduleCovers(...) end
+    return Grid:new(options)
 end
 
 -- Website pages and device pages have different capacities. Append to the mounted list, keeping
@@ -330,7 +328,7 @@ function Screens:bookList(view, request, options)
                 for i = page + 1, last do pages[i] = nil end
                 last = page
             else last = math.max(last, page) end
-            local books, old_size, old_page = {}, 0, view.page
+            local books, old_size = {}, 0
             local seen = {}
             for i = 0, last do
                 if i == page then old_size = #books end
@@ -341,24 +339,12 @@ function Screens:bookList(view, request, options)
                     end
                 end
             end
-            if options.prepare then options.prepare(books, old_size + 1) end
+            local lead = options.prepare and options.prepare(books, old_size + 1)
             view.on_next = pages[last].more and next_page or nil
             view.empty_title = options.empty or "暂无内容"
-            view.empty_text = view.__kovelia_grid and "" or view.empty_title
-            if view.__kovelia_grid then
-                if page == 0 then view.advance_pending = nil end
-                view:updateBooks(books, nil, true, page == 0)
-            else
-                local rows = {}
-                for i, book in ipairs(books) do
-                    rows[i] = {kind = "web_book", book = book, rank_index = options.rank and i or nil,
-                        callback = function() view.on_select(book) end, hold_callback = function() view.on_hold(book) end}
-                end
-                view.books, view.rows = books, rows
-                view:refreshBody()
-                -- An appended page can fill out the last device page. Do not skip those new rows.
-                if advance and old_size > 0 and old_page == view.page then view:goToIndex(old_size + 1) end
-            end
+            view.empty_text = ""
+            if page == 0 then view.advance_pending = nil end
+            view:updateBooks(books, nil, true, page == 0, lead)
             advance = false
         end
         self:load(view, function(done, opts) request(page, done, opts) end, render,

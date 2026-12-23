@@ -35,59 +35,6 @@ local function row_tap(view, item, cell, options)
     return K.tap(cell, function() if not view.closed then item.callback() end end,
         item.hold_callback and function() if not view.closed then item.hold_callback() end end, options)
 end
-local function row_cell(view, item, inner, content, height)
-    local size = content:getSize()
-    if size.w ~= inner or size.h ~= height then
-        content = LeftContainer:new{dimen=Geom:new{w=inner, h=height}, content}
-    end
-    return row_tap(view, item, VerticalGroup:new{align="left", content, K.rule(inner)})
-end
-
--- Counts are optional in list DTOs. Never turn missing data into three empty translation marks.
-local function coverage(book)
-    local counts = book.counts
-    if not counts or not (counts.sakura and counts.gpt and counts.youdao) then return nil end
-    local marks = HorizontalGroup:new{align="center"}
-    local border = K.px(1)
-    local side = K.px(12) - 2 * border
-    local gap = K.px(3)
-    for i, n in ipairs({counts.sakura, counts.gpt, counts.youdao}) do
-        if i > 1 then marks[#marks+1] = K.hspace(gap) end
-        local color = n == 0 and K.WHITE or book.total and book.total > 0 and n >= book.total and K.BLACK or K.SHADOW
-        marks[#marks+1] = FrameContainer:new{padding=0, margin=0, bordersize=border, color=K.BLACK, background=color,
-            CenterContainer:new{dimen=Geom:new{w=side, h=side}, K.vspace(0)}}
-    end
-    return marks
-end
-
-function Rows:_webBook(item, inner)
-    local book = item.book or item
-    local source = self.sources and self.sources[book.provider_id]
-    local side, gap, border = K.px(44), K.px(12), K.px(1)
-    local mark = K.text(tostring(item.rank_index or item.mark or source and source.mark or "·"),
-        {size=T.FONT.section, bold=true, width=side - 2 * border})
-    local box = FrameContainer:new{padding=0, margin=0, bordersize=border, color=K.BLACK,
-        CenterContainer:new{dimen=Geom:new{w=side - 2 * border, h=side - 2 * border}, mark}}
-    local width = inner - side - gap
-    local marks = coverage(book)
-    local title = K.text(K.bookTitle(book),
-        {size=T.FONT.book_title, bold=true, width=width - (marks and marks:getSize().w + gap or 0)})
-    local first = OverlapGroup:new{dimen=Geom:new{w=width, h=title:getSize().h}, allow_mirroring=false, title}
-    if marks then first[2] = RightContainer:new{dimen=first.dimen:copy(), marks} end
-    local parts = {book.type}
-    if book.total and book.total > 0 then parts[#parts+1] = book.total .. " 话" end
-    if book.new_k and book.new_k > 0 then parts[#parts+1] = "新 " .. book.new_k end
-    for _, tags in ipairs({book.attentions or {}, book.keywords or {}}) do
-        for _, tag in ipairs(tags) do parts[#parts+1] = tag end
-    end
-    local lines = VerticalGroup:new{align="left", first,
-        K.text(book.title_jp, {size=T.FONT.body, color=K.MUTED, width=width}),
-        K.text(table.concat(parts, " · "), {size=T.FONT.meta, color=K.MUTED, width=width})}
-    local content = HorizontalGroup:new{align="center", box, K.hspace(gap), lines}
-    local cell = row_cell(self, item, inner, content, math.max(K.px(72), lines:getSize().h + K.px(10)))
-    cell.mark, cell.coverage, cell.lines = mark, marks, lines
-    return cell
-end
 
 -- Keep real children for event propagation, disposal and the native widget audit.
 local ChapterCell = WidgetContainer:extend{}
@@ -131,7 +78,6 @@ function Rows:_tocChapter(item, inner)
 end
 
 function Rows:_row(item, inner, body_lines)
-    if item.kind == "web_book" then return self:_webBook(item, inner) end
     if item.kind == "toc_chapter" then return self:_tocChapter(item, inner) end
     if item.section_toggle then return self:_sectionToggleRow(item, inner) end
     if item.section then

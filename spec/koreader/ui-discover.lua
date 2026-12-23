@@ -1,34 +1,34 @@
--- Native discovery filters, title-page web/rank grids and wenku cover delivery.
+-- Native discovery filters, web and rank cards and wenku cover delivery.
 dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(function(h)
     local K, Meta = require("kovelia.core.ui.kit"), require("kovelia.domain.novelia_meta")
     local TitlePage = require("kovelia.core.ui.title_page")
     local view = h.page("发现")
-    assert(view.tab == "web" and view.__kovelia_grid and view.hide_progress and #view.filters == 5 and not view.dithered)
-    assert(view.cols == 3 and view.rows == 3 and #view.cells >= 1 and not view.cover_widgets[1].widget.has_real_cover)
-    assert(view.books[1].meta == "Hameln · Sakura 8/8", "expected source + primary coverage: " .. tostring(view.books[1].meta))
-    -- Confirm no progress bar is rendered inside grid cells when hide_progress is set.
-    local cell_content = view.cells[1].child[1]
-    assert(#cell_content == 5, "expected vspace + cover + vspace + title + meta without progress bar, got " .. #cell_content)
+    assert(view.tab == "web" and view.__kovelia_grid and #view.filters == 5 and not view.dithered)
+    assert(view.cols == 2 and view.rows == 5 and #view.cells >= 1 and #view.cover_widgets == 0)
+    local card = view.cells[1].child
+    assert(card.left.text == "Hameln" and card.right.text == "8 话" and not card.progress)
+    assert(view.filters[1].text == "全部来源" and not view.filters[1].non_default)
+    assert(view.filters[2].text == "全部类型" and view.filters[4].text == "全部译文")
     h.choose(view, "level", "R18")
     assert(h.top().text == Meta.filters.web.guest_note and view.filters[3].text == "一般向")
     h.manager:close(h.top())
     for _, option in ipairs({{"providers", "Hameln"}, {"type", "连载中"}, {"translate", "Sakura"}, {"sort", "点击"}}) do
         h.choose(view, option[1], option[2])
         view = h.page("发现")
-        assert(view.filter_buttons[option[1]].child.bordersize == K.px(3))
+        assert(view.filter_buttons[option[1]].label.fgcolor == K.BLACK)
     end
     h.call(function(cb) h.app.session:login("alice", "pw-a", cb) end)
     view = h.page("发现")
     h.choose(view, "level", "R18")
     view = h.page("发现")
-    assert(view.filters[3].text == "R18" and view.filter_buttons.level.child.bordersize == K.px(3))
-    print("PASS discovery: web title-page grid, five filters, guest restriction and primary coverage")
+    assert(view.filters[3].text == "R18" and view.filter_buttons.level.label.fgcolor == K.BLACK)
+    print("PASS discovery: web cards, five filters, guest restriction and chapter counts")
 
     h.ctl{op = "clear_log"}
     h.tap(view.chip_buttons.wenku)
     view = h.page("发现")
-    assert(view.cols == 3 and view.rows == 3 and view.hide_progress and #view.cells == 9 and not view.books[1].volumes_count)
-    assert(#view.cells[1].child[1] == 5, "wenku grid should hide progress bar")
+    assert(view.cols == 4 and view.rows == 2 and #view.cells == 8 and not view.books[1].volumes_count)
+    assert(not view.cells[1].child.progress and view.cells[1].child.caption, "wenku grid should hide progress bar")
     local dirty, previous = {}, h.manager.setDirty
     h.manager.setDirty = function(manager, widget, mode, region, dither)
         if widget == view then dirty[#dirty+1] = {region = region, dither = dither} end
@@ -36,7 +36,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     end
     h.wait(function() return h.app.covers.stats.fetched >= 9 and h.app.covers:inFlight() == 0 end, "nine covers")
     h.manager.setDirty = previous
-    assert(#dirty == 9, "expected exactly one repaint per cover: " .. #dirty)
+    assert(#dirty == 8, "expected exactly one repaint per cover: " .. #dirty)
     for _, entry in ipairs(dirty) do
         local found = false
         for _, slot in ipairs(view.cover_widgets) do
@@ -50,8 +50,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.page("选择卷"):close(); h.manager:forceRePaint()
     h.tap(view.action_buttons.refresh)
     view = h.page("发现")
-    assert(view.books[1].meta:find("2 卷", 1, true) and not view.books[2].volumes_count)
-    print("PASS discovery: 3x3 wenku grid without progress bar, nine real cover-only refreshes, cached volume counts only")
+    assert(view.cells[1].child.caption.text:find("2 卷", 1, true) == 1 and not view.books[2].volumes_count)
+    print("PASS discovery: 4x2 wenku grid without progress bar, eight real cover-only refreshes, cached volume counts only")
 
     local covers = h.app.covers
     assert(covers:clear(covers.COVER))
@@ -87,10 +87,12 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.manager:forceRePaint()
     h.tap(view.chip_buttons.rank)
     view = h.page("发现")
-    assert(view.__kovelia_grid and view.hide_progress and not view.dithered)
-    assert(view.books[1].rank_index == 1 and view.books[1].meta == "#1 · 成为小说家吧")
+    assert(view.__kovelia_grid and not view.dithered)
+    assert(view.books[1].rank_index == 1 and view.cells[1].child.rank.text == "1" and view.cells[1].child.left.text == "成为小说家吧")
     assert(not (TitlePage.footer(view.books[1]) or ""):find("0 话", 1, true))
-    assert(not view.books[1].meta:find("0 话", 1, true))
+    for _, tap in ipairs(view.cells) do
+        assert(not tap.child.right and not tap.child.badge, "rank must not show a status or 0 话")
+    end
     h.choose(view, "type", "异世界转生/转移")
     view = h.page("发现")
     assert(view.filters[3].text == "恋爱")
@@ -101,9 +103,9 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.next_button)
     view = h.page("发现")
     assert(#view.books == 20 and view.books[11].rank_index == 11 and view.books[11].novel_id == "n10" and not view.on_next)
-    assert(view.books[11].meta == "#11 · 成为小说家吧")
+    assert(view.cells[1].child.rank.text == "11" and view.cells[10].child.rank.text == "20")
     assert(view.page == 2, "explicit next page should advance to page 2 with newly appended books")
-    -- Turning back to page 1 must hit TitlePage cache with zero re-layout and zero re-raster.
+    -- Text cards never rasterize a title page.
     local layouts_before, rasters_before = TitlePage.stats.layouts, TitlePage.stats.rasters
     h.tap(view.prev_button)
     assert(view.page == 1 and TitlePage.stats.layouts == layouts_before and TitlePage.stats.rasters == rasters_before)
@@ -118,27 +120,31 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     for _, row in ipairs(h.top().rows) do assert(row.text ~= "下载") end
     h.top():close()
     view:onNextPage()
-    assert(view.page == 1 and #view.books == 1 and view.books[1].meta == "#1 · Kakuyomu")
+    assert(view.page == 1 and #view.books == 1 and view.cells[1].child.left.text == "Kakuyomu" and not view.cells[1].child.right)
     local count = 0
     for _, request in ipairs(h.log()) do if request.path == "/api/novel/rank/kakuyomu" then count = count + 1 end end
     assert(count == 1)
-    print("PASS discovery: rank title-page grid, linked filters, continuous ranks, cached turns and single-page source")
+    print("PASS discovery: rank cards, linked filters, continuous ranks, cached turns and single-page source")
 
     h.ctl{op = "paged_catalog"}
     for _, kind in ipairs({"web", "wenku"}) do
         local size = kind == "web" and 20 or 24
+        assert(h.app:setUiPref("grid_density", "compact"))
         h.screens:openDiscover(kind)
         view = h.page("发现")
-        assert(view.page_size == 9 and #view.books == size and view:pageCount() == 2)
-        for i = 19, size do h.call(function(cb) h.app.catalog:freshDetail(view.books[i].ref, cb) end) end
+        local capacity = kind == "web" and 12 or 10
+        local full = math.floor(size / capacity)
+        local start = full * capacity + 1
+        assert(view.page_size == capacity and #view.books == size and view:pageCount() == full)
+        for i = start, size do h.call(function(cb) h.app.catalog:freshDetail(view.books[i].ref, cb) end) end
         h.plugin:onNetworkDisconnected()
+        while view.page < full do h.tap(view.next_button) end
+        assert(view.page == full)
         h.tap(view.next_button)
-        assert(view.page == 2)
-        h.tap(view.next_button)
-        assert(view.page == 3 and #view.cells == size - 18 and view.notice.callback, "unreachable partial " .. kind .. " tail")
-        local first = view.books[19].ref.key
-        for i = 19, size do
-            h.tap(view.cells[i - 18])
+        assert(view.page == full+1 and #view.cells == size-start+1 and view.notice.callback, "unreachable partial " .. kind .. " tail")
+        local first = view.books[start].ref.key
+        for i = start, size do
+            h.tap(view.cells[i-start+1])
             local detail = h.page("作品详情")
             assert(detail.book.ref.key == view.books[i].ref.key)
             detail:close(); h.manager:forceRePaint()
@@ -146,10 +152,10 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         h.plugin:onNetworkConnected()
         h.tap(view.next_button)
         view = h.page("发现")
-        assert(view.page == 3 and #view.cells == 9 and view.cells[1].book.ref.key == first and not view._show_partial)
+        assert(view.page == full+1 and #view.cells == capacity and view.cells[1].book.ref.key == first and not view._show_partial)
         assert(#view.books == size * 2 - 1 and not view.on_next)
         local keys = {}
         for _, item in ipairs(view.books) do assert(not keys[item.ref.key]); keys[item.ref.key] = true end
-        print("PASS discovery: offline " .. kind .. " tail, clickable books 19-" .. size .. ", anchored retry without duplicates")
+        print("PASS discovery: offline " .. kind .. " tail, clickable books " .. start .. "-" .. size .. ", anchored retry without duplicates")
     end
 end)
