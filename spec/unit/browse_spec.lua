@@ -1,0 +1,40 @@
+local Browse = require("kovelia.domain.browse")
+return function(t)
+    t.test("Browse.title keeps subtitles, strips promotions and falls back to the original", function()
+        t.eq(Browse.title{title_zh="【新作】【推荐】 中文 〜 副题【修订版】"}, "中文～副题")
+        t.eq(Browse.title{title_zh="主~副～尾〜末～【Web版】注释"}, "主～副～尾～末")
+        t.eq(Browse.title{title_zh="【只有标题】"}, "【只有标题】")
+        t.eq(Browse.title{title_zh="", title_jp="原題～副題"}, "原題～副題")
+        t.eq(Browse.title{title="进度标题"}, "进度标题")
+    end)
+    t.test("Browse.catalog maps tags and distinguishes missing, full, partial and absent translations", function()
+        local book = {provider_id="syosetu", keywords={"オリジナル", "転生", "勘違い", "独自設定"}, total=8, type="已完结"}
+        local card = Browse.catalog(book)
+        t.eq(table.concat(card.tags, ","), "转生,误会,独自設定")
+        t.eq(card.left, "成为小说家吧"); t.eq(card.right, "8 话"); t.eq(card.badge, "完结")
+        book.counts = {sakura=8, gpt=1, youdao=2, baidu=8}
+        t.eq(Browse.catalog(book).right, "8 话")
+        book.counts.sakura = 0
+        t.eq(Browse.catalog(book).right, "已译 2 / 8 话")
+        book.counts.gpt, book.counts.youdao = 0, 0
+        t.eq(Browse.catalog(book).right, "未译 · 8 话")
+        book.rank_index, book.total, book.keywords = 11, 0, nil
+        card = Browse.catalog(book)
+        t.eq(card.rank, 11); t.eq(card.right, nil); t.eq(card.badge, nil); t.eq(#card.tags, 0)
+    end)
+    t.test("Browse.shelf projects the bottom line for each tab", function()
+        local web = {ordinal=3, total=10, new_k=2, storage="受保护归档 1"}
+        local card = Browse.shelf(web, "reading")
+        t.eq(card.left, "第 3 / 10 话"); t.eq(card.badge, "新 2"); t.eq(card.progress, 0.3)
+        card = Browse.shelf(web, "follow")
+        t.eq(card.left, "读到第 3 话"); t.eq(card.progress, nil); t.eq(card.badge, "新 2")
+        t.eq(Browse.shelf({}, "follow").left, "读到 —")
+        card = Browse.shelf(web, "downloaded")
+        t.eq(card.right, "受保护归档 1"); t.eq(card.progress, 0.3); t.eq(card.badge, nil)
+        card = Browse.shelf({kind="wenku", volume_index=2, volumes_count=6}, "favorites")
+        t.eq(card.left, "第 2 / 6 卷"); t.eq(card.right, "33%"); t.eq(card.progress, 2/6)
+        card = Browse.shelf({total=88}, "favorites")
+        t.eq(card.left, "未读"); t.eq(card.right, "88 话"); t.eq(card.progress, nil)
+        t.eq(Browse.shelf({site_only=true}, "reading").left, "网站记录")
+    end)
+end

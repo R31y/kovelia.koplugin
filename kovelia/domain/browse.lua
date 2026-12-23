@@ -1,0 +1,88 @@
+-- List-only copy. Keep the original DTOs intact for detail pages and menus.
+local Meta = require("kovelia.domain.novelia_meta")
+local Browse = {}
+
+local zh = {
+    ["ファンタジー"]="奇幻", ["ホラー"]="恐怖", ["転生"]="转生", ["現代"]="现代", ["ギャグ"]="搞笑",
+    ["シリアス"]="严肃", ["冒険"]="冒险", ["ダンジョン"]="迷宫", ["コメディ"]="喜剧", ["チート"]="外挂",
+    ["身分差"]="身份差", ["年の差"]="年龄差", ["異世界転移"]="异世界转移", ["ほのぼの"]="温馨",
+    ["ハーレム"]="后宫", ["ラブコメ"]="恋爱喜剧", ["異世界転生"]="异世界转生", ["主人公最強"]="主角最强",
+    ["電脳世界"]="虚拟世界", ["勘違い"]="误会", ["異世界"]="异世界", ["ヤンデレ"]="病娇", ["学園"]="校园",
+    ["オリジナル戦記"]="原创战记", ["性転換"]="性转换", ["スクールラブ"]="校园恋爱", ["バトル"]="战斗",
+    ["貴族"]="贵族", ["高校生"]="高中生", ["ダーク"]="黑暗", ["悪役転生"]="反派转生", ["ゲーム"]="游戏",
+    ["最強"]="最强", ["冒険・バトル"]="冒险与战斗", ["修羅場"]="修罗场", ["ヒロイン"]="女主角",
+    ["ライト文芸"]="轻文学", ["伝奇"]="传奇", ["ヒーロー"]="英雄", ["聖女"]="圣女", ["騎士"]="骑士",
+    ["恋愛"]="恋爱", ["スローライフ"]="慢生活", ["ダンジョン攻略"]="迷宫攻略", ["ライトノベル"]="轻小说",
+}
+
+local function trim(text) return text:gsub("[%c]+", " "):match("^%s*(.-)%s*$") end
+function Browse.title(book)
+    local original = trim(book.title_zh or "")
+    if original == "" then original = trim(book.title_jp or "") end
+    if original == "" then original = book.title or "未命名作品" end
+    local text = original
+    while text:find("^【") do
+        local rest = text:match("^【.-】%s*(.*)$")
+        if not rest then break end
+        text = rest
+    end
+    text = text:gsub("【[Ww][Ee][Bb]版】.*$", ""):gsub("【旧标题】.*$", "")
+    while text:find("】$") do
+        local main = text:match("^(.*)【.-】$")
+        if not main then break end
+        text = trim(main)
+    end
+    text = trim(text):gsub("〜", "～"):gsub("~", "～"):gsub("%s*～%s*", "～"):gsub("～$", "")
+    return text ~= "" and text or original
+end
+
+local function chapter_count(book)
+    local total, counts = book.total, book.counts or {}
+    if not total then return end
+    local chapters = total .. " 话"
+    if not (counts.sakura and counts.gpt and counts.youdao) then return chapters end
+    local n = math.max(counts.sakura, counts.gpt, counts.youdao)
+    if n == 0 then return "未译 · " .. chapters end
+    if n < total then return "已译 " .. n .. " / " .. chapters end
+    return chapters
+end
+
+function Browse.catalog(book)
+    local card = {title=Browse.title(book), tags={}, rank=book.rank_index}
+    if book.kind == "wenku" then
+        card.caption = (book.volumes_count and (book.volumes_count .. " 卷 · ") or "") .. (book.title_jp or "")
+        return card
+    end
+    for _, tag in ipairs(book.keywords or {}) do
+        if tag ~= "オリジナル" and tag ~= "" then card.tags[#card.tags+1] = zh[tag] or tag end
+    end
+    local source = Meta.sources[book.provider_id]
+    card.left = source and source.label or book.provider_id or ""
+    if not card.rank then
+        card.right = chapter_count(book)
+        if book.type and book.type:find("完结", 1, true) then card.badge = "完结" end
+    end
+    return card
+end
+
+function Browse.shelf(book, tab)
+    local volume = book.kind == "wenku"
+    local n = volume and book.volume_index or book.ordinal
+    local total = volume and book.volumes_count or book.total
+    local unit = volume and " 卷" or " 话"
+    local card = {title=Browse.title(book), cover=volume}
+    if tab == "follow" then
+        card.left = n and ("读到第 " .. n .. " 话") or "读到 —"
+    elseif book.site_only then card.left = "网站记录"
+    elseif n or book.progress then
+        card.left = string.format("第 %s / %s%s", n or "—", total or "—", unit)
+        card.progress = book.ratio or (n and total and total > 0 and n / total or nil)
+    else card.left = "未读" end
+    if tab == "downloaded" then card.right = book.storage
+    elseif book.new_k and book.new_k > 0 then card.badge = "新 " .. book.new_k
+    elseif card.progress then card.right = math.floor(card.progress * 100) .. "%"
+    elseif total and card.left == "未读" then card.right = total .. unit end
+    return card
+end
+
+return Browse
