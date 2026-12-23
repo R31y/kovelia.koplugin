@@ -23,6 +23,14 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.cells[#view.books], "hold")
     for _, row in ipairs(h.top().rows) do assert(row.text ~= "下载", "trusted empty work offered download") end
     h.top():close()
+    local empty = view.books[#view.books].ref
+    h.call(function(cb) h.app.catalog:freshDetail(empty, cb) end)
+    h.ctl{op = "serial", key = "hameln/empty", count = 1}
+    h.tap(view.action_buttons.refresh); view = h.page("发现")
+    h.ctl{op = "clear_log"}; h.tap(view.cells[#view.books], "hold"); assert(#h.log() == 0); h.pick("下载")
+    h.wait(function() return h.top() ~= view end, "formerly empty work")
+    assert(#h.log() == 1 and h.app.catalog:cachedDetail(empty).toc.chapters[1].id == "1")
+    h.page("下载范围 · 连载"):close()
     h.call(function(cb) h.app.session:login("alice", "pw-a", cb) end)
     view = h.page("发现")
     h.choose(view, "level", "R18")

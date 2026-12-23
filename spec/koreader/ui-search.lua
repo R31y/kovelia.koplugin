@@ -128,6 +128,13 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         local ref = view.books[i].ref
         return function() return app.catalog:cachedDetail(ref) end
     end
+    h.ctl{op = "serial", key = "hameln/pick9", title = "并发9", count = 1}
+    h.call(function(cb) app.catalog:freshDetail(view.books[9].ref, cb) end)
+    h.ctl{op = "serial", key = "hameln/pick9", title = "并发9", count = 2}
+    h.ctl{op = "clear_log"}; choose(9)
+    h.wait(function() return h.top() ~= view end, "updated search range")
+    assert(#h.log() == 1 and app.catalog:cachedDetail(view.books[9].ref).toc.chapters[2].id == "2")
+    h.page("下载范围 · 并发9"):close()
     delay(1); choose(2)
     h.wait(function() return h.top() ~= view end, "latest selection")
     assert(h.top().title == "下载范围 · 并发2", "late detail took ownership")

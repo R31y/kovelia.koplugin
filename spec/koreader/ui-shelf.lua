@@ -129,9 +129,58 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             local item = view.lead.book
             assert(item.ref.key == ref.key and item.total == 12 and item.new_k == 2 and math.floor(item.ratio*100) == 83)
         end
-        h.choose(view, "mode", "本机"); view = h.page("书架")
         for _, req in ipairs(h.log()) do assert(not req.path:match("^/api/novel/"), "unexpected detail request") end
         no_io()
+        local function pick(cell, failure)
+            h.ctl{op = "clear_log"}
+            h.tap(cell, "hold")
+            assert(#h.log() == 0)
+            h.pick("下载")
+            h.wait(function() return h.top() ~= view end, "fresh range")
+            assert(#h.log() == 1 and h.log()[1].path == "/api/novel/hameln/501", "short catalog used for download")
+            if failure then
+                assert(h.top().text == "目录刷新失败，请重试", "stale fallback accepted")
+                h.manager:close(h.top())
+            else h.page("下载范围 · 连载") end
+        end
+        local function stale()
+            h.ctl{op = "serial", key = "hameln/501", count = 10}
+            local old = h.call(function(cb) app.catalog:freshDetail(ref, cb) end)
+            h.ctl{op = "serial", key = "hameln/501", count = 12}
+            return old
+        end
+        h.ctl{op = "status", status = 500, prefix = "/api/novel/hameln/501"}
+        pick(view.lead_widget, true)
+        pick(view.lead_widget)
+        h.pick("手动勾选"); local manual = h.page("手动勾选 · 连载")
+        assert(#manual.rows == 12 and manual.rows[12].title == "话12")
+        manual:close()
+        h.tap(view.lead_widget, "hold"); h.pick("下载"); h.pick("全部未读")
+        assert(#h.log() == 1 and h.top().text:find("已选 2 话")); h.confirm(false)
+        local old = stale()
+        local pinned = assert(app.download:enqueue(old, {kind = "range", chapter_ids = old.toc.volumes[1].chapter_ids}))
+        h.wait(function() return store:getJob(pinned.job_id).state == "done" end, "first ten pinned")
+        h.tap(view.chip_buttons.follow); view = h.page("书架")
+        local function cell()
+            for _, c in ipairs(view.cells) do if c.book.ref.key == ref.key then return c end end
+            error("missing serial")
+        end
+        pick(cell()); h.pick("全部未读"); assert(h.top().text:find("实际下载 2 话")); h.confirm(true)
+        local added
+        for _, j in ipairs(store:listJobs(ref.key)) do if j.job_id ~= pinned.job_id then added = j end end
+        assert(added and table.concat(added.spec.chapter_ids, ",") == "11,12", "unread selection")
+        h.wait(function() return h.top() == view and store:getJob(added.job_id).state == "done" end, "new chapters pinned")
+        assert(app.download:removeJob(added.job_id, {account = added.account, remove_files = true}))
+        stale(); h.tap(cell(), "hold"); h.pick("目录")
+        local toc = h.page("目录"); assert(toc.snapshot.total == 12, "short catalog in TOC")
+        h.tap(toc.fill); assert(h.top().text:find("实际下载 2 话")); h.confirm(false); toc:close()
+        stale(); h.tap(cell()); local detail = h.page("作品详情")
+        assert(detail.total == 12, "short catalog in detail")
+        h.tap(detail.buttons.download); h.pick("全部未读"); assert(h.top().text:find("已选 2 话")); h.confirm(false)
+        detail:close(); assert(app.download:removeJob(pinned.job_id, {account = pinned.account, remove_files = true}))
+        h.tap(view.chip_buttons.reading); view = h.page("书架")
+        h.choose(view, "mode", "本机"); view = h.page("书架")
+        print("PASS newer total: failed refresh, manual 12, cached reuse, follow unread 11/12, TOC fill and detail")
         local updated = store:getProgress(ref.key).updated_at
         h.wait(function() return os.time() > updated end, "distinct wenku checkpoint")
         print("PASS newer total: site and merged history retain 10/12, 83%, new 2 with zero detail requests and file probes")
@@ -191,6 +240,16 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(h.shelfRatio(view, book.ref) == web_ratio and h.shelfRatio(view, require("kovelia.domain.identity").book("web", "syosetu", "n200")) == 0,
         "web favorite progress")
     check()
+    for _, c in ipairs(view.cells) do
+        if c.book.novel_id == "501" then
+            h.ctl{op = "serial", key = "hameln/501", count = 10}
+            h.call(function(cb) app.catalog:freshDetail(c.book.ref, cb) end)
+            h.ctl{op = "serial", key = "hameln/501", count = 12}
+            h.tap(c, "hold"); h.pick("下载")
+            h.wait(function() return h.top() ~= view end, "favorite range"); h.pick("全部未读")
+            assert(h.top().text:find("已选 2 话")); h.confirm(false)
+        end
+    end
     h.choose(view, "folder", "收藏夹B")
     view = h.page("书架")
     h.choose(view, "kind", "文库")

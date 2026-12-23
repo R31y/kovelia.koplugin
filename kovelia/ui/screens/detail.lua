@@ -404,10 +404,10 @@ function Detail:update(book)
     self:queueCovers()
 end
 
-function Detail.open(screens, ref)
+function Detail.open(screens, ref, summary)
     local view
     local function render(book) view:update(book) end
-    local function reload() screens:loadWork(view, ref, true, render) end
+    local function reload() screens:loadWork(view, ref, true, render, summary) end
     view = Detail:new{title = "作品详情", back = true, screens = screens, reload = reload, no_pager = ref.kind == "web",
         empty_text = "正在加载…", actions = {{key = "refresh", text = "刷新", icon = "refresh", callback = reload},
             {key = "more", text = "…", callback = function() view:more() end}}}
@@ -416,7 +416,7 @@ function Detail.open(screens, ref)
     end)
     view.on_close = function() unsubscribe(); screens.app.covers:drop(view) end
     screens:showWindow(view)
-    screens:loadWork(view, ref, false, render)
+    screens:loadWork(view, ref, false, render, summary)
     return view
 end
 

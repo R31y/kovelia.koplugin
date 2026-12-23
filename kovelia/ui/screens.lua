@@ -274,11 +274,22 @@ function Screens:load(view, request, render, opts)
     if live() then request(deliver, {cache_only = self.app:isOffline()}) end
 end
 
-function Screens:loadWork(view, ref, refresh, render)
+local function shortCatalog(book, total)
+    return book and book.toc and total and #book.toc.chapters < total
+end
+
+function Screens:loadWork(view, ref, refresh, render, summary)
     local app, catalog = self.app, self.app.catalog
     self:load(view, function(done, opts)
         opts.max_age = refresh and 0 or catalog.MAX_AGE.detail
         local function loaded(book, err, meta)
+            if not opts.cache_only and shortCatalog(book, summary and summary.total) then
+                if meta.cached and not meta.stale and opts.max_age > 0 then
+                    opts.max_age = 0
+                    return catalog:webDetail(ref, loaded, opts)
+                end
+                return done(nil, {code = "TOC_REFRESH_FAILED"})
+            end
             if not book and err and (err.code == "NETWORK_OFFLINE" or opts.cache_only and err.code == "NOT_CACHED") then
                 local local_book, e = app.reading:offlineBook(app:account(), ref)
                 if local_book then return done(local_book) end
@@ -367,6 +378,8 @@ function Screens:cardDownload(book)
     if app:isOffline() then return end
     local Detail = require("kovelia.ui.screens.detail")
     local cached = app.catalog:cachedDetail(ref)
+    local outdated = shortCatalog(cached, book.total)
+    if outdated then cached = nil end
     local action = cached and Detail.downloadAction(self, cached)
     if cached then
         if not action then return end
@@ -386,6 +399,9 @@ function Screens:cardDownload(book)
         if action then return action() end
         app.catalog:freshDetail(ref, function(detail, err)
             if not live() then return end
+            if (outdated and not detail) or shortCatalog(detail, book.total) then
+                return self:error("TOC_REFRESH_FAILED")
+            end
             if not detail then return self:error(err) end
             local open = Detail.downloadAction(self, detail)
             if open then open() else self:notify("没有可下载的内容") end

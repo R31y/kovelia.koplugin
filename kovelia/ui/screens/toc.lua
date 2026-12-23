@@ -154,7 +154,7 @@ function Catalog.open(screens, ref, book)
         view.empty_text = "暂无章节"
         view:populate(true)
     end
-    local function reload() screens:loadWork(view, ref, true, update) end
+    local function reload() screens:loadWork(view, ref, true, update, book) end
     local function locate()
         local ordinal = view.snapshot.current or 1
         local chapter = view.book.toc.chapters[ordinal]
@@ -189,7 +189,7 @@ function Catalog.open(screens, ref, book)
         update(book)
         view.has_data = true
         view:setNotice(book.offline_fallback and {text = "离线 · 仅显示已下载内容"} or screens:offlineNotice())
-    else screens:loadWork(view, ref, false, update) end
+    else screens:loadWork(view, ref, false, update, book) end
     return view
 end
 
