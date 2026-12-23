@@ -74,7 +74,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     view = h.page("书架")
     assert(#view.books == 0 and #view.cells == 0 and view.lead.book.ordinal == 2)
     h.tap(view.lead_widget, "hold"); h.pick("下载")
-    h.page("下载范围"):close(); h.manager:forceRePaint()
+    h.page("下载范围 · 测试网络小说"):close(); h.manager:forceRePaint()
     h.tap(view.lead_button)
     ready()
     assert(h.plugin.port():position().chapter_id == "2")

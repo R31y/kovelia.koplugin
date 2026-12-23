@@ -34,11 +34,11 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.cells[1], "hold")
     assert(#h.log() == 0)
     h.pick("下载")
-    h.wait(function() return h.top().title == "下载范围" end, "web download ranges")
+    h.wait(function() return h.top().title == "下载范围 · 测试网络小说" end, "web download ranges")
     assert(#h.log() == 1 and h.log()[1].path == "/api/novel/hameln/100")
     h.pick("本卷"); assert(h.top().text:find("已选")); h.confirm(false)
     h.tap(view.cells[1], "hold"); h.pick("下载")
-    assert(h.page("下载范围") and #h.log() == 1); h.top():close()
+    assert(h.page("下载范围 · 测试网络小说") and #h.log() == 1); h.top():close()
     print("PASS search: long press fetches only on demand and reuses the cached range picker")
     h.choose(view, "sort", "点击")
     view = h.page("测试")
@@ -46,8 +46,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     view = h.page("测试")
     assert(view.__kovelia_grid and #view.cells == 8 and view.cells[1].child.caption and not view.cells[1].child.progress)
     h.tap(view.cells[1], "hold"); h.pick("下载")
-    h.wait(function() return h.top().title == "选择卷" end, "wenku download volumes")
-    h.pick("第一卷.epub"); assert(h.top().ok_text == "下载"); h.confirm(false)
+    h.wait(function() return h.top().title == "选择卷 · 测试文库" end, "wenku download volumes")
+    h.pick("第一卷.epub"); assert(h.top().ok_text == "下载" and h.top().text:find("测试文库")); h.confirm(false)
     h.plugin:onNetworkDisconnected()
     h.tap(view.cells[1], "hold")
     for _, row in ipairs(h.top().rows) do assert(row.text ~= "下载") end
@@ -110,5 +110,53 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.submit("未缓存")
     view = h.page("未缓存")
     assert(#view.books == 1 and view.notice.text:find("离线", 1, true))
+    h.plugin:onNetworkConnected()
+    local function search(term)
+        h.tap(view.title_button); h.submit(term)
+        return h.page(term)
+    end
+    for i = 1, 11 do h.ctl{op = "serial", key = "hameln/pick" .. i, title = "并发" .. i, count = 2} end
+    view = search("并发")
+    local function choose(i)
+        h.tap(view.cells[i], "hold"); h.pick("下载")
+    end
+    local function delay(i)
+        h.ctl{op = "delay", prefix = "/api/novel/hameln/pick" .. i, seconds = 0.35}
+        choose(i)
+    end
+    local function arrived(i)
+        local ref = view.books[i].ref
+        return function() return app.catalog:cachedDetail(ref) end
+    end
+    delay(1); choose(2)
+    h.wait(function() return h.top() ~= view end, "latest selection")
+    assert(h.top().title == "下载范围 · 并发2", "late detail took ownership")
+    h.pick("本卷"); assert(h.top().text:find("并发2")); h.confirm(true)
+    local jobs = app:account():listJobs()
+    assert(#jobs == 1 and jobs[1].book_key == view.books[2].ref.key, "wrong work queued")
+    h.wait(function() return h.top() == view and app:account():getJob(jobs[1].job_id).state == "done" end, "download")
+    assert(app:clearStorage("page_cache"))
+    h.call(function(done) app.catalog:freshDetail(view.books[8].ref, done) end)
+    delay(1); choose(8)
+    h.page("下载范围 · 并发8"):close()
+    h.wait(arrived(1), "superseded detail")
+    assert(h.top() == view, "cache hit failed to supersede pending download")
+    delay(3); h.tap(view.next_button); h.tap(view.prev_button)
+    h.wait(arrived(3), "page turn")
+    assert(view.page == 1 and h.top() == view, "returned to stale download")
+    delay(4); h.choose(view, "sort", "更新"); h.page("并发")
+    assert(h.top() == view, "filter reused stale download")
+    delay(5); search("并发1")
+    assert(h.top() == view, "query reused stale download")
+    search("并发"); delay(6); local done = arrived(6); view:close()
+    h.wait(done, "closed view"); assert(h.top() == root)
+    for _, user in ipairs({"alice", "bob", "logout"}) do
+        h.tap(h.screens.root.action_buttons.search); h.submit("并发"); view = h.page("并发")
+        delay(7)
+        if user == "logout" then app.session:logout()
+        else h.call(function(cb) app.session:login(user, user == "alice" and "pw-a" or "pw-b", cb) end) end
+        h.wait(function() return view.closed and h.top() == h.screens.root and not h.top().loading end, "account changed")
+    end
+    print("PASS download ownership: latest job, cache hit, return, filter, query, close, account switch and logout")
     print("PASS search: 500 and offline retain results; empty results, first failure and retry are distinct")
 end)

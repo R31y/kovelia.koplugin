@@ -281,6 +281,7 @@ function Grid:onCloseWidget()
     return Shell.onCloseWidget(self)
 end
 function Grid:onPageChanged()
+    self.page_generation = (self.page_generation or 0) + 1
     self:queueCovers()
     -- Fetch the next website page early, from the second-to-last screen.
     if not self._show_partial and self.on_next and self.page >= self:pageCount() - 1 then self.on_next(self, false) end

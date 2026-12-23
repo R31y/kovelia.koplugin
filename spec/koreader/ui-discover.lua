@@ -47,7 +47,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     for _, request in ipairs(h.log()) do assert(not request.path:match("^/api/wenku/"), "decorative detail request") end
     h.call(function(cb) h.app.catalog:wenkuDetail(view.books[1].ref, cb) end)
     h.tap(view.cells[1], "hold"); h.pick("下载")
-    h.page("选择卷"):close(); h.manager:forceRePaint()
+    h.page("选择卷 · 测试文库"):close(); h.manager:forceRePaint()
     h.tap(view.action_buttons.refresh)
     view = h.page("发现")
     assert(view.cells[1].child.caption.text:find("2 卷", 1, true) == 1 and not view.books[2].volumes_count)

@@ -160,7 +160,7 @@ end
 
 local function confirmVolume(screens, book, id, profile)
     local spec = {kind = "wenku", volume_id = id, family_key = id, title = id, profile = profile}
-    screens:confirm("下载「" .. id .. "」？", function()
+    screens:confirm(screens:downloadTitle(book) .. "\n下载「" .. id .. "」？", function()
         local job, e = screens.app.download:enqueue(book, spec)
         if not job then return screens:error(e) end
         screens:notify("已加入下载队列")
@@ -187,7 +187,7 @@ local function volumePicker(screens, book, profiles, downloaded, detail)
             end}
         end
     end
-    if #choices > 0 then return function() screens:menu("选择卷", choices) end end
+    if #choices > 0 then return function() screens:menu("选择卷 · " .. screens:downloadTitle(book), choices) end end
 end
 
 function Detail.downloadAction(screens, book)

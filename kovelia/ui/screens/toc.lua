@@ -40,6 +40,7 @@ local function confirm(screens, book, snapshot, ids, volume, manual)
     if not plan then return screens:error(err) end
     local text = string.format("已选 %d 话 · 跳过已下载 %d 话 · 实际下载 %d 话\n%s · 每册最多 %d 话",
         plan.selected, plan.skipped_downloaded, plan.to_download, plan.packaging_desc, download.limits.max_chapters)
+    text = screens:downloadTitle(book) .. "\n" .. text
     if plan.to_download == 0 then return screens:info(text) end
     screens:confirm(text, function()
         local selected = {}
@@ -76,7 +77,7 @@ local function manualSelection(screens, book, snapshot)
         end
         rows[i] = row
     end
-    view = Rows:new{title = "手动勾选", back = true, rows = rows, footer = footer()}
+    view = Rows:new{title = "手动勾选 · " .. screens:downloadTitle(book), back = true, rows = rows, footer = footer()}
     screens:showWindow(view)
 end
 
@@ -96,7 +97,7 @@ end
 function Catalog.downloadMenu(screens, book, snapshot)
     if snapshot.error then return screens:error(snapshot.error) end
     local function range(kind, n) return function() selectRange(screens, book, snapshot, kind, n) end end
-    screens:menu("下载范围", {
+    screens:menu("下载范围 · " .. screens:downloadTitle(book), {
         {text = "本卷", callback = range("volume")},
         {text = "从当前章起 20 话", callback = range("next_n", 20)},
         {text = "从当前章起 50 话", callback = range("next_n", 50)},

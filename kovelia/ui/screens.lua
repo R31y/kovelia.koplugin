@@ -101,7 +101,7 @@ end
 
 function Screens:dismissOverlays()
     self.generation = self.generation + 1
-    self.open_request, self.root = nil, nil
+    self.open_request, self.download_request, self.root = nil, nil, nil
     local open = {}
     for i = #UIManager._window_stack, 1, -1 do
         local widget = UIManager._window_stack[i].widget
@@ -356,20 +356,36 @@ function Screens:bookList(view, request, options)
     return view
 end
 
+function Screens:downloadTitle(book)
+    local chars = require("util").splitToChars(Meta.workTitle(book))
+    if #chars > 24 then return table.concat(chars, "", 1, 23) .. "…" end
+    return table.concat(chars)
+end
+
 function Screens:cardDownload(book)
     local app, ref = self.app, book.ref
     if app:isOffline() then return end
     local Detail = require("kovelia.ui.screens.detail")
     local cached = app.catalog:cachedDetail(ref)
-    if cached then return Detail.downloadAction(self, cached) end
-    if ref.kind == "web" and book.total == 0 or ref.kind == "wenku" and book.volumes_count == 0 then return end
+    local action = cached and Detail.downloadAction(self, cached)
+    if cached then
+        if not action then return end
+    elseif ref.kind == "web" and book.total == 0 or ref.kind == "wenku" and book.volumes_count == 0 then return end
     local owner = UIManager._window_stack[#UIManager._window_stack].widget
     return function()
-        local account, generation, page = app:account(), self.generation, owner.page
-        app.catalog:freshDetail(ref, function(detail, err)
+        local request, account, generation = {}, app:account(), app.session.generation
+        local list, page, turn = owner.request_id, owner.page, owner.page_generation
+        self.download_request = request
+        local function live()
             local top = UIManager._window_stack[#UIManager._window_stack]
-            if generation ~= self.generation or account ~= app:account() or owner.closed or page ~= owner.page
-                or not top or top.widget ~= owner or app:isOffline() then return end
+            return self.download_request == request and account == app:account() and generation == app.session.generation
+                and not app.session:isTransitioning() and not app:isOffline() and top and top.widget == owner
+                and not owner.closed and list == owner.request_id and page == owner.page and turn == owner.page_generation
+        end
+        if not live() then return end
+        if action then return action() end
+        app.catalog:freshDetail(ref, function(detail, err)
+            if not live() then return end
             if not detail then return self:error(err) end
             local open = Detail.downloadAction(self, detail)
             if open then open() else self:notify("没有可下载的内容") end

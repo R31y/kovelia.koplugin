@@ -86,7 +86,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     view = screens:openToc(web, book); h.page("目录")
     assert(view.snapshot.readable == 2 and view.snapshot.contiguous_to == 1 and view.rows[2].downloaded)
     h.tap(view.toolbar_buttons.download); h.pick("手动勾选")
-    local manual = h.page("手动勾选")
+    local manual = h.page("手动勾选 · " .. screens:downloadTitle(book))
+    assert(manual.title:sub(-3) == "…")
     local group = manual._group
     assert(not manual.footer_button.enabled and manual.footer_button.dimen.h >= K.px(52))
     h.tap(manual._entry_of[1].widget); h.tap(manual._entry_of[2].widget)
@@ -208,7 +209,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         local toc = screens:openToc(ref, work)
         h.wait(function() return h.top() == toc end, "range catalog")
         h.tap(toc.toolbar_buttons.download); h.pick("手动勾选")
-        local selection = h.page("手动勾选")
+        local selection = h.page("手动勾选 · 连载")
         h.tap(selection._entry_of[1].widget); h.tap(selection._entry_of[2].widget)
         h.tap(selection.footer_button); h.confirm(true)
         local a = assert(store:listJobs(ref.key)[1])
