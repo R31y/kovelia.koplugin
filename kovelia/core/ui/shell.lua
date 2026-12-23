@@ -729,7 +729,7 @@ end
 function Shell:paintTo(bb, x, y)
     FocusManager.paintTo(self, bb, x, y)
     -- KOReader paints only uncovered windows: being painted means being visible.
-    if Shell.after_paint then Shell.after_paint(self) end
+    if self.after_paint then self:after_paint() end
 end
 -- Repacking can change the page and the visible books: register the cover queue again.
 function Shell:onSetDimensions()

@@ -141,7 +141,9 @@ end
 function Screens:scheduleCovers(view, books, priorities)
     local page, list, account = view.page, view.books, self.app:account()
     local function alive() return not view.closed and page == view.page and list == view.books and account == self.app:account() end
-    self.app.covers:schedule{id = view, books = books, priorities = priorities, alive = alive,
+    local covers = self.app.covers
+    view.after_paint = #books > 0 and function() covers:onPaint(view) end or nil
+    covers:schedule{id = view, books = books, priorities = priorities, alive = alive,
         depth = function()
             for i = #UIManager._window_stack, 1, -1 do
                 local widget = UIManager._window_stack[i].widget

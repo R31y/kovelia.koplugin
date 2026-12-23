@@ -315,6 +315,14 @@ function Covers:_submit(key, url)
     if not job then finish(nil, e) end
 end
 
+-- A host fullscreen window can close without going through Screens. An unchanged target
+-- needs no stack walk or timer. Defer a newly exposed view until the host finishes painting.
+function Covers:onPaint(id)
+    local view = self._views[id]
+    if not view or self._target == view or self._stopped or self._disabled or not alive(view) then return end
+    self:_arm(0, function() self:_pump() end)
+end
+
 -- A view became visible again (a window above it closed).
 function Covers:wake()
     self:_pump()

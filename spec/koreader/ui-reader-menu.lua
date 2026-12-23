@@ -117,6 +117,43 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(#items[2].sub_item_table == 3 and #items[3].sub_item_table == 2)
     for _, item in ipairs(items[2].sub_item_table) do assert(item.text ~= "日文原文") end
     for _, item in ipairs(items[3].sub_item_table) do assert(item.text ~= "百度" and item.text ~= "GPT") end
+    local function hostCover(show, close)
+        local covers = h.app.covers
+        assert(covers:clear(covers.COVER))
+        local grid = h.screens:openDiscover("wenku"); h.page("发现")
+        local books = {grid.books[1], grid.books[2], grid.books[3]}
+        h.ctl{op = "clear_log"}
+        for i = 1, 2 do h.ctl{op = "delay", prefix = "/img/i" .. i .. ".png", seconds = 0.35} end
+        grid:updateBooks(books, nil, true, true)
+        h.wait(function() return covers:inFlight() == 2 end, "host cover transfers")
+        show(); h.manager:forceRePaint()
+        assert(h.top() ~= grid and h.top().covers_fullscreen)
+        h.wait(function() return covers:inFlight() == 0 and not covers._target end, "host obscured grid")
+        assert(#h.log() == 2 and not covers._timer_cb)
+        for i = 1, 2 do assert(covers:has(covers:coverKey(books[i].cover)) and not grid.cover_widgets[i].widget.has_real_cover) end
+        local previous, updated = h.manager.setDirty, {}
+        h.manager.setDirty = function(manager, widget, mode, region, dither)
+            if widget == grid and mode then
+                assert(dither and region and mode ~= "full", "unexpected full cover refresh")
+                updated[region] = (updated[region] or 0) + 1
+            end
+            return previous(manager, widget, mode, region, dither)
+        end
+        close(); h.manager:forceRePaint()
+        assert(covers._timer_cb or covers._target, "uncovered host view did not wake covers")
+        h.wait(function() return grid.cover_widgets[3].widget.has_real_cover end, "remaining transfer")
+        h.manager.setDirty = previous
+        for _, slot in ipairs(grid.cover_widgets) do
+            assert(slot.widget.has_real_cover and updated[slot.widget.dimen] == 1)
+            updated[slot.widget.dimen] = nil
+        end
+        h.manager:setDirty(grid, "ui"); h.manager:forceRePaint()
+        assert(not next(updated) and #h.log() == 3 and not covers._timer_cb and covers:inFlight() == 0)
+        grid:close(); idle(reader)
+    end
+    hostCover(function() reader.collections:onShowColl() end, function() reader.collections.booklist_menu.close_callback() end)
+    hostCover(function() reader.toc:onShowToc() end, function() reader.toc.toc_menu.close_callback() end)
+    print("PASS host covers: real favorites and TOC, two cached slots and one queued request, one refresh each")
     dispatch("toc")
     assert(not h.screens:hasOpenWindows() and reader.document)
     idle(reader); dispatch("language"); local dialog = h.page("语言与译源")
