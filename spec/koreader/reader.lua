@@ -2812,7 +2812,8 @@ local scenario = function()
         -- (c) Suspend while a wenku job waits for its retry: nothing runs or is written while suspended;
         -- on resume the job runs.
         local saved_wait2 = Download.WENKU_RETRY
-        Download.WENKU_RETRY = {0.5, 0.5}
+        -- The queue clock has whole seconds: a shorter wait can already be due when it is saved.
+        Download.WENKU_RETRY = {2, 2}
         ctl{op = "status", prefix = "/files-temp/wenku/", status = 500, times = 1}
         local before_s = requests("/files%-temp/wenku/")
         local sj = assert(app.download:enqueue(wenku, {kind = "wenku", volume_id = "第二卷.txt", title = "休眠等待"}))
@@ -2822,7 +2823,7 @@ local scenario = function()
         -- Use the plugin's production lifecycle order (ReaderUI.instance.kovelia:onSuspend/onResume).
         ReaderUI.instance.kovelia:onSuspend()
         assert(app.download._timer == nil, "retry timer disarmed on suspend")
-        sleep(1.5)
+        sleep(2.5)
         local while_asleep = app:account():getJob(sj.job_id)
         local save_calls = 0
         for _, c in ipairs(calls_since(save_mark)) do if c:find("saveJob", 1, true) then save_calls = save_calls + 1 end end
