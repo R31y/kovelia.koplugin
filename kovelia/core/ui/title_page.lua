@@ -1,4 +1,4 @@
--- Title page (UX_SPEC 3): the grid image of a work without a cover. Laid out and rasterized once into a
+-- Title page (UX_SPEC 3): the detail image of a work without a cover. Laid out and rasterized once into a
 -- BB8, stored as a BB8+ZSTD block next to the covers (variant "title"); afterwards every display only
 -- decompresses it. The cache key is a fingerprint of every drawing input (titles, source, status,
 -- chapter count, size, font file, renderer version), so a changed input draws a new page.
@@ -12,7 +12,7 @@ local Hash = require("kovelia.core.infra.hash")
 local ZstdBB = require("kovelia.core.infra.zstd_bb")
 
 local TitlePage = {}
-TitlePage.RENDERER = 6
+TitlePage.RENDERER = 7
 TitlePage.RATIO = 1.42
 TitlePage.MAX_LINES = 5
 
@@ -98,7 +98,8 @@ end
 function TitlePage.displayTitle(book)
     local zh = clean(book.title_zh)
     if zh then
-        local main = clean(zh:match("^(.-)～") or zh:match("^(.-)~") or zh)
+        local normalized = zh:gsub("〜", "～"):gsub("~", "～")
+        local main = clean(normalized:match("^(.-)～") or zh)
         return main or zh
     end
     return clean(book.title_jp) or "未命名作品"
@@ -113,7 +114,7 @@ function TitlePage.footer(book)
     return #parts > 0 and table.concat(parts, " · ") or nil
 end
 
--- Compact thumbnail title page (explicitly requested by the 54-unit resume card, or very narrow slots).
+-- Very narrow slots can only accommodate a title.
 local function is_compact(w, min_px, opts)
     if opts and opts.compact then return true end
     return w < math.floor(min_px * 6)
@@ -126,7 +127,7 @@ function TitlePage.key(book, w, h, opts)
     local ref = book.ref or book
     local dpi = Device.screen:getDPI() or 167
     local min_px = font_floor(dpi)
-    local parts = {style.name, style.bg, style.band, style.band_ink, style.ink, tostring(style.rule),
+    local parts = {style.name, style.label or "", style.bg, style.band, style.band_ink, style.ink, tostring(style.rule),
         "r" .. TitlePage.RENDERER, is_compact(w, min_px, opts) and "c" or "f", tostring(w), tostring(h), tostring(dpi),
         ref.kind or "", ref.provider_id or "", TitlePage.displayTitle(book), TitlePage.footer(book) or "",
         s and s.digest or "cfont", tostring(Device.screen:scaleBySize(1000))}
@@ -161,6 +162,15 @@ local function balanced(text, f, bold, width, max_h, ink, bg, max_lines)
     return full
 end
 
+-- Never let TextWidget abbreviate the source or the chapter count mid-word.
+local function fitting_label(text, short, font, ink, width)
+    for _, value in ipairs({text, short}) do
+        local widget = TextWidget:new{text=value, face=font, fgcolor=ink}
+        if widget:getWidth() <= width then return widget end
+        widget:free()
+    end
+end
+
 -- Draws the page into a new BB8 of w x h.
 function TitlePage.draw(book, w, h, opts)
     local spec = style_of(book, opts)
@@ -172,25 +182,29 @@ function TitlePage.draw(book, w, h, opts)
     local dpi = Device.screen:getDPI() or 167
     local min_px = font_floor(dpi)
     local pad = math.max(4, math.floor(w * 0.08))
+    local function framed()
+        bb:paintBorder(0, 0, w, h, Device.screen:scaleBySize(1), Blitbuffer.COLOR_BLACK, 0)
+        return bb
+    end
     if is_compact(w, min_px, opts) then
-        bb:paintBorder(0, 0, w, h, 1, style.ink, 0)
         local title_px = math.max(min_px, math.floor(w * 0.16))
         local tf, real_bold = face(title_px, "title")
         local line_h = math.floor(tf.size * 1.25 + 0.5)
         local lines = math.min(4, math.floor((h - 2 * pad) / line_h))
-        if lines < 1 then return bb end
+        if lines < 1 then return framed() end
         local title = balanced(TitlePage.displayTitle(book), tf, not real_bold, math.max(1, w - 2 * pad),
             lines * line_h, style.ink, style.bg, lines)
         local ts = title:getSize()
         paint_text(title, bb, math.floor((w - ts.w) / 2), math.floor((h - ts.h) / 2), min_px)
-        return bb
+        return framed()
     end
     local band_px = math.max(min_px, math.floor(w * 0.075))
     local band_h = math.floor(band_px * 1.9)
     local footer_text = TitlePage.footer(book)
     local foot_px = math.max(min_px, math.floor(w * 0.07))
-    local foot = footer_text and TextWidget:new{text = footer_text, face = face(foot_px, "footer"), fgcolor = style.ink,
-        max_width = w - 2 * pad}
+    local total = tonumber(book.total)
+    local short = total and total > 0 and string.format("%d 话", total) or nil
+    local foot = fitting_label(footer_text, short, face(foot_px, "footer"), style.ink, w - 2 * pad)
     local foot_h = foot and foot:getSize().h or 0
     local rule_w, rule_h, gap = math.max(8, math.floor(w * 0.16)), math.max(1, math.floor(w / 100)), math.floor(w * 0.05)
     local title_px = math.max(min_px, math.floor(w * 0.12))
@@ -207,10 +221,11 @@ function TitlePage.draw(book, w, h, opts)
     end
     if band_h > 0 then
         bb:paintRect(0, 0, w, band_h, style.band)
-        local band = TextWidget:new{text = style.name, face = face(band_px, "band"), fgcolor = style.band_ink,
-            max_width = w - 2 * pad}
-        local bs = band:getSize()
-        paint_text(band, bb, math.floor((w - bs.w) / 2), math.floor((band_h - bs.h) / 2), min_px)
+        local band = fitting_label(style.name, spec.label, face(band_px, "band"), style.band_ink, w - 2 * pad)
+        if band then
+            local bs = band:getSize()
+            paint_text(band, bb, math.floor((w - bs.w) / 2), math.floor((band_h - bs.h) / 2), min_px)
+        end
         if style.rule then bb:paintRect(pad, band_h - 2, w - 2 * pad, 2, style.band_ink) end
     end
     local tf, real_bold = face(title_px, "title")
@@ -227,7 +242,7 @@ function TitlePage.draw(book, w, h, opts)
         local fs = foot:getSize()
         paint_text(foot, bb, math.floor((w - fs.w) / 2), h - pad - fs.h, min_px)
     end
-    return bb
+    return framed()
 end
 
 -- A fresh BB8 (owned by the caller) of the title page of `book` at width w (height by the grid ratio

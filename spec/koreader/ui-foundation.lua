@@ -202,6 +202,35 @@ do
     print("PASS web_book source mark, translation coverage, rankings and offline strip")
 end
 
+-- Inspect the actual labels at paint time, including fallback names and counts.
+do
+    local w, h = K.px(104), K.px(148)
+    assert(TitlePage.displayTitle{title_zh="书〜副题～附注"} == "书")
+    for _, provider in ipairs({"syosetu", "kakuyomu", "hameln", "alphapolis"}) do
+        local labels, original = {}, TextWidget.paintTo
+        TextWidget.paintTo = function(widget, ...)
+            assert(not widget:isTruncated() and not widget.text:find("…"), "truncated detail label: " .. widget.text)
+            labels[widget.text] = true
+            return original(widget, ...)
+        end
+        local bb = TitlePage.draw({provider_id=provider, title_zh="长书名", type="连载中", total=668}, w, h)
+        TextWidget.paintTo = original
+        local source = Meta.sources[provider]
+        assert(labels[source.name] or labels[source.label], "missing detail source")
+        assert(labels["连载中 · 668 话"] or labels["668 话"], "missing detail footer")
+        for i = 0, K.px(1) - 1 do
+            for x = 0, w - 1 do
+                assert(bb:getPixel(x, i) == K.BLACK and bb:getPixel(x, h-1-i) == K.BLACK, "detail horizontal border")
+            end
+            for y = 0, h - 1 do
+                assert(bb:getPixel(i, y) == K.BLACK and bb:getPixel(w-1-i, y) == K.BLACK, "detail vertical border")
+            end
+        end
+        bb:free()
+    end
+    print("PASS detail borders and complete band/footer labels")
+end
+
 -- A real compressed image from KOReader's resources, delivered into two independent slots.
 do
     local GlobalDB = require("kovelia.services.storage.global_db")
