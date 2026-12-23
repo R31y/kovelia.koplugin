@@ -39,6 +39,47 @@ function Cell:paintTo(bb, x, y)
     end
 end
 
+local opening = "（【「『《〈〔〖［｛“‘([{"
+local closing = "，。、！？：；）】」』…～》〉〕〗］｝”’％,.!?;:)]}%"
+local function previous(s, i)
+    i = i - 1
+    while i > 1 and s:byte(i) >= 128 and s:byte(i) < 192 do i = i - 1 end
+    return i
+end
+local function char(s, i)
+    if i < 1 or i > #s then return "" end
+    return s:match("^.[\128-\191]*", i)
+end
+local function latin(c)
+    if c:match("^%w$") then return true end
+    local b = c:byte()
+    return b and b >= 195 and b <= 200 and c ~= "×" and c ~= "÷"
+end
+local function inWord(s, i)
+    local c = char(s, i)
+    return latin(c) or (c == "'" or c == "-" or c == ".")
+        and latin(char(s, previous(s, i))) and latin(char(s, i+1))
+end
+
+-- Back up from the measured UTF-8 boundary. A word starting at the left edge that still
+-- overflows has to split. Moving left never borrows space from the next column.
+local function lineEnd(s, fitted)
+    local cut = #fitted + 1
+    while cut > 1 do
+        local left = previous(s, cut)
+        local a, b = char(s, left), char(s, cut)
+        if a:match("%s") then cut = left
+        elseif opening:find(a, 1, true) or closing:find(b, 1, true) then cut = left
+        elseif inWord(s, left) and inWord(s, cut) then
+            local start = left
+            while start > 1 and inWord(s, previous(s, start)) do start = previous(s, start) end
+            if start == 1 then break end
+            cut = start
+        else break end
+    end
+    return cut > 1 and cut-1 or #fitted
+end
+
 -- Ask the same shaping engine that paints the line for its exact UTF-8 boundary.
 function Cell:titles(value, x, y, width, size, step, limit)
     self.lines = {}
@@ -47,8 +88,12 @@ function Cell:titles(value, x, y, width, size, step, limit)
         line.truncate_with_ellipsis = i == limit or not line.use_xtext
         if i < limit and line:isTruncated() then
             local prefix = line:getFittedText()
-            if not line.use_xtext then line:free(); line = text(prefix, size, true) end
-            value = value:sub(#prefix+1):gsub("^%s+", "")
+            local last = lineEnd(value, prefix)
+            if last ~= #prefix or not line.use_xtext then
+                line:free()
+                line = text(value:sub(1, last), size, true, K.BLACK, width)
+            end
+            value = value:sub(last+1):gsub("^%s+", "")
         else value = "" end
         self.lines[i] = line
         self:place(line, x, math.max(self.border or 0, y + (i-1)*step + (step-line:getSize().h)/2))

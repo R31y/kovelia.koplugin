@@ -196,6 +196,36 @@ local function within(cell)
 end
 
 do
+    local Cell = require("kovelia.core.ui.book_cell")
+    local function wrapped(title, fit)
+        local probe_text = K.text(fit, {size=15, bold=true})
+        local width = probe_text:getWidth()
+        probe_text:free()
+        local cell = Cell:new{}
+        cell:titles(title, 0, 0, width, 15, K.px(20), 3)
+        local parts = {}
+        for i, line in ipairs(cell.lines) do
+            assert(line:getWidth() <= width, "wrapped line overflow")
+            parts[i] = line:getFittedText()
+        end
+        cell:free()
+        return table.concat(parts, "|")
+    end
+    assert(wrapped("BITTER×SWEET BLOOD", "BITTER×SWEET BL") == "BITTER×SWEET|BLOOD", "word split")
+    for _, word in ipairs({"A-12", "B.C", "it's", "Café"}) do
+        assert(wrapped("测试书名 " .. word, "测试书名 B.") == "测试书名|" .. word, word)
+    end
+    for _, mark in ipairs(require("util").splitToChars("，。、！？：；）】」』…～")) do
+        assert(wrapped("甲乙丙" .. mark .. "丁", "甲乙丙") == "甲乙|丙" .. mark .. "丁", "closing " .. mark)
+    end
+    for _, mark in ipairs(require("util").splitToChars("（【「『")) do
+        assert(wrapped("甲乙" .. mark .. "丙丁", "甲乙" .. mark) == "甲乙|" .. mark .. "丙丁", "opening " .. mark)
+    end
+    assert(wrapped("ABCDEFGHI", "ABCD"):gsub("|", "") == "ABCDEFGHI", "oversized word")
+    print("PASS title wrapping: words, internal punctuation, CJK line boundaries and overlong words")
+end
+
+do
     local books, long = {}, string.rep("超长书名与副标题", 20)
     for i = 1, 20 do
         books[i] = {key=tostring(i), provider_id="syosetu", title_zh=long, type="已完结", total=54321,
