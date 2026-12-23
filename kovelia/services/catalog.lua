@@ -91,7 +91,13 @@ end
 
 function Catalog:rank(params, done, opts)
     self:_fetch({endpoint = "rank", params = params, kind = "rank", max_age = opts and opts.max_age, cache_only = opts and opts.cache_only,
-        call = list_call(self, "catalog", "rank", params)}, done)
+        call = list_call(self, "catalog", "rank", params)}, function(page, err, meta)
+        -- Both ranking feeds use zero for unknown counts, including already cached pages.
+        for _, item in ipairs(page and page.items or {}) do
+            if item.total == 0 then item.total = nil end
+        end
+        done(page, err, meta)
+    end)
 end
 
 function Catalog:folders(done, opts)

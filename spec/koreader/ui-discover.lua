@@ -17,6 +17,12 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         view = h.page("发现")
         assert(view.filter_buttons[option[1]].label.fgcolor == K.BLACK)
     end
+    h.ctl{op = "serial", key = "hameln/empty", count = 0}
+    h.tap(view.action_buttons.refresh); view = h.page("发现")
+    assert(view.books[#view.books].total == 0)
+    h.tap(view.cells[#view.books], "hold")
+    for _, row in ipairs(h.top().rows) do assert(row.text ~= "下载", "trusted empty work offered download") end
+    h.top():close()
     h.call(function(cb) h.app.session:login("alice", "pw-a", cb) end)
     view = h.page("发现")
     h.choose(view, "level", "R18")
@@ -93,6 +99,22 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     for _, tap in ipairs(view.cells) do
         assert(not tap.child.right and not tap.child.badge, "rank must not show a status or 0 话")
     end
+    local function rankDownload(path, id)
+        local record = view.books[1]
+        assert(record.total == nil, "ranking placeholder treated as a chapter count")
+        local before = #h.log()
+        h.tap(view.cells[1], "hold"); assert(#h.log() == before)
+        h.pick("下载")
+        h.wait(function() return h.top() ~= view end, "rank detail")
+        assert(#h.log() == before + 1 and h.log()[before + 1].path == path)
+        h.page("下载范围 · " .. record.title_zh)
+        h.pick("本卷"); h.confirm(true)
+        local jobs = h.app:account():listJobs(record.ref.key)
+        assert(#jobs == 1 and jobs[1].book_key == record.ref.key and jobs[1].spec.chapter_ids[1] == id)
+        h.wait(function() return h.top() == view and h.app:account():getJob(jobs[1].job_id).state == "done" end, "rank job")
+    end
+    h.ctl{op = "serial", key = "syosetu/n0", count = 1, title = "第二部"}
+    rankDownload("/api/novel/syosetu/n0", "1")
     h.choose(view, "type", "异世界转生/转移")
     view = h.page("发现")
     assert(view.filters[3].text == "恋爱")
@@ -116,9 +138,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.choose(view, "provider_id", "Kakuyomu")
     view = h.page("发现")
     assert(not view.filter_buttons.type and view.filters[2].text == "综合" and not view.on_next)
-    h.tap(view.cells[1], "hold")
-    for _, row in ipairs(h.top().rows) do assert(row.text ~= "下载") end
-    h.top():close()
+    rankDownload("/api/novel/kakuyomu/300", "k1")
     view:onNextPage()
     assert(view.page == 1 and #view.books == 1 and view.cells[1].child.left.text == "Kakuyomu" and not view.cells[1].child.right)
     local count = 0
