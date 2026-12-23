@@ -26,9 +26,8 @@ local BACKGROUND_STEPS = {0.50, 1.00}
 -- does not use one up. They apply only while a foreground job is in flight; the pace afterwards stays
 -- INTERACTIVE_STEPS.
 local FOREGROUND_EARLY = {0.03, 0.06}
--- Interactive API responses can be ready within one frame. Move the first look forward
--- without adding a poll or changing the cadence for chapter, cover and download work.
-local INTERACTIVE_EARLY = {0.006, 0.06}
+-- User queries can finish within a frame. Keep the 30 ms deadline for slower responses.
+local INTERACTIVE_EARLY = {0.006, 0.03, 0.06}
 local DEFAULT_MAX_IN_FLIGHT = 32
 local bus_instance_seq = 0
 
@@ -647,6 +646,7 @@ function Bus:submit(op, payload, opts, on_done, on_progress)
         -- The user is waiting for this job: its result is collected at the foreground pace, while the
         -- worker still runs it in its own lane and slot.
         foreground = opts.foreground == true,
+        automatic = opts.automatic,
         shutdown_seq = entry_seq,
         requires_network = opts.requires_network,
     }
@@ -667,7 +667,7 @@ function Bus:_sendReq(job_id, job)
     job.epoch, job.sent = self._epoch, self._reqs_sent
     self._jobs[job_id] = job
     self._in_flight = self._in_flight + 1
-    self:_schedulePoll(job.lane == "interactive" or job.foreground, job.lane == "interactive")
+    self:_schedulePoll(job.lane == "interactive" or job.foreground, job.lane == "interactive" and not job.automatic)
     return true
 end
 

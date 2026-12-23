@@ -11,7 +11,7 @@ function Source.new(opts)
     assert(opts.bus, "Novelia DataSource needs the worker bus")
     local self = setmetatable({bus = opts.bus, caps = Capabilities.resolve(opts.capabilities)}, Source)
     local function call(op, endpoint)
-        return function(_, params, done) return self:_submit(op, endpoint, params, done) end
+        return function(_, params, done, opts) return self:_submit(op, endpoint, params, done, opts) end
     end
     local function api(endpoint) return call("api", endpoint) end
     self.session = {login = call("auth", "auth_login"), refresh = call("auth", "auth_refresh")}
@@ -33,8 +33,8 @@ function Source.new(opts)
         end,
         createFolder = api("folder_create"), renameFolder = api("folder_rename"), deleteFolder = api("folder_delete"),
         -- params.folder_id == nil removes the work from favorites (DELETE ignores the folder).
-        set = function(_, params, done)
-            return self:_submit("api", params.folder_id and "favorite_put" or "favorite_delete", params, done)
+        set = function(_, params, done, opts)
+            return self:_submit("api", params.folder_id and "favorite_put" or "favorite_delete", params, done, opts)
         end,
     }
     self.progress = {
@@ -48,10 +48,10 @@ end
 function Source:sourceId() return "novelia" end
 function Source:capabilities() return self.caps end
 
--- opts.timeout is per request; a job id is returned for cancellation.
-function Source:_submit(op, endpoint, params, done)
+-- Automatic sync shares the interactive slot but does not need a sub-frame poll.
+function Source:_submit(op, endpoint, params, done, opts)
     local payload = {endpoint = endpoint, params = params}
-    return self.bus:submit(op, payload, nil, done)
+    return self.bus:submit(op, payload, opts, done)
 end
 
 return Source

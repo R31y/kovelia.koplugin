@@ -221,6 +221,43 @@ local scenario = function()
     assert(account():getCache(Catalog.historyFirstPageKey()) == nil, "history page 0 invalidated")
     assert(#requests("GET", "/api/user/read-history/paused") == 2, "paused read once per network session (plus the probe)")
 
+    -- One request per sample: the progress already matches and DELETE needs no folder lookup.
+    local function polling()
+        Telemetry.setEnabled(true)
+        results.polling = {}
+        local function callbacks() return Telemetry.snapshot().counters.bus_timer_callbacks or 0 end
+        local function sample(kind, delay, path, start)
+            ctl{op = "delay", prefix = path, seconds = delay / 1000}
+            local before_count, elapsed = callbacks()
+            local count = #server().log
+            local t0 = Telemetry.monotonicNow()
+            start(function() elapsed = (Telemetry.monotonicNow() - t0) * 1000 end)
+            local times = bus._early_at
+            local expected = kind == "query" and {6, 30, 60} or {30, 60}
+            assert(#times == #expected, kind .. " poll count")
+            for i, ms in ipairs(expected) do
+                assert(math.abs((times[i] - times[#times]) * 1000 + 60 - ms) < 0.01, kind .. " poll deadline")
+            end
+            wait_until(function() return elapsed end, 5, kind)
+            local n = callbacks() - before_count
+            assert(#server().log == count + 1 and n > 0 and elapsed >= delay and #account():listOutbox() == 0, kind)
+            results.polling[#results.polling + 1] = {kind = kind, delay_ms = delay, callbacks = n, elapsed_ms = elapsed}
+            print(string.format("PASS polling %s %d ms: %d callbacks %.2f ms", kind, delay, n, elapsed))
+        end
+        for _, delay in ipairs({5, 20, 45}) do
+            sample("query", delay, "/api/novel/hameln/100", function(done) C:freshDetail(HAMELN, done) end)
+            sample("progress", delay, "/api/novel/hameln/100", function(done)
+                assert(S:recordReading(HAMELN, "2", nil, nil, {intent_only = true}))
+                S:flush(done)
+            end)
+            sample("favorite", delay, "/api/user/favored-web/all/hameln/100", function(done)
+                assert(S:setFavorite(HAMELN, nil))
+                S:flush(done)
+            end)
+        end
+    end
+    polling()
+
     -- 3b. Offline: the intent waits; reconnecting replays it.
     bus:onNetworkDisconnected()
     assert(S:recordReading(HAMELN, "3"))

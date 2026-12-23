@@ -22,6 +22,7 @@ local Sync = {}
 Sync.__index = Sync
 
 Sync.MAX_BACKOFF = 3600
+local AUTOMATIC = {automatic = true}
 
 local TRANSIENT = {NETWORK_OFFLINE = true, TIMEOUT = true, SUSPENDED = true, CANCELLED = true,
     WORKER_RESTARTED = true, WORKER_FAILED = true, WORKER_NOT_RUNNING = true, IPC_BACKPRESSURE = true,
@@ -288,7 +289,7 @@ end
 
 function Sync:_readPaused(done)
     if self.paused ~= nil then return done(self.paused) end
-    self.session:call(function(cb) return self.source.progress:paused({}, cb) end, function(v, e)
+    self.session:call(function(cb) return self.source.progress:paused({}, cb, AUTOMATIC) end, function(v, e)
         if v == nil then return done(nil, e) end
         self.paused = v.paused == true
         done(self.paused)
@@ -329,19 +330,19 @@ function Sync:_replayProgress(store, intent, next)
                         {conflict = {book_key = ref_key, site_chapter = site, local_chapter = p.chapter_id}}, next)
                 end
                 if superseded(store, intent) then return settle(store, intent, {state = "pending"}, nil, next) end
-                self.session:call(function(cb) return self.source.progress:write(p, cb) end, function(ok, we)
+                self.session:call(function(cb) return self.source.progress:write(p, cb, AUTOMATIC) end, function(ok, we)
                     if not ok then return settle(store, intent, self:_failure(intent, we, true), nil, next) end
                     -- The site now holds this chapter even if a newer intent replaced it meanwhile.
                     settle(store, intent, {state = "done"}, {always = {baseline = {book_key = ref_key, chapter = p.chapter_id},
                         invalidate = {keys = {Catalog.historyFirstPageKey()}, book_key = ref_key}}}, next)
                 end)
-            end)
+            end, AUTOMATIC)
     end)
 end
 
 function Sync:_readFolders(done)
     if self.folders then return done(self.folders) end
-    self.session:call(function(cb) return self.source.favorites:folders({}, cb) end, function(v, e)
+    self.session:call(function(cb) return self.source.favorites:folders({}, cb, AUTOMATIC) end, function(v, e)
         if not v then return done(nil, e) end
         self.folders = v
         done(v)
@@ -353,7 +354,7 @@ function Sync:_replayFavorite(store, intent, next)
     local p = intent.payload
     local function send()
         if superseded(store, intent) then return settle(store, intent, {state = "pending"}, nil, next) end
-        self.session:call(function(cb) return self.source.favorites:set(p, cb) end, function(ok, we)
+        self.session:call(function(cb) return self.source.favorites:set(p, cb, AUTOMATIC) end, function(ok, we)
             if not ok then return settle(store, intent, self:_failure(intent, we, true), nil, next) end
             settle(store, intent, {state = "done"}, {always = {invalidate = {kinds = {"favorites"}, book_key = intent.target}}}, next)
         end)
@@ -380,7 +381,7 @@ function Sync:_replayFavorite(store, intent, next)
                 return settle(store, intent, {state = "done"}, {invalidate = {kinds = {"favorites"}}}, next)
             end
             check_folder()
-        end)
+        end, AUTOMATIC)
 end
 
 -- One one-shot timer at the earliest retry_wait; none when nothing waits.

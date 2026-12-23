@@ -75,8 +75,8 @@ function Catalog:_fetch(spec, done)
     end)
 end
 
-local function list_call(self, port, method, params)
-    return function(cb) return self.source[port][method](self.source[port], params, cb) end
+local function list_call(self, port, method, params, opts)
+    return function(cb) return self.source[port][method](self.source[port], params, cb, opts and opts.automatic and opts or nil) end
 end
 
 function Catalog:webList(params, done, opts)
@@ -153,7 +153,7 @@ function Catalog:webDetail(params, done, opts)
     if not ok then return done(nil, Errors.new("INVALID_REQUEST", "作品标识无效")) end
     local p = {provider_id = params.provider_id, novel_id = params.novel_id}
     self:_fetch({endpoint = "web_detail", params = p, kind = "detail", book_key = ref.key,
-        max_age = opts and opts.max_age, cache_only = opts and opts.cache_only, call = list_call(self, "catalog", "webDetail", p)},
+        max_age = opts and opts.max_age, cache_only = opts and opts.cache_only, call = list_call(self, "catalog", "webDetail", p, opts)},
         function(detail, err, meta)
             if not detail then return done(nil, err) end
             local toc = self:_withToc(ref, detail)
@@ -170,7 +170,7 @@ function Catalog:wenkuDetail(params, done, opts)
     if not ok then return done(nil, Errors.new("INVALID_REQUEST", "作品标识无效")) end
     local p = {novel_id = params.novel_id}
     self:_fetch({endpoint = "wenku_detail", params = p, kind = "detail", book_key = ref.key,
-        max_age = opts and opts.max_age, cache_only = opts and opts.cache_only, call = list_call(self, "catalog", "wenkuDetail", p)},
+        max_age = opts and opts.max_age, cache_only = opts and opts.cache_only, call = list_call(self, "catalog", "wenkuDetail", p, opts)},
         function(detail, err, meta)
             if not detail then return done(nil, err) end
             done({ref = ref, detail = detail}, nil, meta)
@@ -178,10 +178,10 @@ function Catalog:wenkuDetail(params, done, opts)
 end
 
 -- Fresh detail without a cache answer, for sync read-backs; the result is stored like any other.
-function Catalog:freshDetail(ref, done)
+function Catalog:freshDetail(ref, done, opts)
     local params = {provider_id = ref.provider_id, novel_id = ref.novel_id}
-    if ref.kind == "web" then return self:webDetail(params, done) end
-    return self:wenkuDetail(params, done)
+    if ref.kind == "web" then return self:webDetail(params, done, opts) end
+    return self:wenkuDetail(params, done, opts)
 end
 
 -- Display-only lookups must never save a new grouping state or observe a sync conflict.

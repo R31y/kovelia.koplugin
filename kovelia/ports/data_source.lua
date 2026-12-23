@@ -1,5 +1,5 @@
 -- DataSource port (ARCHITECTURE 1, 3.2): what services may ask of a site. Every method is
--- asynchronous, `method(self, params, done)` with done(value, err), because requests run in the
+-- asynchronous, `method(self, params, done, opts)` (`opts.automatic` for sync) with done(value, err), because requests run in the
 -- worker. Write methods are optional: a source declares them through capabilities, and a capability
 -- other than "verified" means services must neither offer nor send the write.
 local DataSource = {}
