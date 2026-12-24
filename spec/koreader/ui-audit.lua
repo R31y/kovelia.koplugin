@@ -128,9 +128,12 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
                 local box = assert(rect[tap_widget])
                 check(box.y >= body.y and box.y+box.h <= body.y+body.h, "card outside viewport")
                 for _, child in ipairs(tap_widget.child) do
-                    local d = assert(rect[child])
-                    check(d.x >= box.x and d.y >= box.y and d.x+d.w <= box.x+box.w and d.y+d.h <= box.y+box.h,
-                        "card overflow " .. d.path .. " " .. (child.text or ""))
+                    -- An empty text (a ranking names its source above the list) paints nothing.
+                    if child.text ~= "" then
+                        local d = assert(rect[child])
+                        check(d.x >= box.x and d.y >= box.y and d.x+d.w <= box.x+box.w and d.y+d.h <= box.y+box.h,
+                            "card overflow " .. d.path .. " " .. (child.text or ""))
+                    end
                 end
             end
             for _, cell in ipairs(view.cells) do bounds(cell) end

@@ -43,7 +43,10 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(sheet.title == "话1" and sheet.caption == "第 1 / 30 话 · 中文 · Sakura", sheet.title .. sheet.caption)
     assert(texts(sheet) == "语言与译源,作品详情与评论,排版设置,回书架", texts(sheet))
     assert(not sheet.button_widgets[1].enabled and sheet.button_widgets[3].enabled and sheet.area.y > h.screen:getHeight() * 0.4)
-    for _, b in ipairs(sheet.button_widgets) do assert(b.dimen.h >= require("kovelia.core.ui.kit").px(52)) end
+    for i, b in ipairs(sheet.button_widgets) do
+        assert(b.dimen.h >= require("kovelia.core.ui.kit").px(52) and b[1].bordersize > 0, "button " .. i .. " has no outline")
+        assert(b.dimen.h == sheet.button_widgets[1].dimen.h and b.dimen.w == sheet.button_widgets[1].dimen.w, "uneven buttons")
+    end
     h.tap(sheet.button_widgets[3]); at("2")
     sheet = panel(); h.tap(sheet.button_widgets[1]); at("1")
     print("PASS panel: a tap at the bottom, title, position and neighbours")

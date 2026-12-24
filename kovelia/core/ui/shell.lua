@@ -64,11 +64,13 @@ local ICON_DIR = (debug.getinfo(1, "S").source:match("^@(.*)/[^/]*$") or ".") ..
 local PLUGIN_ICONS = {refresh = true, close = true}
 function Shell:_button(label, width, height, callback, o)
     o = o or {}
+    local border = o.border or 0
     local icon_size = o.icon and K.px(T.ICON)
     local plugin_icon = o.icon and PLUGIN_ICONS[o.icon]
     local button = Button:new{text=not o.icon and label or nil, icon=o.icon and (plugin_icon and "check" or o.icon),
         icon_width=icon_size, icon_height=icon_size,
-        width=width, height=height, bordersize=0, radius=0, margin=0, padding=0,
+        -- The host counts the border into the width but adds it to the height.
+        width=width, height=height - 2 * border, bordersize=border, radius=o.radius or 0, margin=0, padding=0,
         text_font_size=o.size or 16, text_font_bold=o.bold or false, enabled=o.enabled ~= false,
         show_parent=self, callback=function() if not self.closed and callback then callback() end end}
     if plugin_icon then

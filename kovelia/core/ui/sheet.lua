@@ -41,12 +41,12 @@ end
 function Sheet:_buttons(inner)
     local line, focus, gap = HorizontalGroup:new{align = "center"}, {}, K.px(8)
     local count = #self.buttons
-    local width, height = math.floor((inner - (count - 1) * gap) / count), K.px(T.HIT_PRIMARY)
+    local width, height = math.floor((inner - (count - 1) * gap) / count), K.px(T.HIT_PRIMARY) + 2 * K.px(2)
     self.button_widgets = {}
     for i, item in ipairs(self.buttons) do
         local enabled = item.callback ~= nil
         local function run() self:close(); item.callback() end
-        local button = item.primary and K.primaryButton{text = item.text, width = width, height = height, size = 16,
+        local button = item.primary and K.primaryButton{text = item.text, width = width, height = height - 2 * K.px(2), size = 16,
             enabled = enabled, show_parent = self, callback = run}
             or self:_button(item.text, width, height, run, {size = 16, bold = true, border = K.px(1), radius = K.px(6), enabled = enabled})
         if i > 1 then line[#line + 1] = K.hspace(gap) end
