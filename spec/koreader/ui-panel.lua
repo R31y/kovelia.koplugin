@@ -48,7 +48,14 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         assert(b.dimen.h == sheet.button_widgets[1].dimen.h and b.dimen.w == sheet.button_widgets[1].dimen.w, "uneven buttons")
     end
     h.tap(sheet.button_widgets[3]); at("2")
+    local function pages() return ReaderUI.instance.document:getPageCount() end
     sheet = panel(); h.tap(sheet.button_widgets[1]); at("1")
+    assert(pages() > 1, "the fixture needs more than one page")
+    assert(ReaderUI.instance.rolling.current_page == 1, "the button leads to the beginning of the previous chapter")
+    sheet = panel(); h.tap(sheet.button_widgets[3]); at("2")
+    quiet(); ReaderUI.instance.rolling:onGotoPage(1); ReaderUI.instance.rolling:onGotoViewRel(-1); at("1")
+    assert(ReaderUI.instance.rolling.current_page == pages(), "a page turn leads to its last page")
+    ReaderUI.instance.rolling:onGotoPage(1)
     print("PASS panel: a tap at the bottom, title, position and neighbours")
 
     -- A look at the newest chapter does not lose the place.

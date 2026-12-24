@@ -98,7 +98,7 @@ function Controller:_hook()
         rolling.onGotoViewRel = function(reader, diff, ...)
             local at_start = reader.view.view_mode == "page" and reader.current_page == 1
                 or reader.view.view_mode == "scroll" and reader.current_pos == 0
-            if diff < 0 and at_start and self:attached() and self.port.publication.kind ~= "wenku" and self:step(-1) then
+            if diff < 0 and at_start and self:attached() and self.port.publication.kind ~= "wenku" and self:step(-1, true) then
                 return true
             end
             return original(reader, diff, ...)
@@ -169,8 +169,9 @@ end
 
 -- Next (1) or previous (-1) chapter: a jump inside the open file when it holds the catalog neighbour,
 -- otherwise another publication. A file that lacks the neighbour (a range packed while a chapter was
--- missing) is not trusted for the order.
-function Controller:step(step)
+-- missing) is not trusted for the order. turned: by a page turn, which goes back to the last page; a
+-- command for the previous chapter means its beginning.
+function Controller:step(step, turned)
     if not self:attached() or self.busy then return true end
     local position = self.port:position()
     local from = position and position.chapter_id
@@ -196,7 +197,7 @@ function Controller:step(step)
             self:_end(op)
             return notice(step > 0 and "已经是最后一话。" or "已经是第一话。")
         end
-        self:_open(op, book, target, {at_end = step < 0})
+        self:_open(op, book, target, {at_end = turned and step < 0})
     end)
     return true
 end
