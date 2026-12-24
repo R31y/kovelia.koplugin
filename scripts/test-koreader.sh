@@ -16,8 +16,13 @@ profile="$repo/.work/native-$suite-$(date +%Y%m%d-%H%M%S)-$$"
 test ! -e "$profile"
 mkdir -p "$profile/plugins"
 ln -s "$repo" "$profile/plugins/kovelia.koplugin"
-# Optional coexistence: install ESJReader next to Kovelia in the same profile.
-if [[ -n "${ESJ_SOURCE_DIR:-}" ]]; then ln -s "$ESJ_SOURCE_DIR" "$profile/plugins/esjzone.koplugin"; fi
+# Optional coexistence: install ESJLeaf (ESJReader until 2026-12-23, module root esjzone) next to Kovelia.
+if [[ -n "${ESJ_SOURCE_DIR:-}" ]]; then
+    ESJ_NAME=$(sed -n 's/^ *name *= *"\([a-z]*\)".*/\1/p' "$ESJ_SOURCE_DIR/_meta.lua")
+    [[ -n "$ESJ_NAME" && -d "$ESJ_SOURCE_DIR/$ESJ_NAME" ]]
+    export ESJ_NAME
+    ln -s "$ESJ_SOURCE_DIR" "$profile/plugins/$ESJ_NAME.koplugin"
+fi
 export KO_HOME="$profile" KO_MULTIUSER=1 KOVELIA_SOURCE_DIR="$profile/plugins/kovelia.koplugin" KOVELIA_EVIDENCE_DIR="$profile"
 export EMULATE_READER_W=${EMULATE_READER_W:-600} EMULATE_READER_H=${EMULATE_READER_H:-800} EMULATE_READER_DPI=${EMULATE_READER_DPI:-167}
 cd "$runtime"

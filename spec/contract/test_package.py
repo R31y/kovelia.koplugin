@@ -55,7 +55,7 @@ class InstalledPackageContract(unittest.TestCase):
                 self.assertIsNone(re.search(r"eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", content))
                 if name.endswith(".lua"):
                     self.assertNotIn("synthetic-password", content)
-                    self.assertNotIn('require("esjzone.', content)
+                    self.assertNotRegex(content, r'require\("esj(zone|leaf)\.')
                     self.assertNotIn('require("novelia.', content)
                     self.assertNotIn("www.esjzone.cc", content)
 

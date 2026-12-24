@@ -135,7 +135,7 @@ end
 if esj_dir then
     local saved = package.path
     package.path = source .. "/?.lua;" .. esj_dir .. "/?.lua;" .. saved
-    local first, second = "kovelia.core.", "esjzone."
+    local first, second = "kovelia.core.", os.getenv("ESJ_NAME") .. "."
     if order == "esj-first" then first, second = second, first end
     for _, prefix in ipairs({first, second}) do
         for _, m in ipairs({"infra.zlib_stream", "infra.hash", "infra.telemetry", "worker.posix_ipc"}) do require(prefix .. m) end
@@ -187,10 +187,10 @@ end
 local K, esj_plugin
 for _, p in ipairs(PluginLoader:loadPlugins()) do
     if p.name == "kovelia" then K = p end
-    if p.name == "esjzone" then esj_plugin = p end
+    if p.name == os.getenv("ESJ_NAME") then esj_plugin = p end
 end
 assert(K, "PluginLoader did not load kovelia")
-assert(not esj_dir or esj_plugin, "ESJReader installed but not loaded")
+assert(not esj_dir or esj_plugin, "ESJLeaf installed but not loaded")
 
 local now = Telemetry.monotonicNow
 local results = {order = esj_dir and order or "kovelia-only"}
@@ -3665,7 +3665,7 @@ local scenario = function()
     assert(p.stats.lookups == lookups and #calls_since(mark) == 0, "foreign book: no lookup, no store call: " .. tostring(p.stats.lookups - lookups) .. " " .. table.concat(calls_since(mark), ","))
     local fc = ReaderUI.instance.kovelia and ReaderUI.instance.kovelia.reader_controller
     assert(not ReaderUI.instance.__kovelia_hooked and not (fc and fc:attached()), "foreign book not hooked")
-    if esj_plugin then assert(ReaderUI.instance.esjzone, "ESJReader instance present") end
+    if esj_plugin then assert(ReaderUI.instance[esj_plugin.name], "ESJLeaf instance present") end
     local foreign_log = #server_log()
     ReaderUI.instance.rolling:onGotoPercent(100)
     ReaderUI.instance.rolling:onGotoViewRel(1)

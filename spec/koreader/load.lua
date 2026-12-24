@@ -1,8 +1,8 @@
 -- Stage 1 native load check.
 -- 1. With ESJ_SOURCE_DIR set, the native layers of both plugins are first loaded in the order given by
---    KVL_ORDER (esj-first | kvl-first) in this fresh process, before PluginLoader runs ESJReader's
+--    KVL_ORDER (esj-first | kvl-first) in this fresh process, before PluginLoader runs ESJLeaf's
 --    main.lua, and each side is asserted to be unloaded when the other loads first.
--- 2. The real PluginLoader then loads kovelia.koplugin (and ESJReader when installed); every module under
+-- 2. The real PluginLoader then loads kovelia.koplugin (and ESJLeaf when installed); every module under
 --    kovelia/ must resolve to a file inside the plugin directory, the shell registers its menu, and the
 --    v0.1 data directory is never created.
 -- luacheck: globals G_defaults G_reader_settings
@@ -24,7 +24,9 @@ local Loader = require("pluginloader")
 
 local KVL_NATIVE = {"kovelia.core.infra.zlib_stream", "kovelia.core.infra.hash", "kovelia.core.infra.telemetry",
     "kovelia.core.worker.posix_ipc"}
-local ESJ_NATIVE = {"esjzone.infra.zlib_stream", "esjzone.infra.hash", "esjzone.infra.telemetry", "esjzone.worker.posix_ipc"}
+local esj_name = os.getenv("ESJ_NAME") or ""
+local esj = esj_name .. "."
+local ESJ_NATIVE = {esj .. "infra.zlib_stream", esj .. "infra.hash", esj .. "infra.telemetry", esj .. "worker.posix_ipc"}
 local SHA_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 local function unloaded(names, who)
     for _, name in ipairs(names) do assert(package.loaded[name] == nil, who .. " module already loaded: " .. name) end
@@ -43,17 +45,17 @@ if esj_dir then
     package.path = source .. "/?.lua;" .. esj_dir .. "/?.lua;" .. saved
     if order == "esj-first" then
         unloaded(KVL_NATIVE, "kovelia"); unloaded(ESJ_NATIVE, "esj")
-        exercise("esjzone.", "ESJ")
+        exercise(esj, "ESJ")
         unloaded(KVL_NATIVE, "kovelia")
         exercise("kovelia.core.", "Kovelia")
     else
         unloaded(ESJ_NATIVE, "esj"); unloaded(KVL_NATIVE, "kovelia")
         exercise("kovelia.core.", "Kovelia")
         unloaded(ESJ_NATIVE, "esj")
-        exercise("esjzone.", "ESJ")
+        exercise(esj, "ESJ")
     end
     -- Both sides keep working after the other one has declared its prototypes.
-    exercise("esjzone.", "ESJ"); exercise("kovelia.core.", "Kovelia")
+    exercise(esj, "ESJ"); exercise("kovelia.core.", "Kovelia")
     package.path = saved
 end
 local native_checked = esj_dir ~= nil
@@ -72,13 +74,13 @@ local loaded = {}
 for _, item in ipairs(Loader:loadPlugins()) do loaded[item.name] = item end
 local found = assert(loaded.kovelia, "PluginLoader did not load kovelia")
 assert(found.path:match("kovelia%.koplugin$"), "unexpected plugin directory " .. tostring(found.path))
-if esj_dir then assert(loaded.esjzone, "ESJReader was installed but PluginLoader did not load it") end
+if esj_dir then assert(loaded[esj_name], "ESJLeaf was installed but PluginLoader did not load it") end
 
 -- Dispatcher registration follows KVL_ORDER too: the other plugin registers first when esj-first.
-if esj_dir and order == "esj-first" then loaded.esjzone:onDispatcherRegisterActions() end
+if esj_dir and order == "esj-first" then loaded[esj_name]:onDispatcherRegisterActions() end
 local registered
 local ok, plugin = Loader:createPluginInstance(found, {ui = {menu = {registerToMainMenu = function(_, p) registered = p end}}})
-if esj_dir and order ~= "esj-first" then loaded.esjzone:onDispatcherRegisterActions() end
+if esj_dir and order ~= "esj-first" then loaded[esj_name]:onDispatcherRegisterActions() end
 assert(ok and registered == plugin, "plugin did not register its menu")
 local items = {}
 plugin:addToMainMenu(items)
@@ -88,8 +90,8 @@ assert(registered_actions.kovelia_open and registered_actions.kovelia_open.event
 assert(registered_actions.kovelia_toc.reader and registered_actions.kovelia_toc.event == "KoveliaOpenToc")
 assert(registered_actions.kovelia_language.reader and registered_actions.kovelia_language.event == "KoveliaSwitchLanguage")
 if esj_dir then
-    assert(registered_actions.esjzone_open and registered_actions.esjzone_open.event ~= registered_actions.kovelia_open.event,
-        "ESJReader actions must coexist with distinct events")
+    assert(registered_actions[esj_name .. "_open"] and registered_actions[esj_name .. "_open"].event ~= registered_actions.kovelia_open.event,
+        "ESJLeaf actions must coexist with distinct events")
 end
 
 -- Each plugin's worker starts from its own plugin directory and answers a ping (real fork -> exec IPC).
@@ -112,7 +114,7 @@ end
 lfs.mkdir(evidence .. "/staging")
 local function kovelia_ping() return bus_ping(require("kovelia.core.worker.bus"), found.path) end
 local function esj_ping()
-    if loaded.esjzone then bus_ping(require("esjzone.worker.bus"), loaded.esjzone.path, {config = {test_mode = true}}) end
+    if loaded[esj_name] then bus_ping(require(esj .. "worker.bus"), loaded[esj_name].path, {config = {test_mode = true}}) end
 end
 local kvl_pong
 if order == "esj-first" then esj_ping(); kvl_pong = kovelia_ping() else kvl_pong = kovelia_ping(); esj_ping() end
@@ -153,7 +155,7 @@ for _, module in ipairs({"core.ui.tokens", "core.ui.kit", "core.ui.rows", "core.
     assert(package.loaded["kovelia." .. module], "missing foundation module: " .. module)
 end
 
--- Without ESJReader the native smoke test runs on the modules just loaded from the plugin path.
+-- Without ESJLeaf the native smoke test runs on the modules just loaded from the plugin path.
 if not native_checked then exercise("kovelia.core.", "Kovelia") end
 assert(not lfs.attributes(DataStorage:getDataDir() .. "/novelia"), "v0.1 data directory was created")
 print(string.format("PASS kovelia load: %d modules from %s, order=%s, esjreader=%s, worker rss=%d KiB, dispatcher ok",

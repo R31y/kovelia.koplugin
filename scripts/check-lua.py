@@ -2,7 +2,7 @@
 
 Layers (ARCHITECTURE 1): ui -> services -> ports <- adapters; services and adapters use core and
 domain; core depends on nothing above it. Only main.lua and kovelia/worker_bootstrap.lua may
-require kovelia.adapters.*. ESJReader and v0.1 namespaces never appear, and every FFI struct the
+require kovelia.adapters.*. ESJLeaf (formerly ESJReader) and v0.1 namespaces never appear, and every FFI struct the
 plugin defines carries the kvl_ prefix so it cannot collide with another plugin in ffi.C.
 """
 import os
@@ -35,7 +35,7 @@ ALLOWED = {
 COMPOSITION_ROOTS = {"main.lua", "kovelia/worker_bootstrap.lua"}
 STANDARD_STRUCTS = {"pollfd"}
 STRUCT_DEF = re.compile(r"\bstruct\s+(\w+)\s*\{")
-FORBIDDEN = re.compile(r"\b(?:esj|ESJ)_\w*|esjzone[./]|\bnovelia[./](?:infra|services|adapters|ui|domain|koreader)\b")
+FORBIDDEN = re.compile(r"\b(?:esj|ESJ)_\w*|esj(?:zone|leaf)[./]|\bnovelia[./](?:infra|services|adapters|ui|domain|koreader)\b")
 LONG_OPEN = re.compile(r"\[(=*)\[")
 
 
