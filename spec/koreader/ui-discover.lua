@@ -6,7 +6,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(view.tab == "web" and view.__kovelia_grid and #view.filters == 5 and not view.dithered)
     assert(view.cols == 2 and view.rows == 5 and #view.cells >= 1 and #view.cover_widgets == 0)
     local card = view.cells[1].child
-    h.wait(function() return card.left.text == "9,636 分" end, "points of the first card")
+    h.wait(function() return card.left.text == "9,636 pt" end, "points of the first card")
     assert(card.right.text == "8 话" and not card.progress)
     assert(view.filters[1].text == "全部来源" and not view.filters[1].non_default)
     assert(view.filters[2].text == "全部类型" and view.filters[4].text == "全部译文")
@@ -104,7 +104,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     view = h.page("发现")
     assert(view.__kovelia_grid and not view.dithered)
     assert(view.books[1].rank_index == 1 and view.cells[1].child.rank.text == "1" and view.filter_buttons.provider_id.label.text:find("成为小说家吧", 1, true)
-        and view.cells[1].child.left.text == "10,000 分", "points, not the source")
+        and view.cells[1].child.left.text == "10,000 pt", "points, not the source")
     assert(not (TitlePage.footer(view.books[1]) or ""):find("0 话", 1, true))
     for i, tap in ipairs(view.cells) do
         local c, kind = tap.child, i % 3

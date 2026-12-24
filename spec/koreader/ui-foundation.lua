@@ -251,7 +251,7 @@ do
         local cell = grid.cells[1].child
         assert(#cell.lines == 3-extra and select(2, cell.lines[#cell.lines]:getFittedText()) == true, "title ellipsis")
         assert(#cell.tags == 2 and cell.tags[1].text == "转生" and cell.tags[2].text == "未知" and #grid.cells[2].child.tags == 0)
-        assert(cell.badge.text == "完结" and cell.left.text == "1,049,888 分" and not cell.left:isTruncated() and not cell.right)
+        assert(cell.badge.text == "完结" and cell.left.text == "1,049,888 pt" and not cell.left:isTruncated() and not cell.right)
         assert(cell.lines[1].cell_y >= cell.left.cell_y + cell.left:getSize().h, "title under the head line")
         assert(cell.tags[1].cell_y >= cell.lines[#cell.lines].cell_y + K.px(14), "tags under the title")
         within(cell)
@@ -310,10 +310,10 @@ do
     end
     local book = {provider_id="syosetu", points=54222, total=54321, counts={gpt=12345, sakura=0, youdao=0}}
     for _, label in ipairs({"已译 12345 / 54321 话", "已译 12345/54321 话", "已译 12345/54321", "已译 12345 话"}) do
-        fit(Browse.catalog(book), "54,222 分", label)
+        fit(Browse.catalog(book), "54,222 pt", label)
     end
     book.counts.gpt = 0
-    fit(Browse.catalog(book), "54,222 分", "未译")
+    fit(Browse.catalog(book), "54,222 pt", "未译")
     book.ordinal, book.storage, book.archived_count = 12345, "受保护归档 1", 1
     for _, label in ipairs({"第 12345 / 54321 话", "第 12345/54321 话", "12345/54321 话", "12345/54321"}) do
         fit(Browse.shelf(book, "downloaded"), label, "受保护归档 1")

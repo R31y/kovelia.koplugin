@@ -57,7 +57,7 @@ end
 local function ranking(extra)
     if type(extra) ~= "string" then return {} end
     local points = extra:match("^([%d,]+)pt")
-    return {points = points and points .. " 分", chapters = tonumber((extra:match("全([%d,]+)エピソード") or ""):gsub(",", ""), 10),
+    return {points = points and points .. " pt", chapters = tonumber((extra:match("全([%d,]+)エピソード") or ""):gsub(",", ""), 10),
         finished = extra:find("完結済", 1, true) ~= nil, short = extra:find("短編", 1, true) ~= nil}
 end
 
@@ -78,7 +78,7 @@ function Browse.catalog(book)
     end
     local kind, said = book.type or "", card.rank and ranking(book.extra) or {}
     -- A ranking counts the points of its period, other lists show all of them (looked up afterwards).
-    card.left = card.rank and (said.points or "") or book.points and grouped(book.points) .. " 分" or ""
+    card.left = card.rank and (said.points or "") or book.points and grouped(book.points) .. " pt" or ""
     -- The site has not fetched every ranked work: without a count there is nothing to say about translations.
     local total = (book.total or 0) > 0 and book.total or not card.rank and book.total or nil
     local counts = book.counts or {}

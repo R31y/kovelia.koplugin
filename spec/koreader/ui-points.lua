@@ -23,7 +23,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     view.refreshHeads = function(...) heads = heads + 1; return refresh(...) end
     assert(left(view, 1) == "" and view.cells[1].child.right.text == "2 话", "the list does not wait for points")
     settled(view)
-    for i = 1, 10 do assert(left(view, i) == "9,636 分", i) end
+    for i = 1, 10 do assert(left(view, i) == "9,636 pt", i) end
     assert(heads <= 3, "drawn card by card: " .. heads)
     -- This screen and the next, each once, without the account.
     local seen = {}
@@ -33,17 +33,17 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(#asked() == 20, #asked())
     local cell = view.cells[1].child
     assert(cell.left.cell_x + cell.left:getWidth() <= cell.right.cell_x and cell.left:getSize().w > 0)
-    view:onNextPage(); assert(left(view, 1) == "9,636 分", "known before the page is turned"); view:close()
+    view:onNextPage(); assert(left(view, 1) == "9,636 pt", "known before the page is turned"); view:close()
     print("PASS points: one screen ahead, anonymous, drawn together")
 
     -- Remembered; asked again after a day; an old value is shown meanwhile.
     h.wait(function() return app.points:inFlight() == 0 end, "idle"); h.ctl{op = "clear_log"}
     app.points._known = nil
-    screens:openTag("web", {"分数"}, "分数"); view = h.page("标签：分数"); assert(left(view, 1) == "9,636 分")
+    screens:openTag("web", {"分数"}, "分数"); view = h.page("标签：分数"); assert(left(view, 1) == "9,636 pt")
     h.manager:forceRePaint(); local t = app.clock() + 1; h.wait(function() return app.clock() > t end, "a moment")
     assert(#asked() == 0, "asked again within a day"); view:close()
     local fresh = Points.FRESH; Points.FRESH = -1
-    screens:openTag("web", {"分数"}, "分数"); view = h.page("标签：分数"); assert(left(view, 1) == "9,636 分")
+    screens:openTag("web", {"分数"}, "分数"); view = h.page("标签：分数"); assert(left(view, 1) == "9,636 pt")
     h.wait(function() return #asked() >= 1 end, "refreshed"); view:close(); Points.FRESH = fresh
     h.wait(function() return app.points:inFlight() == 0 end, "idle")
 
