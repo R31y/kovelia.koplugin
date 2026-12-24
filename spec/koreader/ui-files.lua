@@ -32,6 +32,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         error("file not listed: " .. pub.title)
     end
     local function kept(pub) return store:getPublication(pub.pub_id) and app.library:exists(pub.path) end
+    local function gone(pub) return not store:getPublication(pub.pub_id) and not app.library:exists(pub.path) end
 
     -- Two parts of one task, with an update of both waiting.
     queue.limits.max_chapters = 2
@@ -44,7 +45,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local view = files("分册")
     choose(view, all[1], "删除")
     assert(h.top().text:find("将删除 1 个文件", 1, true), h.top().text); h.confirm(true)
-    assert(not kept(all[1]) and kept(all[2]) and state(task) == "queued", "only the chosen part; the update stays")
+    assert(gone(all[1]) and kept(all[2]) and state(task) == "queued", "only the chosen part; the update stays")
     assert(#view.rows == 1 and view.rows[1].pub.pub_id == all[2].pub_id)
     -- The list follows the task while it is open.
     queue:resume(); finished(task)
@@ -71,7 +72,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     all = pubs(grown); assert(#all == 2 and #all[1].chapters == 5 and #all[2].chapters == 4)
     view, manager = files("更新")
     choose(view, all[1], "删除"); h.confirm(true)
-    assert(not kept(all[1]) and kept(all[2]) and state(task) == "done", "the older version stays readable")
+    assert(gone(all[1]) and kept(all[2]) and state(task) == "done", "the older version stays readable")
     view:close()
 
     -- What arrives while the question is open was not asked about.
@@ -79,7 +80,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local question = h.top(); assert(question.text:find("将删除 1 个文件", 1, true))
     local late = assert(queue:enqueue(grown, {kind = "range", title = "后来的", chapter_ids = {"5"}})); finished(late)
     h.confirm(true)
-    assert(not kept(all[2]) and #pubs(grown) == 1 and state(late) == "done", "a file finished meanwhile was deleted")
+    assert(gone(all[2]) and #pubs(grown) == 1 and kept(pubs(grown)[1]) and pubs(grown)[1].chapters[1].chapter_id == "5" and state(late) == "done", "a file finished meanwhile was deleted")
     print("PASS files: versions are separate and a confirmation covers only what it named")
 
     -- Giving up a task keeps what is on the device.
@@ -92,4 +93,52 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(not state(late) and kept(old), "cancelling an update deleted the previous file")
     queue:resume(); manager:close()
     print("PASS files: cancelling a task keeps finished files")
+
+    -- "Will stay" holds even when the reason for it is gone at the time of the answer, and new protection counts.
+    local promise = work("承诺", 2); finished(volume(promise))
+    local pub, protected, original = pubs(promise)[1], true, app.library.is_protected
+    app.library.is_protected = function(path) if path == pub.path then return protected end return original(path) end
+    view = files("承诺"); choose(view, pub, "删除")
+    assert(h.top().text:find("将删除 0 个文件", 1, true) and h.top().text:find("1 个文件会保留", 1, true), h.top().text)
+    protected = false; h.confirm(true); assert(kept(pub) and not store:getPublication(pub.pub_id).archived, "a promised file was deleted")
+    choose(view, pub, "删除"); assert(h.top().text:find("将删除 1 个文件", 1, true)); protected = true; h.confirm(true)
+    assert(kept(pub) and store:getPublication(pub.pub_id).archived, "protection that came later was ignored")
+    app.library.is_protected = original; view:close(); h.top():close()
+    print("PASS files: a promise to keep a file holds until the end")
+
+    -- Given up while the worker packs: nothing stays behind that no file uses.
+    local packed = work("打包", 3)
+    local pack, cancelled = app.reading.pack, false
+    app.reading.pack = function(self, ...)
+        local result = pack(self, ...)
+        cancelled = true
+        for _, f in ipairs(store:allFragments()) do if f.book_key == packed.ref.key then assert(app.library:exists(f.path)) end end
+        h.manager:nextTick(function()
+            local job = store:listJobs(packed.ref.key)[1]
+            Downloads.cancel(screens, job, "打包", function() end); h.manager:forceRePaint(); h.confirm(true)
+            for _, f in ipairs(store:allFragments()) do if f.book_key == packed.ref.key then assert(app.library:exists(f.path), "taken from the worker") end end
+        end)
+        return result
+    end
+    volume(packed)
+    h.wait(function() return cancelled and #store:listJobs(packed.ref.key) == 0 and app.bus:inFlightCount() == 0 and not next(app.reading.pack_pins) end, "cancelled pack")
+    app.reading.pack = pack
+    for _, f in ipairs(store:allFragments()) do assert(f.book_key ~= packed.ref.key, "fragment left behind") end
+    assert(#pubs(packed) == 0)
+    print("PASS files: cancelling during packing leaves nothing behind")
+
+    -- The number in the catalog is the number of marks in it, not what reading left in the cache.
+    local mixed = work("混合", 4)
+    finished(assert(queue:enqueue(mixed, {kind = "range", title = "一话", chapter_ids = {"1"}})))
+    h.call(function(cb) app.reading:openChapter(mixed, "2", {}, cb) end)
+    view = screens:openToc(mixed.ref, mixed); h.page("目录")
+    local marks = 0
+    for _, row in ipairs(view.rows) do if row.downloaded then marks = marks + 1 end end
+    assert(marks == 1 and view.snapshot.downloaded == 1 and view.snapshot.readable == 2)
+    local function drawn(widget, text)
+        if type(widget.text) == "string" and widget.text:find(text, 1, true) then return true end
+        for _, child in ipairs(widget) do if type(child) == "table" and drawn(child, text) then return true end end
+    end
+    assert(drawn(view, "已下载 1 / 4 话 · 断网可连续读到第 2 话"), "catalog summary")
+    print("PASS files: downloaded and readable are counted apart")
 end)

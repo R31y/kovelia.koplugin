@@ -82,6 +82,12 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     list:onNextPage(); h.wait(function() return list.page == page + 1 and not list.loading end, "the list still continues")
     print("PASS return: list page and detail after crossing chapters, no list request")
 
+    -- Loading the same document again (a changed setting) is not another book.
+    view = screens:openDetail(ref); h.page("作品详情")
+    read(view.primary):reloadDocument()
+    h.wait(function() return ReaderUI.instance and h.plugin.port().ready end, "reloaded")
+    ReaderUI.instance:onHome(); view = closed("发现>作品详情", "reloaded"); view:close()
+
     -- The menu's file browser button, from the catalog.
     view = screens:openDetail(ref); h.page("作品详情")
     h.tap(view.buttons.toc)

@@ -405,7 +405,7 @@ end
 function Library.matchesDownload(pub, scope)
     if not scope then return true end
     if scope.pub_id then return pub.pub_id == scope.pub_id end
-    if scope.pub_ids then return scope.pub_ids[pub.pub_id] == true end
+    if scope.pub_ids then return scope.pub_ids[pub.pub_id] ~= nil end
     if scope.profile_key and scope.profile_key ~= pub.profile_key then return false end
     if scope.volume_id then return pub.kind == "wenku" and pub.family_key == scope.volume_id end
     return scope.family_key and pub.kind == scope.kind and pub.family_key:match("^(.*)#%d+$") == scope.family_key
@@ -435,7 +435,10 @@ function Library:removeBookDownloads(store, book_key, scope)
     if not pubs then return nil, e end
     local result = {deleted = 0, archived = 0}
     for _, pub in ipairs(pubs) do
-        if pub.pinned and Library.matchesDownload(pub, scope) then
+        -- pub_ids: "delete" or "keep" as the user was told. A file promised to stay is only ever archived,
+        -- also when what protected it is gone by now.
+        local promised = scope and scope.pub_ids and scope.pub_ids[pub.pub_id] == "keep" and not self.is_protected(pub.path)
+        if pub.pinned and Library.matchesDownload(pub, scope) and not promised then
             -- Recheck protection at retirement, not at preview time. Never remove a checkpoint.
             local ok, re, protected = self:_retire(store, pub)
             if not ok then return nil, re end

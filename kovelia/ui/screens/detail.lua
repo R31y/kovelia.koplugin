@@ -352,7 +352,7 @@ function Detail:_primary(w)
             label, sub = again and "继续读日文原文 · 第 " .. start .. " 话" or "读日文原文", "还没有中文译文"
         else
             label = again and "继续读第 " .. start .. " 话" or "从第 " .. start .. " 话开始读"
-            if again and self.resumes_original then sub = "日文原文" end
+            if again then sub = self.local_mode or self.resumes_original and "日文原文" or sub end
         end
         if not enabled then label, sub = "还没有章节", nil end
     else
@@ -363,10 +363,9 @@ function Detail:_primary(w)
         end
         if start then
             label = (start == self.current and "继续读 " or "开始读 ") .. Volume.label(self.book.detail.volumes[start])
-            -- Offline the version read last is opened, whatever the settings say.
-            if not self.profiles[start] and not self.screens.app:isOffline() then
-                enabled, sub = false, self.errors[start] and Messages.text(self.errors[start])
-            end
+            if self.local_mode then sub = self.local_mode
+            elseif self.local_missing then enabled, sub = false, "本机没有可以读的文件"
+            elseif not self.profiles[start] then enabled, sub = false, self.errors[start] and Messages.text(self.errors[start]) end
         else
             local err = self.errors[1]
             enabled, sub = false, nil
@@ -554,6 +553,15 @@ function Detail:update(book)
             if volume.volume_id == target then self.current = i end
             if self.downloaded[i] then self.download_count = self.download_count + 1 end
         end
+    end
+    -- Without a network the version read last is opened, whatever the settings say: name that one.
+    self.local_mode, self.local_missing = nil, nil
+    if self.current and app:isOffline() then
+        local progress = store:getProgress(ref.key)
+        local target = self.screens:resumeTarget(progress)
+        local pub, _, profile = app.reading:offlinePublication(store, book, target, progress.position)
+        self.local_missing = not pub
+        for _, m in ipairs(Meta.modes) do if pub and m[1] == profile.mode then self.local_mode = m[2] end end
     end
     self.cover_book = {ref = ref, title_zh = d.title_zh, title_jp = d.title_jp, type = d.type,
         total = book.toc and self.total, cover = d.cover}

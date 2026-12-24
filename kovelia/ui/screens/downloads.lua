@@ -61,8 +61,8 @@ function Downloads.remove(screens, key, title, reload, scope)
     local preview, err = app.library:removalPreview(store, key, scope)
     if not preview then return screens:error(err) end
     local bytes, ids = 0, {}
-    for _, pub in ipairs(preview.delete) do bytes, ids[pub.pub_id] = bytes + pub.bytes, true end
-    for _, pub in ipairs(preview.archive) do ids[pub.pub_id] = true end
+    for _, pub in ipairs(preview.delete) do bytes, ids[pub.pub_id] = bytes + pub.bytes, "delete" end
+    for _, pub in ipairs(preview.archive) do ids[pub.pub_id] = "keep" end
     local text = string.format("删除《%s》的下载？\n将删除 %d 个文件（%s）。", title, #preview.delete, Downloads.size(bytes))
     if preview.protected_count > 0 then
         text = text .. "\n有书签、标注或正在读的 " .. preview.protected_count .. " 个文件会保留。"
@@ -87,7 +87,9 @@ function Downloads.cancel(screens, job, title, reload)
     screens:confirm("取消《" .. title .. "》的这个下载？\n已经下载好的文件会保留。", function()
         local ok, e = app.download:removeJob(job.job_id, {account = job.account})
         if not ok then screens:error(e)
-        else app.library:collectFragments(app:account()) end
+        elseif not app.library:collectFragments(app:account()) then
+            io.stderr:write("kovelia: unused chapter fragments stay until the next maintenance\n")
+        end
         reload()
     end, {ok_text = "取消下载", cancel_text = "返回"})
 end

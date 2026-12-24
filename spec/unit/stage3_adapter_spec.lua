@@ -194,7 +194,7 @@ return function(t)
         t.eq(c.created_at, 1798046206); t.eq(c.replies[1].created_at, 1709164800); t.eq(c.replies[2].created_at, 1)
         t.eq(c.replies[2].content, "该评论已删除"); t.ok(not pcall(Models.comments, {total = 1, items = {{id = 1, content = "a", replies = {items = {{}}}}}}, {}))
         for _, at in ipairs({"昨天", "2026-02-29T12:00:00Z", "2026-02-31T12:00:00Z", "2026-13-01T00:00:00Z", "2026-01-01T25:00:00Z",
-            "2026-01-01T12:00:00..12Z", "2026-00-10T00:00:00Z", "2026-01-00T00:00:00Z", 5}) do
+            "2026-01-01T12:00:00..12Z", "2026-01-01T12:00:00.Z", "2026-01-01T12:00:00123Z", "2026-01-01T12:00:60Z", "2026-00-10T00:00:00Z", "2026-01-00T00:00:00Z", 5}) do
             t.eq(Models.comments({total = 1, items = {{id = 1, content = "a", createdAt = at}}}, {}).items[1].created_at, nil, tostring(at))
         end
         t.eq(Models.comments({total = 1, items = {{id = 1, content = "a", createdAt = "2000-02-29T00:00:00.5Z"}}}, {}).items[1].created_at, 951782400)

@@ -134,10 +134,30 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(#sheet.rows == 16 and sheet.rows[1].value == "✓"); h.pick(many[16])
     list = h.page("标签：" .. many[1] .. "、" .. many[16]); assert(#list.books == 2)
     h.tap(list.chip_action_button); h.pick(many[1]); list = h.page("标签：" .. many[16]); assert(#list.books == 2)
+    -- A first tag that leaves no room for the way to the others gives way to it.
+    local wide = ("長"):rep(34)
+    h.ctl{op = "serial", key = "hameln/wide", count = 1, title = "己", tags = {wide, "短い", "別の"}}
+    screens:openTag("web", {wide, "短い", "別の"}, wide); list = h.page("标签：" .. wide)
+    local first, action = list.chip_buttons[wide], list.chip_action_button
+    assert(action and action.dimen.x + action.dimen.w <= list.width and (not first or first.dimen.x + first.dimen.w <= action.dimen.x), "chips overlap")
+    h.tap(action); h.pick("別の"); list = h.page("标签：" .. wide .. "、別の"); assert(#list.books == 1); list:close()
+
+    -- More than one page of the website, narrowed, read from and continued.
+    for i = 1, 25 do h.ctl{op = "serial", key = "hameln/m" .. i, count = 1, title = "多" .. i, tags = {"多い", i <= 23 and "共通" or "他"}} end
+    screens:openTag("web", {"多い", "共通"}, "多い"); list = h.page("标签：多い")
+    h.tap(list.chip_buttons["共通"]); list = h.page("标签：多い、共通"); assert(#list.books == 20 and list.on_next)
+    while list.page < 3 do local page = list.page; list:onNextPage(); h.wait(function() return not list.loading and list.page > page end, "next page") end
+    assert(#list.books == 23 and list.page == 3)
+    local shown = list.cells[1].book.ref.key
+    h.tap(list.cells[1]); h.tap(h.page("作品详情").primary); h.reader():onHome()
+    h.wait(function() return h.top().title == "作品详情" and not h.top().loading end, "detail again"); h.top():close()
+    h.plugin = require("apps/filemanager/filemanager").instance.kovelia
+    list = h.page("标签：多い、共通")
+    assert(#list.books == 23 and list.page == 3 and list.cells[1].book.ref.key == shown and list.chip_buttons["多い"])
+    assert(#app.search:history("web") == 1, "tag searches stay out of the history"); list:close()
     local Search = require("kovelia.ui.screens.search")
     for tag, ok in pairs({["A&B"] = true, ["C++"] = true, ["#100%"] = true, ["空 白"] = false, ["空　白"] = false, ["空\194\160白"] = false,
         ["空\226\128\137白"] = false, ["a$"] = false, ["-a"] = false, [""] = false}) do assert(Search.isTag(tag) == ok, tag) end
-    list:close(); h.top():close()
     print("PASS tags: the ones that do not fit can still be chosen")
 
     -- A note on a sheet is part of it.

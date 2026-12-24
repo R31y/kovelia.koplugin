@@ -573,10 +573,10 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, 
     -- Over an open reader its own place counts: the last checkpoint may be older.
     local reader = explicit and self.reader_at and self.reader_at()
     local before = explicit and ref.kind == "web" and (reader and reader.book_key == ref.key and reader or account:getProgress(ref.key))
-    ReaderPort.navigate()
+    local navigation = ReaderPort.navigate()
     self.open_request, self.download_request = request, nil
     local function live()
-        return self.open_request == request and generation == self.generation and account == app:account()
+        return self.open_request == request and navigation == ReaderPort.navigation() and generation == self.generation and account == app:account()
             and session_generation == app.session.generation and not app.session:isTransitioning() and (not view or not view.closed)
     end
     local function open(detail, err, meta)
@@ -658,10 +658,10 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, 
                 if on_change then on_change() end
             end
             -- A jump moves the place to continue from; the reading panel offers the way back.
-            if before and before.chapter_id and before.chapter_id ~= target then app:leftAt(ref.key, before.chapter_id) end
+            local left = before and before.chapter_id and before.chapter_id ~= target and before.chapter_id
             self:remember()
             self:exit()
-            ReaderPort.open(pub, {user = true,
+            ReaderPort.open(pub, {user = true, arrived = left and function() app:leftAt(ref.key, left) end or nil,
                 context = (detail.toc or ref.kind == "wenku") and detail or nil,
                 chapter_id = ref.kind == "web" and not restored and target or nil})
             if on_opened then on_opened(pub) end

@@ -72,11 +72,12 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.primary); h.reader(); h.wait(at("1"), "translated chapter")
     h.ctl{op = "status", prefix = "/api/novel/hameln/broken/chapter/2", status = 500, times = 9}
     local reader = current()
+    local Notification, before = require("ui/widget/notification"), {}
+    for _, w in ipairs(h.manager._window_stack) do before[w.widget] = true end
     controller():step(1)
     h.wait(function() return not controller():_busy() end, "failed chapter")
-    local Notification = require("ui/widget/notification")
     local told
-    for _, w in ipairs(h.manager._window_stack) do if getmetatable(w.widget) == Notification and w.widget.text ~= "" then told = w.widget end end
+    for _, w in ipairs(h.manager._window_stack) do if not before[w.widget] and getmetatable(w.widget) == Notification and w.widget.text ~= "" then told = w.widget end end
     assert(told, "a failed chapter says so"); h.manager:close(told)
     assert(current() == reader and port():position().chapter_id == "1")
     reader:onClose()
@@ -108,6 +109,16 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     view = detail(wenku)
     assert(view.current == 1 and not view.primary.enabled and view.primary.subtext and view.primary.subtext ~= "日文原文", view.primary.subtext)
     view:close()
+    -- Without a network the file read last opens, in its own language; without that file nothing can.
+    h.plugin:onNetworkDisconnected()
+    view = detail(wenku); local last = app:account():getProgress(wenku.key).position.pub_id
+    assert(view.primary.enabled and view.primary.subtext == "中文", view.primary.subtext)
+    h.tap(view.primary); h.reader(); assert(port().publication.pub_id == last); current():onClose()
+    local pub = app:account():getPublication(last); assert(os.rename(pub.path, pub.path .. ".away"))
+    -- A new reader or file browser asks the host for the state of the network.
+    h.plugin:onNetworkDisconnected()
+    view = detail(wenku); assert(not view.primary.enabled and view.primary.subtext == "本机没有可以读的文件", view.primary.subtext); view:close()
+    assert(os.rename(pub.path .. ".away", pub.path)); h.plugin:onNetworkConnected()
 
     -- Read in the original although a translation exists: shelf, button and the file opened agree.
     h.ctl{op = "serial", key = "hameln/both", count = 2, title = "两种"}

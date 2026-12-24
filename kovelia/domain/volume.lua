@@ -67,7 +67,7 @@ local function tokens(text)
             out[#out + 1] = {text = digits, number = tonumber(digits), first = first, last = last}
         elseif part then
             last = i + 5
-            out[#out + 1] = {text = text:sub(i, i + 2), first = i, last = last}
+            out[#out + 1] = {text = text:sub(i, i + 2), counted = true, first = i, last = last}
         elseif first then
             if text:sub(last, last) == "." then last = last - 1 end
             out[#out + 1] = {text = text:sub(first, last), number = tonumber(text:sub(first, last)), first = first, last = last}
@@ -125,6 +125,20 @@ local function katakana(text)
     return text ~= ""
 end
 
+-- A bonus by itself (購入特典SS), not a volume that comes with one (特典SS付き).
+local function bonus(text)
+    if text:find("^『") then return true end
+    for _, word in ipairs({"特典", "ショートストーリー"}) do
+        local _, last = text:find(word, 1, true)
+        if last then
+            local rest = text:sub(last + 1)
+            for _, with in ipairs({"付", "つき", "入り", "収録", "同梱", "版"}) do if rest:find(with, 1, true) then return false end end
+            return true
+        end
+    end
+    return false
+end
+
 local function analyze(volumes, work_title)
     local title, parsed = tokens(clean(work_title or "")), {}
     for i, volume in ipairs(volumes) do
@@ -135,7 +149,7 @@ local function analyze(volumes, work_title)
         local shared = common(list, title)
         parsed[i] = {volume = volume, site = i, text = text, list = list, shared = shared,
             -- Shop bonus stories name the volume they came with.
-            extra = text:find("^『") ~= nil or text:find("ショートストーリー", 1, true) ~= nil,
+            extra = bonus(text),
             matched = #title > 0 and shared >= math.min(4, #title)}
     end
     for i, p in ipairs(parsed) do
@@ -156,7 +170,7 @@ local function analyze(volumes, work_title)
         end
         for n = from, #p.list do
             local token = p.list[n]
-            if token.number and token.number < 1000 or n == #p.list and n > 1 and PARTS[token.text] then
+            if token.number and token.number < 1000 or n == #p.list and (n > 1 or token.counted) and PARTS[token.text] then
                 p.number, p.at, p.base = token.number or PARTS[token.text], n, base(p.list, n - 1)
                 p.part = not token.number and token.text
                 break

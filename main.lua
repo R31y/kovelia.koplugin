@@ -181,6 +181,8 @@ function Kovelia.app()
         shared_app:onAccountChange(function()
             require("kovelia.core.koreader.reader_port").onAccountChanged()
             if shared_port then shared_port:accountChanged() end
+            -- Back on the account whose file is still open: it is read, recorded and navigated again.
+            if active_controller and shared_app:account() then active_controller:onReaderReady() end
         end)
     end
     return shared_app
@@ -281,7 +283,12 @@ function Kovelia:onCloseDocument()
     self:_reader("onCloseDocument")
     if active_controller == self.reader_controller then active_controller = nil end
 end
-function Kovelia:onKoveliaPendingTarget() self:_reader("onPendingTarget"); return true end
+function Kovelia:onKoveliaPendingTarget()
+    local c = self.reader_controller
+    if c and not c:attached() then c:onReaderReady() end
+    self:_reader("onPendingTarget")
+    return true
+end
 function Kovelia:onKoveliaPanel() self:_reader("openPanel"); return true end
 function Kovelia:onKoveliaOpenToc() self:_reader("openToc"); return true end
 function Kovelia:onKoveliaSwitchLanguage() self:_reader("chooseLanguage"); return true end

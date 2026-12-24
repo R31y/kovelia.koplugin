@@ -351,7 +351,11 @@ function Reading:pack(ctx, book, profile, fragments, meta, done)
             self.library:unpinFiles(pinned)
         end
         os.remove(manifest)
-        if not self:valid(ctx) then return done(nil, changed()) end
+        if not self:valid(ctx) then
+            -- Given up while the worker was reading them: nothing else may need these fragments.
+            if ctx.cancelled and self.account() == ctx.store then self.library:collectFragments(ctx.store) end
+            return done(nil, changed())
+        end
         if not res then return done(nil, err) end
         local list = {}
         for i, f in ipairs(fragments) do list[i] = {chapter_id = f.chapter_id, title = f.title} end

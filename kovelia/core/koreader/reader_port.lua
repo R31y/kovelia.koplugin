@@ -250,7 +250,8 @@ end
 -- Opens `pub` in the reader. target: chapter_id (enter at its start), at_end (with chapter_id: at the
 -- end of that chapter, entering backwards), at_start (the beginning of the file, whatever KOReader
 -- restored), user (the open itself is a reading event: a chapter checkpoint follows), context (the
--- caller's book data, kept in memory with the attached publication so menus need no query).
+-- caller's book data, kept in memory with the attached publication so menus need no query), arrived
+-- (called once when the reader stands in chapter_id).
 -- Returns the request id.
 function ReaderPort.open(pub, target)
     target = target or {}
@@ -264,7 +265,7 @@ function ReaderPort.open(pub, target)
     local t = {id = id, epoch = account_epoch, path = pub.path}
     -- One target per file: a newer request replaces an older one's (the older never opens).
     pending_open[pub.path] = {id = id, epoch = account_epoch, chapter_id = target.chapter_id, at_end = target.at_end,
-        at_start = target.at_start, user = target.user, context = target.context, pub = pub}
+        at_start = target.at_start, user = target.user, context = target.context, arrived = target.arrived, pub = pub}
     local ReaderUI = require("apps/reader/readerui")
     local current = ReaderUI.instance
     local function still_wanted() return wanted(t) and ReaderUI.instance == current end
@@ -434,6 +435,9 @@ function ReaderPort:_applyPending(ui, pending)
     local index = xp and self:_chapterIndex(ui, xp)
     if index and index ~= self.current_index then self.current_index = index end
     if pending.user and index then self:_armChapter(ui, index, pending) end
+    local arrived = pending.arrived
+    pending.arrived = nil
+    if arrived and index and pub.chapters[index].chapter_id == pending.chapter_id then arrived() end
 end
 
 function ReaderPort:onPendingTarget()

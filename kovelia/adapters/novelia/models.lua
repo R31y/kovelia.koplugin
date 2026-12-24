@@ -158,11 +158,11 @@ end
 local MONTH = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
 local function epoch(value)
     if type(value) ~= "string" then return nil end
-    local y, m, d, h, min, s = value:match("^(%d%d%d%d)-(%d%d)-(%d%d)T(%d%d):(%d%d):(%d%d)%.?%d*Z$")
-    if not y then return nil end
+    local y, m, d, h, min, s, fraction = value:match("^(%d%d%d%d)-(%d%d)-(%d%d)T(%d%d):(%d%d):(%d%d)(.-)Z$")
+    if not y or fraction ~= "" and not fraction:find("^%.%d+$") then return nil end
     y, m, d, h, min, s = tonumber(y), tonumber(m), tonumber(d), tonumber(h), tonumber(min), tonumber(s)
     local leap = y % 4 == 0 and (y % 100 ~= 0 or y % 400 == 0)
-    if not MONTH[m] or d < 1 or d > MONTH[m] + (m == 2 and leap and 1 or 0) or h > 23 or min > 59 or s > 60 then return nil end
+    if not MONTH[m] or d < 1 or d > MONTH[m] + (m == 2 and leap and 1 or 0) or h > 23 or min > 59 or s > 59 then return nil end
     -- Days from civil, with the year starting in March.
     if m <= 2 then y, m = y - 1, m + 12 end
     local days = 365 * y + math.floor(y / 4) - math.floor(y / 100) + math.floor(y / 400) + math.floor((153 * (m - 3) + 2) / 5) + d - 719469

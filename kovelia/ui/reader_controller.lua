@@ -38,10 +38,11 @@ function Controller:attached()
 end
 
 -- A new operation: opens requested by earlier ones and not yet handed to KOReader are void.
-function Controller:_begin()
+-- key: what was asked for; asking the same again while it is on its way changes nothing.
+function Controller:_begin(key)
     self.op_seq = self.op_seq + 1
     ReaderPort.voidOpens()
-    local op = {id = self.op_seq, nav = ReaderPort.navigate(), pub = self.port.publication, gen = self.port.generation}
+    local op = {id = self.op_seq, key = key, nav = ReaderPort.navigate(), pub = self.port.publication, gen = self.port.generation}
     self.op = op
     return op
 end
@@ -57,9 +58,9 @@ function Controller:_end(op)
     if self.op == op then self.op = nil end
 end
 
--- Waiting for the target of an earlier command that nothing has replaced.
-function Controller:_busy()
-    return self.op ~= nil and self.op.nav == ReaderPort.navigation()
+-- Waiting for the target of a command (this one, with `key`) that nothing has replaced.
+function Controller:_busy(key)
+    return self.op ~= nil and self.op.nav == ReaderPort.navigation() and (key == nil or self.op.key == key)
 end
 
 function Controller:onReaderReady()
@@ -177,7 +178,8 @@ end
 -- missing) is not trusted for the order. turned: by a page turn, which goes back to the last page; a
 -- command for the previous chapter means its beginning.
 function Controller:step(step, turned)
-    if not self:attached() or self:_busy() then return true end
+    local key = "step" .. step
+    if not self:attached() or self:_busy(key) then return true end
     local position = self.port:position()
     local from = position and position.chapter_id
     local inside = self.port:neighbor(step)
@@ -188,12 +190,14 @@ function Controller:step(step, turned)
     end
     if inside then
         -- The jump is the newest navigation: an open still on its way for an earlier one is void.
+        ReaderPort.navigate()
         ReaderPort.voidOpens()
+        self.op = nil
         self.port:gotoChapter(inside)
         return true
     end
     if not from then return false end
-    local op = self:_begin()
+    local op = self:_begin(key)
     self:book(function(book)
         if not self:_live(op) then return self:_end(op) end
         if not book then self:_end(op); return notice("没有本书的目录，请从详情页打开下一话。") end
@@ -226,9 +230,8 @@ function Controller:_open(op, book, chapter_id, target, opts, on_opened)
         self:_end(op)
         if not pub then return self:_failed(book, chapter_id, target, err, opts and opts.candidate) end
         if on_opened and on_opened() == false then return end
-        if target and target.opened then target.opened() end
         ReaderPort.open(pub, {chapter_id = chapter_id, at_end = target and target.at_end, user = true,
-            context = context_for(book, pub, opts and opts.profile)})
+            arrived = target and target.arrived, context = context_for(book, pub, opts and opts.profile)})
     end)
 end
 
@@ -335,11 +338,12 @@ function Controller:switchLanguage(settings, patch)
     end
     if not candidate then return notice(ve and ve.message or "设置无效") end
     if not self:attached() then return self.app:setLanguageSettings(candidate) end
-    if self:_busy() then return end
+    local key = candidate.mode .. ":" .. table.concat(candidate.translators, ",")
+    if self:_busy(key) then return end
     local pub = self.port.publication
     local position = self.port:position()
     local chapter = position and position.chapter_id
-    local op = self:_begin()
+    local op = self:_begin(key)
     self:book(function(book)
         if not self:_live(op) then return self:_end(op) end
         if not book then self:_end(op); return notice("没有本书的目录，请从详情页重新打开。") end
@@ -411,7 +415,7 @@ function Controller:openPanel()
         if back and math.abs(back - ordinal) > 1 then
             items[1] = {text = "回到第 " .. back .. " 话", value = "跳转前在读", callback = function()
                 -- Exchanged once the chapter is there: a failed or cancelled return can be tried again.
-                self:openChapter(book, left, {opened = function() self.app:leftAt(pub.book_key, from) end})
+                self:openChapter(book, left, {arrived = function() self.app:leftAt(pub.book_key, from) end})
             end}
         end
         if pub.kind == "wenku" and ui.toc then

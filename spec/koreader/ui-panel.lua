@@ -117,6 +117,29 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     sheet = panel(); assert(sheet.rows[1].text == "回到第 1 话", texts(sheet)); h.pick("回到第 1 话"); at("1")
     sheet = panel(); assert(sheet.rows[1].text == "回到第 9 话", texts(sheet)); sheet:close()
 
+    -- Away to another account and back with the same file open: it is read and recorded again. The settings
+    -- ask for a translation, the file is the original.
+    local source = require("kovelia.domain.language").original("web")
+    screens:readTarget(work, "1", true)
+    h.wait(function() local p = h.plugin.port(); return p.ready and p.publication and p.publication.profile_key == source.key end, "original"); at("1")
+    local function controller() return ReaderUI.instance.kovelia:controller() end
+    local file = ReaderUI.instance.document.file
+    h.wait(function() return app:account():getProgress(late.key).chapter_id == "1" end, "chapter recorded")
+    screens:openSettings(); h.page("我的"); h.pick("未登录"); h.login(); screens:exit()
+    assert(not controller():attached() and app:account():getProgress(late.key) == nil)
+    app.session:logout(); screens:exit()
+    screens:openShelf("reading"); view = h.page("书架")
+    assert(view.lead.book.ref.key == late.key and view.lead.subtitle:find("日文原文", 1, true), view.lead.subtitle)
+    h.tap(view.lead_button); at("1")
+    assert(ReaderUI.instance.document.file == file and controller():attached() and h.plugin.port().attached_store == app:account())
+    assert(not require("kovelia.core.koreader.reader_port").isPending(file))
+    local before = app:account():getProgress(late.key).position.xpointer
+    ReaderUI.instance.rolling:onGotoPage(2); sheet = panel(); assert(sheet.caption:find("日文原文", 1, true)); sheet:close()
+    ReaderUI.instance:handleEvent(Event:new("CloseDocument"))
+    assert(app:account():getProgress(late.key).position.xpointer ~= before, "pages turned after coming back were not recorded")
+    screens:readTarget(work, "3"); at("3")
+    print("PASS panel: the same file is attached again after another account was used")
+
     -- Another account never sees where this one was. Looking at the catalog must leave nothing behind.
     sheet = panel(); h.tap(sheet.button_widgets[2]); h.page("目录"):close()
     screens:openSettings(); h.page("我的"); h.pick("未登录"); h.login(); screens:exit()
@@ -125,7 +148,42 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     toc:goToIndex(toc.positions[5]); h.manager:forceRePaint(); h.tap(toc._entry_of[toc.positions[5]].widget); at("5")
     assert(app:leftAt(late.key) == nil, "a place of another account: " .. tostring(app:leftAt(late.key)))
     sheet = panel(); assert(sheet.rows[1].text == "语言与译源", texts(sheet)); sheet:close()
-    app.session:logout(); assert(app:leftAt(late.key) == "9", "the guest keeps its own")
+
+    -- Signed in: a newer command inside the same file, given while the older one still waits, wins here and
+    -- on the website.
+    local mine = assert(app.download:enqueue(work, {kind = "range", title = "一段", chapter_ids = {"3", "4", "5", "6", "7", "8"}}))
+    h.wait(function() return app:account():getJob(mine.job_id).state == "done" end, "range of the account")
+    h.plugin.port():gotoChapter("5"); screens:readTarget(work, "3"); at("3")
+    local function answered(path) for _, req in ipairs(h.log()) do if req.path == path then return req.ts or false end end end
+    local function dwell() local t = socket.gettime() + 2.6; h.wait(function() return socket.gettime() >= t end, "chapter dwell") end
+    local second = "/api/novel/hameln/late/chapter/2"
+    h.ctl{op = "clear_log"}; h.ctl{op = "delay", prefix = second, seconds = 1.5}
+    sheet = panel(); h.tap(sheet.button_widgets[1])
+    h.wait(function() return answered(second) ~= nil end, "older command sent")
+    sheet = panel(); h.tap(sheet.button_widgets[3]); at("4")
+    assert(answered(second) == false, "the newer command had to wait for the older one")
+    h.wait(function() return answered(second) end, "older answer"); dwell(); at("4")
+    h.wait(function() return app.bus:inFlightCount() == 0 end, "progress sent")
+    assert(app:account():getProgress(late.key).chapter_id == "4")
+    for _, req in ipairs(h.log()) do
+        assert(req.method ~= "PUT" or not req.path:find("read-history", 1, true) or req.body ~= "2" and req.body ~= '"2"', "the website went back")
+    end
+
+    -- The other way round: a page over the reader waits, then the reader gets a command.
+    h.ctl{op = "serial", key = "hameln/slow", count = 3, title = "慢"}
+    local slow = Identity.book("web", "hameln", "slow")
+    assert(app.sync:recordReading(slow, "2", {}, "慢", {intent = false}))
+    screens:openShelf("reading"); view = h.page("书架")
+    h.ctl{op = "clear_log"}; h.ctl{op = "delay", prefix = "/api/novel/hameln/slow", seconds = 1}
+    screens:resumeBook({ref = slow, title = "慢"})
+    h.wait(function() return answered("/api/novel/hameln/slow") ~= nil end, "page request sent")
+    ReaderUI.instance.kovelia:onKoveliaNextChapter()
+    h.wait(function() return answered("/api/novel/hameln/slow") end, "late detail"); dwell()
+    assert(h.plugin.port().publication.book_key == late.key and h.plugin.port():position().chapter_id == "5" and not view.closed, "an old page request won")
+    assert(app:account():getProgress(slow.key).chapter_id == "2"); screens:exit()
+    print("PASS panel: the last command wins between buttons, pages and the website")
+
+    app.session:logout(); assert(app:leftAt(late.key) == "1", "the guest keeps its own")
     ReaderUI.instance:onHome(); h.wait(function() return not ReaderUI.instance end, "closed after sign-out")
     h.plugin = require("apps/filemanager/filemanager").instance.kovelia
     print("PASS panel: a failed return keeps the way back; accounts do not share it")

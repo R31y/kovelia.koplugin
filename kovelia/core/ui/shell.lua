@@ -345,6 +345,7 @@ function Shell:_chips(width)
     if self.toolbar and #self.toolbar > 0 then return self:_toolbar(width) end
     if self.inline_chips then return nil end
     local group = VerticalGroup:new{align="left"}
+    self.chip_action_button = nil
     for _, row in ipairs(self.chip_rows or {}) do
         local line, used, focus = HorizontalGroup:new{}, 0, {}
         local inner, extra = width - 2 * margin, self.chip_action
@@ -361,7 +362,7 @@ function Shell:_chips(width)
             if not self.closed then extra.callback() end end, 14)
         if single and action then limit = inner - action:getSize().w - gap end
         local function flush()
-            if #line > 0 then
+            if #line > 0 or single and action then
                 if action then
                     focus[#focus+1] = action
                     local h = math.max(line:getSize().h, action:getSize().h)
@@ -379,9 +380,8 @@ function Shell:_chips(width)
         for i, item in ipairs(row) do
             local chip = chips[i]
             local w = chip:getSize().w
-            if used > 0 and used + gap + w > limit then
-                if single then full = true else flush() end
-            end
+            if single then full = full or used + (used > 0 and gap or 0) + w > limit
+            elseif used > 0 and used + gap + w > limit then flush() end
             if item.key then
                 self.chip_buttons = self.chip_buttons or {}
                 self.chip_buttons[item.key] = not full and chip or nil

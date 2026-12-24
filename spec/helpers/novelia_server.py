@@ -453,7 +453,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # "tag$" is an exact tag; words are combined with "and".
                 keys = [k for k in keys if all(word[:-1] in WEB[k].get("tags", []) if word.endswith("$") else word in WEB[k]["title"]
                                                for word in q["query"].split(" "))]
-            return 200, {"items": [outline(k, user) for k in keys], "pageNumber": 1 if keys else 0}, None
+            page, size = int(q.get("page", 0)), int(q.get("pageSize", 20))
+            return 200, {"items": [outline(k, user) for k in keys[page * size:(page + 1) * size]], "pageNumber": -(-len(keys) // size)}, None
         if len(parts) == 4 and parts[:3] == ["api", "novel", "rank"]:
             provider = parts[3]
             if provider not in ("syosetu", "kakuyomu", "hameln", "pixiv", "novelup", "alphapolis"):
