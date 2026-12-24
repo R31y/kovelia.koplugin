@@ -30,6 +30,7 @@ function H.ctl(params)
     assert(status == 200, "loopback control: " .. params.op)
 end
 function H.log() return json.decode((http.request(base .. "/__ctl/state"))).log end
+function H.site(user) return json.decode((http.request(base .. "/__ctl/state"))).users[user] end
 function H.wait(predicate, message)
     local deadline = socket.gettime() + 15
     while not predicate() do

@@ -163,11 +163,25 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     sheet = panel(); h.tap(sheet.button_widgets[3]); at("4")
     assert(answered(second) == false, "the newer command had to wait for the older one")
     h.wait(function() return answered(second) end, "older answer"); dwell(); at("4")
-    h.wait(function() return app.bus:inFlightCount() == 0 end, "progress sent")
+    h.wait(function() return h.site("alice").history["hameln/late"] == "4" end, "the website follows the newer command")
     assert(app:account():getProgress(late.key).chapter_id == "4")
     for _, req in ipairs(h.log()) do
         assert(req.method ~= "PUT" or not req.path:find("read-history", 1, true) or req.body ~= "2" and req.body ~= '"2"', "the website went back")
     end
+
+    -- Pages turned into the next chapter while "previous" waits: the same button now means another chapter.
+    assert(app:clearStorage("prefetch")); screens:readTarget(work, "3"); at("3")
+    h.ctl{op = "clear_log"}; h.ctl{op = "delay", prefix = second, seconds = 1.5}
+    sheet = panel(); h.tap(sheet.button_widgets[1])
+    h.wait(function() return answered(second) ~= nil end, "previous chapter requested")
+    local turns = 0
+    while h.plugin.port():position().chapter_id ~= "4" do
+        turns = turns + 1; assert(turns < 50); ReaderUI.instance.rolling:onGotoViewRel(1)
+    end
+    controller():step(-1); at("3")
+    assert(answered(second) == false); h.wait(function() return answered(second) end, "older answer"); dwell(); at("3")
+    h.wait(function() return h.site("alice").history["hameln/late"] == "3" end, "website chapter")
+    screens:readTarget(work, "4"); at("4")
 
     -- The other way round: a page over the reader waits, then the reader gets a command.
     h.ctl{op = "serial", key = "hameln/slow", count = 3, title = "慢"}
@@ -183,10 +197,30 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(app:account():getProgress(slow.key).chapter_id == "2"); screens:exit()
     print("PASS panel: the last command wins between buttons, pages and the website")
 
+    file = ReaderUI.instance.document.file
     app.session:logout(); assert(app:leftAt(late.key) == "1", "the guest keeps its own")
     ReaderUI.instance:onHome(); h.wait(function() return not ReaderUI.instance end, "closed after sign-out")
     h.plugin = require("apps/filemanager/filemanager").instance.kovelia
     print("PASS panel: a failed return keeps the way back; accounts do not share it")
+
+    -- A file of an account opened by the host before signing in: attached when the account is there, each time.
+    ReaderUI:showReader(file)
+    h.wait(function() return ReaderUI.instance and ReaderUI.instance.document.file == file end, "file of the account")
+    h.manager:forceRePaint(); quiet(); assert(not controller():attached())
+    screens = ReaderUI.instance.kovelia:screens()
+    for _ = 1, 2 do
+        screens:openSettings(); h.page("我的"); h.pick("未登录"); h.login(); screens:exit()
+        h.wait(function() return controller():attached() and h.plugin.port().ready end, "attached again")
+        before = app:account():getProgress(late.key).position.xpointer
+        ReaderUI.instance.rolling:onGotoViewRel(1); ReaderUI.instance.rolling:onGotoViewRel(1)
+        ReaderUI.instance.kovelia:controller().port:suspend()
+        assert(app:account():getProgress(late.key).position.xpointer ~= before, "the place was not recorded")
+        ReaderUI.instance.kovelia:controller().port:resume()
+        app.session:logout(); screens:exit(); assert(not controller():attached())
+    end
+    ReaderUI.instance:onHome(); h.wait(function() return not ReaderUI.instance end, "closed")
+    h.plugin = require("apps/filemanager/filemanager").instance.kovelia
+    print("PASS panel: a file opened before signing in is attached with its account")
 
     -- A wenku volume has the host's table of contents and no neighbours.
     assert(app:setLanguageSettings{mode = "zh", translators = {"sakura", "gpt", "youdao"}})

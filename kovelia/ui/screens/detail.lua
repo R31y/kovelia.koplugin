@@ -569,6 +569,18 @@ function Detail:update(book)
     self:queueCovers()
 end
 
+-- What can be continued depends on the network; the shared state is up to date in the next turn.
+function Detail:_networkChanged()
+    require("ui/uimanager"):nextTick(function()
+        if not self.closed and self.book and self.current then self:update(self.book) end
+    end)
+end
+function Detail:onNetworkConnected()
+    Rows.onNetworkConnected(self)
+    self:_networkChanged()
+end
+function Detail:onNetworkDisconnected() self:_networkChanged() end
+
 function Detail.open(screens, ref)
     local view
     local function render(book) view:update(book) end

@@ -2936,7 +2936,7 @@ local scenario = function()
             local fake = {}
             for k, v in pairs(g5) do fake[k] = v end
             fake.path = path
-            assert(ReaderPort.open(fake, {chapter_id = "5"}), "requested " .. path)
+            assert(ReaderPort.open(fake, {chapter_id = "5", arrived = function() error("arrived without a document") end}), "requested " .. path)
             sleep(0.5)
             assert(not ReaderPort.isPending(path) and not ReaderPort.isRequested(path) and not K.isProtected(path),
                 "nothing left of a request that did not open: " .. path)
@@ -3475,7 +3475,8 @@ local scenario = function()
                 ReaderPort.voidOpens()
                 return result
             end
-            reader_open(function() ReaderPort.open(retried, {chapter_id = "5", user = true, context = book}) end, "void after attach")
+            reader_open(function() ReaderPort.open(retried, {chapter_id = "5", user = true, context = book,
+                arrived = function() error("arrived after it was revoked") end}) end, "void after attach")
             p.attach = attach
             assert(claimed and claimed.chapter_id == "5" and p:position().chapter_id ~= "5" and not p.chapter_timer,
                 "a revoked claim neither jumps nor arms an intent")
@@ -3483,7 +3484,10 @@ local scenario = function()
             sleep(0.2)
         end
 
-        reader_open(function() ReaderPort.open(retried, {chapter_id = "3", user = true, context = book}) end, "retried book")
+        p.test_arrived = 0
+        reader_open(function() ReaderPort.open(retried, {chapter_id = "3", user = true, context = book,
+            arrived = function() p.test_arrived = p.test_arrived + 1 end}) end, "retried book")
+        assert(p.test_arrived == 1 and p:position().chapter_id == "3", "arrived once")
         wait_until(function() return p:position() and p:position().chapter_id == "3" end, 10, "at 3")
         local retried_ui = ReaderUI.instance
         -- The counter sees this account's current store instance (opened after several switches).

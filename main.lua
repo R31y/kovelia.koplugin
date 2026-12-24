@@ -266,7 +266,8 @@ function Kovelia:onReaderReady()
     return_to_kovelia(self.ui)
     local c = self:controller()
     local attached = c:onReaderReady()
-    if attached then active_controller = c end
+    -- Also when the file is of another account: it is attached once that account is back.
+    active_controller = c
     -- Another book chosen in the host itself does not lead back to where the previous one came from.
     if shared_screens and last_file ~= doc.file and not (attached and shared_port.requested) then shared_screens.back = nil end
     last_file = doc.file

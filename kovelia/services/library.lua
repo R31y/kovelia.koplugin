@@ -435,10 +435,16 @@ function Library:removeBookDownloads(store, book_key, scope)
     if not pubs then return nil, e end
     local result = {deleted = 0, archived = 0}
     for _, pub in ipairs(pubs) do
-        -- pub_ids: "delete" or "keep" as the user was told. A file promised to stay is only ever archived,
-        -- also when what protected it is gone by now.
-        local promised = scope and scope.pub_ids and scope.pub_ids[pub.pub_id] == "keep" and not self.is_protected(pub.path)
-        if pub.pinned and Library.matchesDownload(pub, scope) and not promised then
+        -- pub_ids: "delete" or "keep" as the user was told. A file promised to stay never gets to the
+        -- retirement below: it is archived, or left as it is when nothing protects it any more (an archived
+        -- file could not be deleted later).
+        if pub.pinned and scope and scope.pub_ids and scope.pub_ids[pub.pub_id] == "keep" then
+            if self.is_protected(pub.path) then
+                local ok, ae = store:archivePublication(pub.pub_id)
+                if not ok then return nil, ae end
+                result.archived = result.archived + 1
+            end
+        elseif pub.pinned and Library.matchesDownload(pub, scope) then
             -- Recheck protection at retirement, not at preview time. Never remove a checkpoint.
             local ok, re, protected = self:_retire(store, pub)
             if not ok then return nil, re end

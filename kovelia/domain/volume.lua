@@ -126,11 +126,12 @@ local function katakana(text)
 end
 
 -- A bonus by itself (購入特典SS), not a volume that comes with one (特典SS付き).
-local function bonus(text)
+local function bonus(text, work)
     if text:find("^『") then return true end
     for _, word in ipairs({"特典", "ショートストーリー"}) do
         local _, last = text:find(word, 1, true)
-        if last then
+        -- A work can have the word in its own title.
+        if last and not work:find(word, 1, true) then
             local rest = text:sub(last + 1)
             for _, with in ipairs({"付", "つき", "入り", "収録", "同梱", "版"}) do if rest:find(with, 1, true) then return false end end
             return true
@@ -140,7 +141,8 @@ local function bonus(text)
 end
 
 local function analyze(volumes, work_title)
-    local title, parsed = tokens(clean(work_title or "")), {}
+    local work = clean(work_title or "")
+    local title, parsed = tokens(work), {}
     for i, volume in ipairs(volumes) do
         local text = clean(volume.volume_id)
         local list = tokens(text)
@@ -149,7 +151,7 @@ local function analyze(volumes, work_title)
         local shared = common(list, title)
         parsed[i] = {volume = volume, site = i, text = text, list = list, shared = shared,
             -- Shop bonus stories name the volume they came with.
-            extra = bonus(text),
+            extra = bonus(text, work),
             matched = #title > 0 and shared >= math.min(4, #title)}
     end
     for i, p in ipairs(parsed) do

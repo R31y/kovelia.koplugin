@@ -103,20 +103,30 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     protected = false; h.confirm(true); assert(kept(pub) and not store:getPublication(pub.pub_id).archived, "a promised file was deleted")
     choose(view, pub, "删除"); assert(h.top().text:find("将删除 1 个文件", 1, true)); protected = true; h.confirm(true)
     assert(kept(pub) and store:getPublication(pub.pub_id).archived, "protection that came later was ignored")
+    view:close(); h.top():close()
+    -- Protection that changes in the middle of the deletion cannot turn "keep" into "delete" either.
+    promise = work("承诺二", 2); finished(volume(promise)); pub = pubs(promise)[1]
+    local answers = {true, true, false, false}
+    app.library.is_protected = function(path)
+        if path == pub.path then return table.remove(answers, 1) or false end
+        return original(path)
+    end
+    view = files("承诺二"); choose(view, pub, "删除"); h.confirm(true); assert(kept(pub), "deleted after a second look")
     app.library.is_protected = original; view:close(); h.top():close()
     print("PASS files: a promise to keep a file holds until the end")
 
     -- Given up while the worker packs: nothing stays behind that no file uses.
     local packed = work("打包", 3)
-    local pack, cancelled = app.reading.pack, false
+    local pack, cancelled, sources = app.reading.pack, false, {}
     app.reading.pack = function(self, ...)
         local result = pack(self, ...)
         cancelled = true
-        for _, f in ipairs(store:allFragments()) do if f.book_key == packed.ref.key then assert(app.library:exists(f.path)) end end
+        for _, f in ipairs(store:allFragments()) do if f.book_key == packed.ref.key then sources[#sources + 1] = f.path end end
+        assert(#sources == 3)
         h.manager:nextTick(function()
             local job = store:listJobs(packed.ref.key)[1]
             Downloads.cancel(screens, job, "打包", function() end); h.manager:forceRePaint(); h.confirm(true)
-            for _, f in ipairs(store:allFragments()) do if f.book_key == packed.ref.key then assert(app.library:exists(f.path), "taken from the worker") end end
+            if next(self.pack_pins) then for _, path in ipairs(sources) do assert(app.library:exists(path), "taken from the worker") end end
         end)
         return result
     end
@@ -124,6 +134,10 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.wait(function() return cancelled and #store:listJobs(packed.ref.key) == 0 and app.bus:inFlightCount() == 0 and not next(app.reading.pack_pins) end, "cancelled pack")
     app.reading.pack = pack
     for _, f in ipairs(store:allFragments()) do assert(f.book_key ~= packed.ref.key, "fragment left behind") end
+    -- Equal chapters of other works share their files.
+    local shared = {}
+    for _, f in ipairs(store:allFragments()) do shared[f.path] = true end
+    for _, path in ipairs(sources) do assert((app.library:exists(path) and true or false) == (shared[path] or false), "file left behind or taken from another work") end
     assert(#pubs(packed) == 0)
     print("PASS files: cancelling during packing leaves nothing behind")
 

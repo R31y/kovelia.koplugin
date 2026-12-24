@@ -178,10 +178,14 @@ end
 -- missing) is not trusted for the order. turned: by a page turn, which goes back to the last page; a
 -- command for the previous chapter means its beginning.
 function Controller:step(step, turned)
-    local key = "step" .. step
-    if not self:attached() or self:_busy(key) then return true end
+    if not self:attached() then return true end
     local position = self.port:position()
     local from = position and position.chapter_id
+    -- The same request is the same way from the same chapter to the same end of the next: pages can be
+    -- turned into another chapter while an answer is awaited.
+    local at_end = turned and step < 0 or false
+    local key = table.concat({"step", step, tostring(from), tostring(at_end)}, ":")
+    if self:_busy(key) then return true end
     local inside = self.port:neighbor(step)
     local context = self.port.context
     if inside and context and from then
@@ -206,7 +210,7 @@ function Controller:step(step, turned)
             self:_end(op)
             return notice(step > 0 and "已经是最后一话。" or "已经是第一话。")
         end
-        self:_open(op, book, target, {at_end = turned and step < 0})
+        self:_open(op, book, target, {at_end = at_end})
     end)
     return true
 end
@@ -338,11 +342,11 @@ function Controller:switchLanguage(settings, patch)
     end
     if not candidate then return notice(ve and ve.message or "设置无效") end
     if not self:attached() then return self.app:setLanguageSettings(candidate) end
-    local key = candidate.mode .. ":" .. table.concat(candidate.translators, ",")
-    if self:_busy(key) then return end
     local pub = self.port.publication
     local position = self.port:position()
     local chapter = position and position.chapter_id
+    local key = table.concat({"language", candidate.mode, table.concat(candidate.translators, ","), chapter or pub.family_key}, ":")
+    if self:_busy(key) then return end
     local op = self:_begin(key)
     self:book(function(book)
         if not self:_live(op) then return self:_end(op) end
