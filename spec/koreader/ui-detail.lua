@@ -147,11 +147,32 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     print(string.format("PASS detail: %dx%d real hot zones, three degradation levels, follow_seen and cache-only comment counts",
         h.screen:getWidth(), h.screen:getHeight()))
 
+    -- Read on the site, never on this device: go on from there and leave the site's record alone.
+    local elsewhere = Identity.book("web", "hameln", "elsewhere")
+    h.ctl{op = "serial", key = "hameln/elsewhere", count = 9, title = "网站读过"}
+    h.ctl{op = "set_history", user = "alice", key = "hameln/elsewhere", chapter = "6"}
+    screens:openDetail(elsewhere)
+    view = h.page("作品详情")
+    local at = view.book.toc.chapters[view.current or 1]
+    assert(at.id == "6" and view.primary.text == "继续读第 6 话", view.primary.text)
+    assert(view.primary.subtext:find("网站记录", 1, true) and view.ratio == 6 / 9, view.primary.subtext)
+    geometry(view, view.height)
+    h.tap(view.buttons.toc); assert(h.page("目录").snapshot.current == 6); h.top():close()
+    h.plugin:onNetworkDisconnected(); view:onNetworkDisconnected(); h.manager:forceRePaint()
+    h.plugin:onNetworkConnected(); view:onNetworkConnected(); h.manager:forceRePaint()
+    h.tap(view.primary)
+    local there = h.reader()
+    h.wait(function() local p = store:getProgress(elsewhere.key); return p and p.chapter_id == "6" end, "chapter recorded")
+    h.wait(function() return not store:getIntent("progress", elsewhere.key) or store:getIntent("progress", elsewhere.key).state == "done" end, "sent")
+    assert(h.site("alice").history["hameln/elsewhere"] == "6", "the site's record moved")
+    there:onClose()
+    print("PASS detail: a work read on the site continues there")
+
     assert(app.sync:recordReading(web, "2", {}, "测试网络小说", {intent = false}))
     h.ctl{op = "set_history", user = "alice", key = "hameln/100", chapter = "3"}
     app.source.caps.favorite_write = "unverified"
-    screens:openDetail(web)
-    view = h.page("作品详情")
+    view = screens:openDetail(web)
+    h.wait(function() return h.top() == view and not view.loading end, "detail after reading")
     assert(not view.buttons.favorite.callback)
     app.source.caps.favorite_write = "verified"
     h.ctl{op = "clear_log"}

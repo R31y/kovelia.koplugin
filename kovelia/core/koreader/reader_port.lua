@@ -345,7 +345,10 @@ function ReaderPort:position(ui)
     local xp = self:_xpointer(ui)
     local index = xp and self:_chapterIndex(ui, xp)
     local chapter = index and self.publication.chapters[index]
-    return {pub_id = self.publication.pub_id, revision = self.publication.revision, kind = self.publication.kind,
+    -- A volume is one file: how far into it, for the shelf.
+    local rolling = self.publication.kind == "wenku" and xp and ui.rolling
+    local percent = rolling and rolling.current_page and rolling:getLastPercent() or nil
+    return {percent = percent, pub_id = self.publication.pub_id, revision = self.publication.revision, kind = self.publication.kind,
         volume_id = self.publication.kind == "wenku" and self.publication.family_key or nil,
         chapter_id = chapter and chapter.chapter_id or nil, spine_index = index, xpointer = xp}
 end

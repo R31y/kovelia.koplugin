@@ -82,7 +82,7 @@ local function local_item(history, store, p, site)
         item.volume_label = item.target and Volume.labelOf(d, item.target)
         for i, volume in ipairs(d.volumes or {}) do
             if volume.volume_id == item.target then
-                item.volume_index, item.volumes_count, item.ratio = i, #d.volumes, i / #d.volumes
+                item.volume_index, item.volumes_count, item.ratio = i, #d.volumes, Volume.ratio(i, #d.volumes, p.position)
                 break
             end
         end

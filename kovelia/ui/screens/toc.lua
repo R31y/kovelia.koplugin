@@ -27,7 +27,11 @@ function Catalog.snapshot(app, book)
     -- Downloaded is what the rows mark; chapters kept only by reading count for reading without a network.
     snapshot.downloaded = 0
     for _, chapter in ipairs(book.toc.chapters) do if snapshot.downloaded_set[chapter.id] then snapshot.downloaded = snapshot.downloaded + 1 end end
-    snapshot.current = progress and Toc.ordinalOf(book.toc, progress.chapter_id)
+    -- Never read on this device: continue where the site says. Starting over at the first chapter would
+    -- send that chapter to the site and rewind its record.
+    local site = not progress and book.detail.last_read_chapter_id
+    snapshot.current = Toc.ordinalOf(book.toc, site or progress and progress.chapter_id)
+    snapshot.from_site = site and snapshot.current ~= nil
     return snapshot
 end
 

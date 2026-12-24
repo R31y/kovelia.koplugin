@@ -244,7 +244,9 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local check = h.measureShelf()
     view = screens:openShelf("reading"); h.page("书架")
     local web_ratio, volume_ratio = h.shelfRatio(view, book.ref), h.shelfRatio(view, wenku.ref)
-    assert(web_ratio > 0 and volume_ratio == 0.5)
+    -- Recorded without a place in the volume: nothing of it counts as read yet.
+    local percent = store:getProgress(wenku.ref.key).position.percent or 0
+    assert(web_ratio > 0 and volume_ratio == percent / 2, tostring(volume_ratio))
     view = screens:openShelf("downloaded"); h.page("书架")
     assert(h.shelfRatio(view, book.ref) == web_ratio and h.shelfRatio(view, wenku.ref) == volume_ratio, "download progress")
     view = screens:openShelf("favorites"); h.page("书架")

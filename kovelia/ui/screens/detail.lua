@@ -127,7 +127,7 @@ function Detail:_progress(w)
     local n = self.current
     local text = self.book.toc and string.format("读到第 %d / %d %s", n, self.total, self.unit)
         or "读到 " .. Volume.label(self.book.detail.volumes[n])
-    local ratio, gap = n / self.total, px(10)
+    local ratio, gap = self.ratio, px(10)
     local left, right = line(text, math.floor(w * 0.6), 13), line(math.floor(ratio * 100) .. "%", px(56), 14, true)
     return slot(w, px(32), H:new{align = "center", left, K.hspace(gap),
         K.progressBar(w - left:getSize().w - right:getSize().w - 2 * gap, ratio), K.hspace(gap), right})
@@ -319,7 +319,7 @@ function Detail:read(i, resume)
     if self.conflict and resume then return self.screens:resolveConflict(book, self.conflict) end
     if self.total == 0 then return self.screens:error("NO_CHAPTER") end
     local id = book.toc and book.toc.chapters[i].id or book.detail.volumes[i].volume_id
-    if resume and i == self.current then return self.screens:resumeBook(book) end
+    if resume and i == self.current and not self.from_site then return self.screens:resumeBook(book) end
     self.screens:readTarget(book, id, resume and self.original_only)
 end
 
@@ -353,6 +353,7 @@ function Detail:_primary(w)
         else
             label = again and "继续读第 " .. start .. " 话" or "从第 " .. start .. " 话开始读"
             if again then sub = self.local_mode or self.resumes_original and "日文原文" or sub end
+            if again and self.from_site then sub = sub .. " · 网站记录" end
         end
         if not enabled then label, sub = "还没有章节", nil end
     else
@@ -542,21 +543,23 @@ function Detail:update(book)
     if book.toc then
         self.snapshot = Catalog.snapshot(app, book)
         self.current, self.total, self.unit = self.snapshot.current, #book.toc.chapters, "话"
+        self.from_site, self.ratio = self.snapshot.from_site, self.current and self.current / self.total
         for _ in pairs(self.snapshot.downloaded_set) do self.download_count = self.download_count + 1 end
         self.conflict = not app:isOffline() and app.sync:conflict(ref)
         self.resumes_original = self.screens:resumesOriginal(store:getProgress(ref.key))
     else
         self.current, self.total, self.unit = nil, #d.volumes, "卷"
         self.profiles, self.errors, self.downloaded = volumeStatus(app, book)
-        local target = self.screens:resumeTarget(store:getProgress(ref.key))
+        local progress = store:getProgress(ref.key)
+        local target = self.screens:resumeTarget(progress)
         for i, volume in ipairs(d.volumes) do
-            if volume.volume_id == target then self.current = i end
+            if volume.volume_id == target then self.current, self.ratio = i, Volume.ratio(i, self.total, progress.position) end
             if self.downloaded[i] then self.download_count = self.download_count + 1 end
         end
     end
     -- Without a network the version read last is opened, whatever the settings say: name that one.
     self.local_mode, self.local_missing = nil, nil
-    if self.current and app:isOffline() then
+    if self.current and not self.from_site and app:isOffline() then
         local progress = store:getProgress(ref.key)
         local target = self.screens:resumeTarget(progress)
         local pub, _, profile = app.reading:offlinePublication(store, book, target, progress.position)

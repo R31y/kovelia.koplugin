@@ -101,6 +101,9 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     current().rolling:onGotoPage(2); current():onClose()
     view = screens:openShelf("reading"); h.page("书架")
     assert(view.lead.subtitle:find("第 1 卷 · 共 2 卷", 1, true), view.lead.subtitle)
+    -- Half of the first of two volumes at most: opening a volume does not count it as read.
+    local percent = app:account():getProgress(wenku.key).position.percent
+    assert(percent > 0 and percent <= 1 and math.abs(view.lead.book.ratio - percent / 2) < 1e-9, tostring(view.lead.book.ratio))
     print("PASS honest: wenku opens the first volume by number, names it everywhere, and a slow download can be cancelled")
 
     -- A volume that the chosen language does not have cannot be continued, and the button says so.

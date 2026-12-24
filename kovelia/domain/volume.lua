@@ -279,4 +279,9 @@ function Volume.arrange(volumes, work_title)
     return volumes
 end
 
+-- How much of a work is read: the volumes before the i-th of n and the read part of that one.
+function Volume.ratio(i, n, position)
+    return (i - 1 + (position and tonumber(position.percent) or 0)) / n
+end
+
 return Volume
