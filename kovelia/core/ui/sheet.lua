@@ -38,6 +38,26 @@ function Sheet:_title(width)
         LeftContainer:new{dimen = Geom:new{w = room, h = math.max(hit, titles:getSize().h + K.px(12))}, titles}, close}
 end
 
+function Sheet:_buttons(inner)
+    local line, focus, gap = HorizontalGroup:new{align = "center"}, {}, K.px(8)
+    local count = #self.buttons
+    local width, height = math.floor((inner - (count - 1) * gap) / count), K.px(T.HIT_PRIMARY)
+    self.button_widgets = {}
+    for i, item in ipairs(self.buttons) do
+        local enabled = item.callback ~= nil
+        local function run() self:close(); item.callback() end
+        local button = item.primary and K.primaryButton{text = item.text, width = width, height = height, size = 16,
+            enabled = enabled, show_parent = self, callback = run}
+            or self:_button(item.text, width, height, run, {size = 16, bold = true, border = K.px(1), radius = K.px(6), enabled = enabled})
+        if i > 1 then line[#line + 1] = K.hspace(gap) end
+        line[#line + 1] = button
+        self.button_widgets[i] = button
+        if enabled then focus[#focus + 1] = button end
+    end
+    if #focus > 0 then self.layout[#self.layout + 1] = focus end
+    return line
+end
+
 function Sheet:rebuild()
     self.render_generation = (self.render_generation or 0) + 1
     local previous = self[1]
@@ -49,8 +69,9 @@ function Sheet:rebuild()
     local group = VerticalGroup:new{align = "left", K.rule(self.width, {h = border, color = K.BLACK}),
         FrameContainer:new{padding = 0, padding_left = margin, margin = 0, bordersize = 0, self:_title(inner)},
         K.rule(self.width)}
-    if self.head then
-        group[#group + 1] = FrameContainer:new{padding = 0, padding_left = margin, margin = 0, bordersize = 0, self:head(inner)}
+    if self.buttons then
+        group[#group + 1] = FrameContainer:new{padding = 0, padding_left = margin, padding_top = K.px(10), padding_bottom = K.px(6),
+            margin = 0, bordersize = 0, self:_buttons(inner)}
     end
     local head_h, pager_h = group:getSize().h, K.px(T.HIT)
     local room = math.floor(self.height * HEIGHT) - head_h

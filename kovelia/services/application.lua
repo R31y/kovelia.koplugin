@@ -458,6 +458,14 @@ function Application:onSuspend()
 end
 function Application:onOpened() self.sync:flush() end
 
+-- The chapter a jump in this run left, per account and work. Without `chapter_id`: ask.
+function Application:leftAt(book_key, chapter_id)
+    local key = self.session:accountKey() .. "\0" .. book_key
+    self.left = self.left or {}
+    if chapter_id then self.left[key] = chapter_id end
+    return self.left[key]
+end
+
 function Application:close()
     self.sync:stop()
     if self.current then self.current:retire(); self.current = nil end

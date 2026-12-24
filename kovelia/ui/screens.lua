@@ -137,6 +137,7 @@ end
 -- Before a book opens: which pages to show again once it is closed. Pages opened over a reader have no
 -- root below them; closing that reader still leads back to where reading started.
 function Screens:remember()
+    self.reader_at = nil
     local pages = {}
     for _, entry in ipairs(UIManager._window_stack) do
         local view = entry.widget
@@ -152,7 +153,7 @@ end
 
 function Screens:returnFromReader()
     local back = self.back
-    self.back = nil
+    self.back, self.reader_at = nil, nil
     if not back or back.account ~= self.app.session:accountKey() or not self.app:account() then return self:open() end
     self:dismissOverlays()
     for _, page in ipairs(back.pages) do
@@ -205,15 +206,16 @@ function Screens:notify(text)
     return self:showWindow(require("ui/widget/notification"):new{text = text, toast = true, timeout = 3})
 end
 
--- items: Rows items; `more` marks one that leads to further choices.
-function Screens:menu(title, items, caption)
+-- items: Rows items; `more` marks one that leads to further choices. buttons: {text, callback, primary}
+-- side by side above them.
+function Screens:menu(title, items, caption, buttons)
     local view
     for _, item in ipairs(items) do
         local callback = item.callback
         item.plain = not item.more
         if callback then item.callback = function() view:close(); callback() end end
     end
-    view = Sheet:new{title = title, rows = items, caption = caption}
+    view = Sheet:new{title = title, rows = items, caption = caption, buttons = buttons}
     return self:showWindow(view)
 end
 
@@ -557,6 +559,9 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, 
         if self.windows[widget] and widget._menuZones then view = widget; break end
     end
     local request = {}
+    -- Over an open reader its own place counts: the last checkpoint may be older.
+    local before = explicit and ref.kind == "web" and (self.reader_at and self.reader_at.book_key == ref.key and self.reader_at
+        or account:getProgress(ref.key))
     self.open_request, self.download_request = request, nil
     local function live()
         return self.open_request == request and generation == self.generation and account == app:account()
@@ -643,6 +648,8 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, 
                 if not site then return self:error(se) end
                 if on_change then on_change() end
             end
+            -- A jump moves the place to continue from; the reading panel offers the way back.
+            if before and before.chapter_id and before.chapter_id ~= target then app:leftAt(ref.key, before.chapter_id) end
             self:remember()
             self:exit()
             require("kovelia.core.koreader.reader_port").open(pub, {user = true,

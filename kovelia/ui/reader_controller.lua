@@ -11,6 +11,7 @@ local ReaderPort = require("kovelia.core.koreader.reader_port")
 local Reading = require("kovelia.services.reading")
 local Identity = require("kovelia.domain.identity")
 local Language = require("kovelia.domain.language")
+local Toc = require("kovelia.domain.toc")
 
 local Controller = {}
 Controller.__index = Controller
@@ -81,6 +82,16 @@ function Controller:_hook()
     local function insert() if ui.document then table.insert(ui, 2, listener) end end
     if type(ui.postReaderReadyCallback) == "table" then ui:registerPostReaderReadyCallback(insert)
     else ui_manager():nextTick(insert) end
+    -- The tap that shows the host's bottom menu shows what a serial needs; the layout menu is one line in
+    -- it, and still one swipe away. Overriding the method keeps the host's zones and their priorities.
+    local config = ui.config
+    if config and config.onTapShowConfigMenu then
+        local original = config.onTapShowConfigMenu
+        config.onTapShowConfigMenu = function(host, ...)
+            if host.activation_menu ~= "swipe" and self:attached() and self:openPanel() then return true end
+            return original(host, ...)
+        end
+    end
     local rolling = ui.rolling
     if rolling then
         local original = rolling.onGotoViewRel
@@ -354,23 +365,80 @@ function Controller:openPage(method)
     if method == "openToc" and pub.kind == "wenku" then return notice("文库作品没有分话目录。") end
     local ref = Identity.fromKey(pub.book_key)
     if not ref then return end
-    local screens = self.open_screens()
+    local screens, position = self.open_screens(), self.port:position()
+    screens.reader_at = {book_key = pub.book_key, chapter_id = position and position.chapter_id}
     if method == "openToc" then return screens:openToc(ref, self.app.catalog:cachedDetail(ref) or self.port.context) end
     screens[method](screens, ref)
 end
 
 function Controller:openToc() self:openPage("openToc") end
 
+-- The chapter being read, its neighbours, and the ways out of it.
+function Controller:openPanel()
+    if not self:attached() or not self.open_screens then return false end
+    local pub, position = self.port.publication, self.port:position()
+    local ui = self.ui
+    self:book(function(book)
+        if not self:attached() or self.port.publication ~= pub then return end
+        local from = position and position.chapter_id
+        local toc = pub.kind ~= "wenku" and book and book.toc
+        local ordinal = toc and from and Toc.ordinalOf(toc, from)
+        local title, caption, buttons = pub.title, {}, nil
+        local shown = self:_shown()
+        if ordinal then
+            title = toc.chapters[ordinal].title or title
+            caption[1] = "第 " .. ordinal .. " / " .. #toc.chapters .. " 话"
+        end
+        for _, m in ipairs(MODES) do if m[1] == shown.mode then caption[#caption + 1] = m[2] end end
+        if shown.mode ~= "ja" and pub.kind ~= "wenku" then caption[#caption + 1] = NAMES[shown.translators[1]] end
+        local function step(n)
+            if ordinal and not toc.chapters[ordinal + n] then return nil end
+            return function() self:step(n) end
+        end
+        if pub.kind ~= "wenku" then
+            buttons = {{text = "上一话", callback = step(-1)}, {text = "目录", callback = function() self:openToc() end},
+                {text = "下一话", primary = true, callback = step(1)}}
+        end
+        local items = {}
+        local left = ordinal and self.app:leftAt(pub.book_key)
+        local back = left and Toc.ordinalOf(toc, left)
+        if back and math.abs(back - ordinal) > 1 then
+            items[1] = {text = "回到第 " .. back .. " 话", value = "刚才读到的地方", callback = function()
+                self.app:leftAt(pub.book_key, from)
+                self:openChapter(book, left)
+            end}
+        end
+        if pub.kind == "wenku" and ui.toc then
+            items[#items + 1] = {text = "本卷目录", more = true, callback = function() ui.toc:onShowToc() end}
+        end
+        items[#items + 1] = {text = "语言与译源", more = true, callback = function() self:chooseLanguage() end}
+        items[#items + 1] = {text = "作品详情与评论", more = true, callback = function() self:openPage("openDetail") end}
+        items[#items + 1] = {text = "排版设置", value = "字号、行距、边距", more = true, callback = function() ui.config:onShowConfigMenu() end}
+        items[#items + 1] = {text = "回书架", value = "位置会自动保存", callback = function()
+            local screens = self.open_screens()
+            if screens.back then screens.back.pages = {{root = true, reopen = function(s) return s:openShelf("reading") end}} end
+            ui:onHome()
+        end}
+        self.open_screens():menu(title, items, table.concat(caption, " · "), buttons)
+    end)
+    return true
+end
+
+-- What the open file is in, which a one-off original or an older download can make differ from the settings.
+function Controller:_shown()
+    local pub = self.port.publication
+    if self.shown_key ~= pub.profile_key then
+        self.shown_key, self.shown = pub.profile_key, Language.fromKey(pub.kind == "wenku" and "wenku" or "web", pub.profile_key)
+    end
+    return self.shown or self.app:languageSettings()
+end
+
 -- Both the host radio menus and the Dispatcher use the attached volume's in-memory capabilities.
 function Controller:languageItems()
     local pub, context = self.port.publication, self.port.context
     local wenku = pub.kind == "wenku"
     local available
-    -- What the open file is in, which a one-off original or an older download can make differ from the settings.
-    if self.shown_key ~= pub.profile_key then
-        self.shown_key, self.shown = pub.profile_key, Language.fromKey(wenku and "wenku" or "web", pub.profile_key)
-    end
-    local shown = self.shown or self.app:languageSettings()
+    local shown = self:_shown()
     if wenku and context and context.detail then
         for _, volume in ipairs(context.detail.volumes or {}) do
             if volume.volume_id == pub.family_key and next(volume.counts or {}) then

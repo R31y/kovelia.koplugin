@@ -276,6 +276,7 @@ function Kovelia:onCloseDocument()
     if active_controller == self.reader_controller then active_controller = nil end
 end
 function Kovelia:onKoveliaPendingTarget() self:_reader("onPendingTarget"); return true end
+function Kovelia:onKoveliaPanel() self:_reader("openPanel"); return true end
 function Kovelia:onKoveliaOpenToc() self:_reader("openToc"); return true end
 function Kovelia:onKoveliaSwitchLanguage() self:_reader("chooseLanguage"); return true end
 function Kovelia:onKoveliaNextChapter() local c = self.reader_controller; if c and c:attached() then c:step(1) end; return true end
@@ -297,6 +298,8 @@ function Kovelia:onDispatcherRegisterActions()
     if not ok or not Dispatcher then return end
     Dispatcher:registerAction(dispatcher_key("open"), {category = "none", event = "KoveliaOpen",
         title = Config.display_name .. "：打开", general = true})
+    Dispatcher:registerAction(dispatcher_key("panel"), {category = "none", event = "KoveliaPanel",
+        title = Config.display_name .. "：阅读面板", reader = true})
     Dispatcher:registerAction(dispatcher_key("toc"), {category = "none", event = "KoveliaOpenToc",
         title = Config.display_name .. "：目录", reader = true})
     Dispatcher:registerAction(dispatcher_key("language"), {category = "none", event = "KoveliaSwitchLanguage",
