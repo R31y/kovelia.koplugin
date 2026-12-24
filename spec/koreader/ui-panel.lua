@@ -56,6 +56,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     quiet(); ReaderUI.instance.rolling:onGotoPage(1); ReaderUI.instance.rolling:onGotoViewRel(-1); at("1")
     assert(ReaderUI.instance.rolling.current_page == pages(), "a page turn leads to its last page")
     ReaderUI.instance.rolling:onGotoPage(1)
+    local view
     print("PASS panel: a tap at the bottom, title, position and neighbours")
 
     -- A look at the newest chapter does not lose the place.
@@ -85,10 +86,54 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(h.top().tab == "reading" and h.top().lead.book.ref.key == ref.key)
     h.plugin = require("apps/filemanager/filemanager").instance.kovelia
 
+    -- The newest choice wins: an answer that comes late must not take the reader away from it.
+    assert(app:setLanguageSettings{mode = "zh", translators = {"sakura", "gpt", "youdao"}})
+    h.ctl{op = "serial", key = "hameln/late", count = 12, title = "迟到"}
+    local late = Identity.book("web", "hameln", "late")
+    local work = h.call(function(cb) app.catalog:freshDetail(late, cb) end)
+    local task = assert(app.download:enqueue(work, {kind = "range", title = "一段", chapter_ids = {"3", "4", "5", "6", "7", "8"}}))
+    h.wait(function() return app:account():getJob(task.job_id).state == "done" end, "range")
+    screens:readTarget(work, "3"); at("3")
+    h.ctl{op = "clear_log"}
+    h.ctl{op = "delay", prefix = "/api/novel/hameln/late/chapter/2", seconds = 1.5}
+    sheet = panel(); h.tap(sheet.button_widgets[1])
+    h.wait(function() return #h.log() > 0 end, "previous chapter requested")
+    sheet = panel(); h.tap(sheet.button_widgets[2]); toc = h.page("目录")
+    toc:goToIndex(toc.positions[8]); h.manager:forceRePaint(); h.tap(toc._entry_of[toc.positions[8]].widget); at("8")
+    local document = ReaderUI.instance.document.file
+    h.wait(function() return h.log()[1].ts end, "late answer")
+    local socket = require("socket"); local until_time = socket.gettime() + 2.6
+    h.wait(function() return socket.gettime() >= until_time end, "chapter dwell")
+    at("8"); assert(ReaderUI.instance.document.file == document, "a late answer replaced the newer choice")
+    assert(app:account():getProgress(late.key).chapter_id == "8", app:account():getProgress(late.key).chapter_id)
+    -- The abandoned command does not block the next one.
+    sheet = panel(); h.tap(sheet.button_widgets[3]); at("9")
+    print("PASS panel: a late answer does not replace a newer choice")
+
+    -- A return that fails can be tried again.
+    app:leftAt(late.key, "1"); h.ctl{op = "status", prefix = "/api/novel/hameln/late/chapter/1", status = 500}
+    panel(); h.pick("回到第 1 话")
+    h.wait(function() return app.bus:inFlightCount() == 0 and not ReaderUI.instance.kovelia:controller():_busy() end, "failed return")
+    sheet = panel(); assert(sheet.rows[1].text == "回到第 1 话", texts(sheet)); h.pick("回到第 1 话"); at("1")
+    sheet = panel(); assert(sheet.rows[1].text == "回到第 9 话", texts(sheet)); sheet:close()
+
+    -- Another account never sees where this one was. Looking at the catalog must leave nothing behind.
+    sheet = panel(); h.tap(sheet.button_widgets[2]); h.page("目录"):close()
+    screens:openSettings(); h.page("我的"); h.pick("未登录"); h.login(); screens:exit()
+    screens:openDetail(late); view = h.page("作品详情"); assert(not view.current)
+    h.tap(view.buttons.toc); toc = h.page("目录")
+    toc:goToIndex(toc.positions[5]); h.manager:forceRePaint(); h.tap(toc._entry_of[toc.positions[5]].widget); at("5")
+    assert(app:leftAt(late.key) == nil, "a place of another account: " .. tostring(app:leftAt(late.key)))
+    sheet = panel(); assert(sheet.rows[1].text == "语言与译源", texts(sheet)); sheet:close()
+    app.session:logout(); assert(app:leftAt(late.key) == "9", "the guest keeps its own")
+    ReaderUI.instance:onHome(); h.wait(function() return not ReaderUI.instance end, "closed after sign-out")
+    h.plugin = require("apps/filemanager/filemanager").instance.kovelia
+    print("PASS panel: a failed return keeps the way back; accounts do not share it")
+
     -- A wenku volume has the host's table of contents and no neighbours.
     assert(app:setLanguageSettings{mode = "zh", translators = {"sakura", "gpt", "youdao"}})
     local wenku = Identity.book("wenku", nil, "64a0000000000000000000a1")
-    local view = screens:openDetail(wenku); h.wait(function() return h.top() == view and not view.loading end, "wenku")
+    view = screens:openDetail(wenku); h.wait(function() return h.top() == view and not view.loading end, "wenku")
     h.tap(view.primary); h.reader()
     sheet = panel(); assert(not sheet.buttons and texts(sheet) == "本卷目录,语言与译源,作品详情与评论,排版设置,回书架", texts(sheet)); sheet:close()
     ReaderUI.instance:onHome()

@@ -412,7 +412,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             items = [{"id": i, "subjectKey": parts[5], "rootId": None, "content": "评论%d" % i, "authorId": "x",
                       "authorUsername": "读者%d" % i, "authorBlocked": i == 3, "status": 1 if i == 2 else 0,
                       "createdAt": "2026-01-01", "updatedAt": "2026-01-01", "replyCount": 0}
-                     for i in range(1, total + 1)][(page - 1) * size: page * size]
+                     # A comment written since page 1 was read pushes its last one onto the next page.
+                     for i in range(1, total + 1)][(page - 1) * size - (page > 1 and not replies and bool(state.get("ui_catalog"))): page * size]
             if state.get("ui_catalog"):
                 for item in items:
                     if replies:
@@ -426,6 +427,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             item["content"] = "长评论𠀀😀" * 100 + "末尾"
                         elif item["id"] == 5:
                             item["content"] = "😀"
+                        elif item["id"] == 7:
+                            item["replyCount"] = 5  # The count without the replies.
             if catalog:
                 for item in items:
                     item["content"] = ("谢谢翻译，期待下一话！", "前面埋下的伏笔终于回收了。", "从第一卷一路读到这里，辛苦了。",

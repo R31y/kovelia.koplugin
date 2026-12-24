@@ -405,6 +405,7 @@ end
 function Library.matchesDownload(pub, scope)
     if not scope then return true end
     if scope.pub_id then return pub.pub_id == scope.pub_id end
+    if scope.pub_ids then return scope.pub_ids[pub.pub_id] == true end
     if scope.profile_key and scope.profile_key ~= pub.profile_key then return false end
     if scope.volume_id then return pub.kind == "wenku" and pub.family_key == scope.volume_id end
     return scope.family_key and pub.kind == scope.kind and pub.family_key:match("^(.*)#%d+$") == scope.family_key

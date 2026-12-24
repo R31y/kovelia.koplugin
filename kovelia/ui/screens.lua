@@ -3,6 +3,7 @@ local UIManager = require("ui/uimanager")
 local K = require("kovelia.core.ui.kit")
 local Grid = require("kovelia.core.ui.grid")
 local Sheet = require("kovelia.core.ui.sheet")
+local ReaderPort = require("kovelia.core.koreader.reader_port")
 local Browse = require("kovelia.domain.browse")
 local Messages = require("kovelia.core.ui.messages")
 local Identity = require("kovelia.domain.identity")
@@ -15,7 +16,7 @@ local Screens = {}
 Screens.__index = Screens
 
 function Screens.new(app, opts)
-    local self = setmetatable({app = app, host = opts and opts.host, windows = setmetatable({}, {__mode = "k"}),
+    local self = setmetatable({app = app, host = opts and opts.host, reader_at = opts and opts.reader_at, windows = setmetatable({}, {__mode = "k"}),
         states = {}, generation = 0}, Screens)
     K.setCoverLoader(app.covers)
     require("kovelia.core.ui.title_page").setSources(Meta.sources, Meta.wenku)
@@ -137,7 +138,6 @@ end
 -- Before a book opens: which pages to show again once it is closed. Pages opened over a reader have no
 -- root below them; closing that reader still leads back to where reading started.
 function Screens:remember()
-    self.reader_at = nil
     local pages = {}
     for _, entry in ipairs(UIManager._window_stack) do
         local view = entry.widget
@@ -153,8 +153,12 @@ end
 
 function Screens:returnFromReader()
     local back = self.back
-    self.back, self.reader_at = nil, nil
-    if not back or back.account ~= self.app.session:accountKey() or not self.app:account() then return self:open() end
+    self.back = nil
+    if not self.app:account() then return self:open() end
+    if not back or back.account ~= self.app.session:accountKey() then
+        self:dismissOverlays()
+        return self:openShelf("reading")
+    end
     self:dismissOverlays()
     for _, page in ipairs(back.pages) do
         self.restoring = page.list
@@ -235,7 +239,7 @@ end
 function Screens:confirm(text, on_yes, opts)
     local account, generation = self.app:account(), self.generation
     return self:showWindow(require("ui/widget/confirmbox"):new{text = text, ok_text = opts and opts.ok_text or "确定",
-        cancel_text = "取消", ok_callback = function()
+        cancel_text = opts and opts.cancel_text or "取消", ok_callback = function()
             if generation == self.generation and account == self.app:account() then on_yes() end
         end})
 end
@@ -491,6 +495,13 @@ function Screens:resumeTarget(progress)
     return self.app.history:resumeTarget(progress)
 end
 
+-- A chapter last read in the original is continued there, whatever the settings say.
+function Screens:resumesOriginal(progress)
+    local id = progress and progress.kind == "web" and progress.position and progress.position.pub_id
+    local pub = id and self.app:account():getPublication(id)
+    return pub ~= nil and pub ~= false and pub.profile_key == Language.original("web").key
+end
+
 function Screens:conflictText(ref, conflict)
     local toc = self.app:account():getTocState(ref.key)
     local function chapter(id)
@@ -560,8 +571,9 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, 
     end
     local request = {}
     -- Over an open reader its own place counts: the last checkpoint may be older.
-    local before = explicit and ref.kind == "web" and (self.reader_at and self.reader_at.book_key == ref.key and self.reader_at
-        or account:getProgress(ref.key))
+    local reader = explicit and self.reader_at and self.reader_at()
+    local before = explicit and ref.kind == "web" and (reader and reader.book_key == ref.key and reader or account:getProgress(ref.key))
+    ReaderPort.navigate()
     self.open_request, self.download_request = request, nil
     local function live()
         return self.open_request == request and generation == self.generation and account == app:account()
@@ -582,6 +594,8 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, 
         local conflict = not explicit and not resolving_conflict and ref.kind == "web" and not app:isOffline() and app.sync:conflict(ref)
         if conflict then return self:resolveConflict(book, conflict, on_opened, on_change) end
         local opts = {foreground = true, downloaded = detail.offline_fallback, profile = original and Language.original("web") or nil}
+        local progress = not explicit and not resolving_conflict and account:getProgress(ref.key)
+        if progress and progress.chapter_id == target and self:resumesOriginal(progress) then opts.profile = Language.original("web") end
         local candidate, ready
         -- Only a wait long enough to notice gets a window; tapping it away gives the open up.
         local wait, shown
@@ -621,18 +635,13 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, 
             if not live() then return end
             if not pub then
                 if e and ref.kind == "web" and (e.code == "NO_CHAPTER_TRANSLATION" or e.code == "NO_SELECTED_TRANSLATION") then
-                    -- Continuing a chapter last read in the original stays there.
-                    local progress = not explicit and not resolving_conflict and account:getProgress(ref.key)
-                    local last = progress and progress.chapter_id == target and progress.position and progress.position.pub_id
-                        and account:getPublication(progress.position.pub_id)
-                    if last and last.profile_key == Language.original("web").key and opts.profile == nil then return retry() end
                     return missingTranslation(self, detail.detail, candidate or app:languageSettings(), e.code, retry)
                 end
                 return self:error(e)
             end
             -- The host restores the exact position on the same revision. A chapter jump there
             -- would rewind it to the start; a different revision only inherits the chapter id.
-            local progress = not explicit and account:getProgress(ref.key)
+            progress = not explicit and account:getProgress(ref.key)
             local position = progress and progress.position
             local restored = position and position.pub_id == pub.pub_id and progress.chapter_id == target
                 and (not position.revision or position.revision == pub.revision) and position.xpointer
@@ -652,13 +661,12 @@ function Screens:_resume(book, target, on_opened, explicit, resolving_conflict, 
             if before and before.chapter_id and before.chapter_id ~= target then app:leftAt(ref.key, before.chapter_id) end
             self:remember()
             self:exit()
-            require("kovelia.core.koreader.reader_port").open(pub, {user = true,
+            ReaderPort.open(pub, {user = true,
                 context = (detail.toc or ref.kind == "wenku") and detail or nil,
                 chapter_id = ref.kind == "web" and not restored and target or nil})
             if on_opened then on_opened(pub) end
         end
         if not explicit and app:isOffline() then
-            local progress = not resolving_conflict and account:getProgress(ref.key)
             local pub, e, profile = app.reading:offlinePublication(account, detail, target, progress and progress.position)
             if not pub and e.code == "NOT_CACHED" then return self:info(Messages.text(e) .. " · 当前语言未下载或文件不存在") end
             detail.fixed_profile = profile
@@ -725,6 +733,9 @@ function Screens:openToc(ref, book)
 end
 function Screens:openDownloads()
     return page(require("kovelia.ui.screens.downloads").open(self), Screens.openDownloads)
+end
+function Screens:openDownloadedFiles(key)
+    return page(require("kovelia.ui.screens.downloads").openFiles(self, key), function(screens) return screens:openDownloadedFiles(key) end)
 end
 function Screens:openSettings()
     return page(require("kovelia.ui.screens.settings").open(self), Screens.openSettings)

@@ -12,6 +12,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(view.rows[1].value == "2026-01-01" and view.rows[2].body == "该评论已隐藏" and view.rows[5].body == "［表情］")
     -- Short comments are complete and not tappable; heights follow the text.
     assert(view.rows[1].callback and not view.rows[2].callback and not view.rows[4].callback)
+    assert(view.rows[7].reply_count == 0 and not view.rows[7].callback, "replies nobody can show were promised")
     assert(view._entry_of[1].h > view._entry_of[4].h and view._entry_of[4].h > view._entry_of[2].h)
     assert(#view.rows[4].replies == 1 and view.rows[4].replies[1].body == "回复1")
     assert(view.rows[6].callback, "a shortened reply can be opened")

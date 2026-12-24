@@ -5,6 +5,7 @@
 -- the persisted grouping state of the work (domain/toc.lua).
 local Identity = require("kovelia.domain.identity")
 local Meta = require("kovelia.domain.novelia_meta")
+local Volume = require("kovelia.domain.volume")
 local Toc = require("kovelia.domain.toc")
 local Errors = require("kovelia.core.domain.errors")
 
@@ -202,6 +203,12 @@ function Catalog:webDetail(params, done, opts)
         end)
 end
 
+-- A detail cached before volumes were ordered still has the order of the site.
+local function arranged(detail)
+    if detail.volumes and detail.volumes[1] and not detail.volumes[1].label then Volume.arrange(detail.volumes, detail.title_jp) end
+    return detail
+end
+
 function Catalog:wenkuDetail(params, done, opts)
     local ok, ref = pcall(book_ref, {kind = "wenku", novel_id = params.novel_id})
     if not ok then return done(nil, Errors.new("INVALID_REQUEST", "作品标识无效")) end
@@ -210,7 +217,7 @@ function Catalog:wenkuDetail(params, done, opts)
         max_age = opts and opts.max_age, cache_only = opts and opts.cache_only, call = list_call(self, "catalog", "wenkuDetail", p, opts)},
         function(detail, err, meta)
             if not detail then return done(nil, err) end
-            done({ref = ref, detail = detail}, nil, meta)
+            done({ref = ref, detail = arranged(detail)}, nil, meta)
         end)
 end
 
@@ -228,7 +235,7 @@ function Catalog:cachedDetail(ref)
     local params = {provider_id = ref.provider_id, novel_id = ref.novel_id}
     local cache = store:getCache(Catalog.cacheKey(ref.kind .. "_detail", params))
     if not cache then return nil end
-    local d = cache.value
+    local d = ref.kind == "wenku" and arranged(cache.value) or cache.value
     local toc = ref.kind == "web" and Toc.normalize(d.toc, store:getTocState(ref.key)) or nil
     return {ref = ref, detail = d, toc = toc, volumes_count = d.volumes and #d.volumes, favored = d.favored}
 end

@@ -73,8 +73,15 @@ function Sheet:rebuild()
         group[#group + 1] = FrameContainer:new{padding = 0, padding_left = margin, padding_top = K.px(10), padding_bottom = K.px(6),
             margin = 0, bordersize = 0, self:_buttons(inner)}
     end
-    local head_h, pager_h = group:getSize().h, K.px(T.HIT)
-    local room = math.floor(self.height * HEIGHT) - head_h
+    self.notice_widget = nil
+    if self.notice then
+        self.notice_widget = K.box(self.notice.text, {width = inner, size = 13, lines = 2})
+        group[#group + 1] = FrameContainer:new{padding = 0, padding_left = margin, padding_top = K.px(8), padding_bottom = K.px(8),
+            margin = 0, bordersize = 0, self.notice_widget}
+        group[#group + 1] = K.rule(self.width)
+    end
+    local head_h, pager_h, foot_h = group:getSize().h, K.px(T.HIT), K.px(T.SPACE.s)
+    local room = math.floor(self.height * HEIGHT) - head_h - foot_h
     self:_paginate(inner, room)
     if #self.pages > 1 then self:_paginate(inner, room - pager_h) end
     local body_h = 0
@@ -89,7 +96,7 @@ function Sheet:rebuild()
         group[#group + 1] = self:_pager(self.width)
         self.layout[#self.layout + 1] = self:_pagerFocus()
     else self.prev_button, self.next_button, self.pager_label, self.pager_jump = nil, nil, nil, nil end
-    group[#group + 1] = K.vspace(K.px(T.SPACE.s))
+    group[#group + 1] = K.vspace(foot_h)
     group:resetLayout()
     local size = group:getSize()
     self.area = Geom:new{x = 0, y = self.height - size.h, w = self.width, h = size.h}
@@ -115,6 +122,10 @@ function Sheet:onShellSwipe(_, ges)
     return true
 end
 
+function Sheet:setNotice(notice)
+    self.notice = notice
+    self:refresh()
+end
 function Sheet:refresh()
     if self.closed then return end
     self._page_key = nil
@@ -124,7 +135,9 @@ function Sheet:refreshBody()
     if self.closed then return end
     local before = self.area
     self:rebuild()
-    UIManager:setDirty(before.y < self.area.y and "all" or self, "ui", before.y < self.area.y and before or self.area)
+    -- Both are as wide as the screen and end at its bottom, unless the screen itself changed.
+    local area = before.w ~= self.area.w and self.dimen or before.h > self.area.h and before or self.area
+    UIManager:setDirty(area == self.area and self or "all", "ui", area)
 end
 function Sheet:onShow() UIManager:setDirty(self, "ui", self.area) end
 function Sheet:onCloseWidget()

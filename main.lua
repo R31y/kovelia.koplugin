@@ -233,6 +233,7 @@ end
 
 -- Closing a book makes the host show the folder it is in; for a publication that is Kovelia's own
 -- storage. This one reader goes back to the user's folder and the Kovelia page reading started from.
+local last_file
 local function return_to_kovelia(ui)
     if rawget(ui, "showFileManager") then return end
     local show = ui.showFileManager
@@ -257,11 +258,16 @@ function Kovelia:onReaderReady()
     if not doc then return end
     if not Kovelia.ownsFile(doc.file) then
         if shared_screens then shared_screens.back = nil end
+        last_file = nil
         return
     end
     return_to_kovelia(self.ui)
     local c = self:controller()
-    if c:onReaderReady() then active_controller = c end
+    local attached = c:onReaderReady()
+    if attached then active_controller = c end
+    -- Another book chosen in the host itself does not lead back to where the previous one came from.
+    if shared_screens and last_file ~= doc.file and not (attached and shared_port.requested) then shared_screens.back = nil end
+    last_file = doc.file
 end
 
 function Kovelia:_reader(method)
@@ -323,7 +329,12 @@ function Kovelia:addToMainMenu(items)
 end
 
 function Kovelia:screens()
-    if not shared_screens then shared_screens = require("kovelia.ui.screens").new(Kovelia.app(), {host = self}) end
+    if not shared_screens then shared_screens = require("kovelia.ui.screens").new(Kovelia.app(), {host = self, reader_at = function()
+        -- Asked for when needed: a stored place would outlive a chapter change or a sign-out.
+        local pub = shared_port and shared_port.publication
+        local position = pub and shared_port:position()
+        return position and {book_key = pub.book_key, chapter_id = position.chapter_id}
+    end}) end
     shared_screens.host = self
     return shared_screens
 end

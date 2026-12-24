@@ -6,7 +6,9 @@ local Search = {}
 -- The site's exact form is the original word followed by "$"; a space means "and also", so a tag that
 -- contains one cannot be asked for.
 function Search.isTag(tag)
-    return tag ~= "" and not tag:find("[%s$|]") and not tag:find("　", 1, true) and tag:sub(1, 1) ~= "-"
+    if tag == "" or tag:find("[%s$|]") or tag:sub(1, 1) == "-" then return false end
+    -- No-break, typographic and ideographic spaces.
+    return not (tag:find("\194\160") or tag:find("\226\128[\128-\138\175]") or tag:find("\226\129\159") or tag:find("\227\128\128"))
 end
 
 -- query: results to show again after reading, instead of asking for one. tags: {list = the site's words,
@@ -61,7 +63,7 @@ function Search.open(screens, kind, query, tags)
         local function switch(value)
             if kind ~= value then kind = value; show() end
         end
-        local title, chips = query or "搜索", nil
+        local title, chips, more = query or "搜索", nil, nil
         if tags then
             local words, names = {}, {}
             chips = {}
@@ -74,6 +76,13 @@ function Search.open(screens, kind, query, tags)
                     show()
                 end}
             end
+            more = {text = "更多标签", callback = function()
+                local items = {}
+                for i, chip in ipairs(chips) do
+                    items[i] = {text = chip.text, bold = chip.active, value = chip.active and "✓" or nil, callback = chip.callback}
+                end
+                screens:menu("标签", items)
+            end}
             query, title = table.concat(words, " "), "标签：" .. table.concat(names, "、")
         end
         local options = {title = title, search_kind = kind, back = true, edit_title = edit,
@@ -95,11 +104,11 @@ function Search.open(screens, kind, query, tags)
             if old and old.query and old.search_kind == kind then
                 -- Keep the last successful viewport until this query has an answer, including on failure.
                 view.title, view.filters, view.on_next, view.advance_pending = title, filters, nil, nil
-                view.chip_rows = tags and {chips} or nil
+                view.chip_rows, view.more_chips = tags and {chips} or nil, more
                 view:refresh()
             else
                 options.filters, options.cover_grid = filters, kind == "wenku"
-                options.chip_rows, options.single_chip_line = tags and {chips} or nil, true
+                options.chip_rows, options.single_chip_line, options.more_chips = tags and {chips} or nil, true, more
                 options.empty_text, options.empty_title = "", "正在搜索…"
                 view = screens:showWindow(screens:bookView(options))
             end

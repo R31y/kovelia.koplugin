@@ -53,28 +53,43 @@ local function status(job, now)
     return text
 end
 
--- Preview and commit have identical scope. Protection is checked again at the actual retirement.
-function Downloads.remove(screens, key, title, reload, scope, job)
+-- Only the files the question names are deleted, also when a running task adds others meanwhile.
+-- Protection is checked again at the actual retirement. Tasks are not touched, except finished ones that
+-- have no file left: they would only be a record of nothing.
+function Downloads.remove(screens, key, title, reload, scope)
     local app, store = screens.app, screens.app:account()
     local preview, err = app.library:removalPreview(store, key, scope)
     if not preview then return screens:error(err) end
-    local bytes = 0
-    for _, pub in ipairs(preview.delete) do bytes = bytes + pub.bytes end
+    local bytes, ids = 0, {}
+    for _, pub in ipairs(preview.delete) do bytes, ids[pub.pub_id] = bytes + pub.bytes, true end
+    for _, pub in ipairs(preview.archive) do ids[pub.pub_id] = true end
     local text = string.format("删除《%s》的下载？\n将删除 %d 个文件（%s）。", title, #preview.delete, Downloads.size(bytes))
-    if job and #preview.delete == 0 then text = "取消《" .. title .. "》的这个下载？" end
     if preview.protected_count > 0 then
         text = text .. "\n有书签、标注或正在读的 " .. preview.protected_count .. " 个文件会保留。"
     end
     text = text .. "\n阅读进度不受影响。"
     local function commit()
-        local result, e
-        if job then
-            result, e = app.download:removeJob(job.job_id, {account = job.account, remove_files = true})
-        else result, e = app.library:removeBookDownloads(store, key, scope) end
+        local result, e = app.library:removeBookDownloads(store, key, {pub_ids = ids})
         if not result then screens:error(e) end
+        for _, job in ipairs(store:listJobs(key) or {}) do
+            if job.state == "done" then
+                local left = app.library:removalPreview(store, key, app.download.scopeOf(job))
+                if left and #left.delete + #left.archive == 0 then app.download:removeJob(job.job_id, {account = job.account}) end
+            end
+        end
         reload()
     end
     screens:confirm(text, commit, {ok_text = "删除"})
+end
+
+function Downloads.cancel(screens, job, title, reload)
+    local app = screens.app
+    screens:confirm("取消《" .. title .. "》的这个下载？\n已经下载好的文件会保留。", function()
+        local ok, e = app.download:removeJob(job.job_id, {account = job.account})
+        if not ok then screens:error(e)
+        else app.library:collectFragments(app:account()) end
+        reload()
+    end, {ok_text = "取消下载", cancel_text = "返回"})
 end
 
 -- Pinned files select the families. A partial range must refresh its original selection,
@@ -116,6 +131,10 @@ function Downloads.update(screens, book)
             spec.chapter_ids, spec.title = spec.original.chapter_ids, spec.original.title
         else
             if spec.kind == "range" then spec.family_key = nil end
+            -- The title is part of the file: an update keeps the name of the volume.
+            for _, v in ipairs(spec.kind == "volume" and book.toc and book.toc.volumes or {}) do
+                if v.key == spec.family_key then spec.title = v.title end
+            end
             for _, chapter in ipairs(book.toc and book.toc.chapters or {}) do
                 if spec.members[chapter.id] then spec.chapter_ids[#spec.chapter_ids + 1] = chapter.id end
             end
@@ -183,9 +202,9 @@ local function summary(g)
     return #parts > 0 and table.concat(parts, " · ") or "还没有下载好的内容"
 end
 
--- The files of one work. A finished task is the record of its file: both go together.
-local function openFiles(screens, key)
-    local app, queue, view = screens.app, screens.app.download, nil
+local FINISHED = {done = true, partial = true, failed = true}
+function Downloads.openFiles(screens, key)
+    local app, view = screens.app, nil
     local function reload()
         if view.closed then return end
         local groups, e = groupData(app)
@@ -194,23 +213,14 @@ local function openFiles(screens, key)
         for _, g in ipairs(groups) do if g.key == key then group = g end end
         local rows = {}
         for _, pub in ipairs(group and group.pubs or {}) do
-            local family = pub.family_key:match("^(.*)#%d+$") or pub.family_key
-            local task
-            for _, job in ipairs(group.jobs) do
-                local scope = queue.scopeOf(job)
-                if scope.profile_key == pub.profile_key and (scope.volume_id or scope.family_key) == family then task = job end
-            end
             local label = pub.archived and "有标注，保留" or "已下载"
             if not app.library:exists(pub.path) then label = "文件不可用" end
             rows[#rows + 1] = {text = Meta.publicationTitle(pub), pub = pub, subtitle = label .. " · " .. Downloads.size(pub.bytes),
                 callback = function()
                     local function read() screens:readDownloaded(Identity.fromKey(key), {pub_id = pub.pub_id}) end
                     if pub.archived then return read() end
-                    local scope = {kind = pub.kind, profile_key = pub.profile_key, volume_id = pub.kind == "wenku" and pub.family_key or nil,
-                        family_key = pub.family_key:match("^(.*)#%d+$")}
-                    if task then scope = queue.scopeOf(task) end
                     screens:menu(Meta.publicationTitle(pub), {{text = "阅读", callback = read}, {text = "删除", callback = function()
-                        Downloads.remove(screens, key, Meta.publicationTitle(pub), reload, scope, task)
+                        Downloads.remove(screens, key, Meta.publicationTitle(pub), reload, {pub_id = pub.pub_id})
                     end}})
                 end}
         end
@@ -219,8 +229,11 @@ local function openFiles(screens, key)
         view:refreshBody()
     end
     view = Rows:new{title = "已下载的文件", back = true, no_progress_strip = true, empty_text = "没有文件", reload = reload}
-    local unsubscribe = app:onDownloadChange(function(job) if job and job.book_key == key and not active(job) then reload() end end)
-    view.on_close = unsubscribe
+    local unsubscribe = app:onDownloadChange(function(job) if job and job.book_key == key and FINISHED[job.state] then reload() end end)
+    view.on_close = function()
+        unsubscribe()
+        for below in pairs(screens.windows) do if below.manages_downloads and not below.closed then below.changed() end end
+    end
     screens:showWindow(view)
     reload()
     return view
@@ -252,15 +265,12 @@ function Downloads.open(screens)
         if not job then
             choices[#choices + 1] = {text = "作品详情", callback = function() screens:openDetail(Identity.fromKey(group.key)) end}
             if #group.pubs > 0 then
-                choices[#choices + 1] = {text = "查看文件", value = #group.pubs .. " 个", more = true, callback = function()
-                    local files = openFiles(screens, group.key)
-                    local close = files.on_close
-                    files.on_close = function() close(); view.reload() end
-                end}
+                choices[#choices + 1] = {text = "查看文件", value = #group.pubs .. " 个", more = true, callback = function() screens:openDownloadedFiles(group.key) end}
             end
         end
         choices[#choices + 1] = {text = job and "取消这个下载" or "删除本书已下载内容", callback = function()
-            Downloads.remove(screens, group.key, group.title, view.reload, job and queue.scopeOf(job), job)
+            if job then return Downloads.cancel(screens, job, job.spec.title or group.title, view.reload) end
+            Downloads.remove(screens, group.key, group.title, view.reload)
         end}
         screens:menu(job and job.spec.title or group.title, choices, not job and summary(group) or status(job, app.clock()))
     end
@@ -297,7 +307,7 @@ function Downloads.open(screens)
         if queue.manual_paused or queue.halted then queue:resume() else queue:pause() end
         reload()
     end
-    view = Downloads:new{title = "下载管理", back = true, no_progress_strip = true, empty_text = "暂无下载", reload = reload,
+    view = Downloads:new{manages_downloads = true, title = "下载管理", back = true, no_progress_strip = true, empty_text = "暂无下载", reload = reload,
         actions = {{key = "pause", text = "暂停全部", alt_text = "继续全部", callback = toggle}}}
     view.changed = function() if not view.closed and view:visible() then reload() end end
     view.tick = function()

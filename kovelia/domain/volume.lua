@@ -4,6 +4,7 @@ local Volume = {}
 
 local KANJI = {["一"] = 1, ["二"] = 2, ["三"] = 3, ["四"] = 4, ["五"] = 5, ["六"] = 6, ["七"] = 7, ["八"] = 8, ["九"] = 9}
 local PARTS = {["上"] = 1, ["中"] = 2, ["下"] = 3}
+local COUNTER = {["巻"] = true, ["卷"] = true}
 local CHAR = "[%z\1-\127\194-\244][\128-\191]*"
 
 local function trim(text) return text:match("^%s*(.-)%s*$") end
@@ -57,7 +58,17 @@ local function tokens(text)
     local out, i = {}, 1
     while i <= #text do
         local first, last = text:find("^%d+%.?%d*", i)
-        if first then
+        -- 第2巻 is the same token as 2 or 第二巻, 上巻 the same as 上.
+        local marked, digits = text:match("^第%s*()(%d+%.?%d*)%s*", i)
+        local after = marked and select(2, text:find("^第%s*%d+%.?%d*%s*", i)) + 1
+        local part = PARTS[text:sub(i, i + 2)] and COUNTER[text:sub(i + 3, i + 5)]
+        if after and COUNTER[text:sub(after, after + 2)] then
+            first, last = i, after + 2
+            out[#out + 1] = {text = digits, number = tonumber(digits), first = first, last = last}
+        elseif part then
+            last = i + 5
+            out[#out + 1] = {text = text:sub(i, i + 2), first = i, last = last}
+        elseif first then
             if text:sub(last, last) == "." then last = last - 1 end
             out[#out + 1] = {text = text:sub(first, last), number = tonumber(text:sub(first, last)), first = first, last = last}
         else
@@ -68,7 +79,7 @@ local function tokens(text)
                 local c = text:sub(at, at + 2)
                 if c == "十" then value = (value == 0 and 1 or value) * 10
                 elseif KANJI[c] then value = value + KANJI[c]
-                else last = (c == "巻" or c == "卷") and at + 2 or nil; break end
+                else last = COUNTER[c] and at + 2 or nil; break end
                 at = at + 3
             end
             if last and value > 0 then
@@ -240,7 +251,8 @@ function Volume.arrange(volumes, work_title)
     end
     table.sort(parsed, function(a, b)
         if a.rank ~= b.rank then return a.rank < b.rank end
-        if a.number and b.number and a.number ~= b.number then return a.number < b.number end
+        local m, n = a.number or math.huge, b.number or math.huge
+        if m ~= n then return m < n end
         return a.site < b.site
     end)
     for i, p in ipairs(parsed) do

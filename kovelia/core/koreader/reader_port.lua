@@ -30,6 +30,7 @@ local canonical_owned, browser_home
 -- it.
 local account_epoch = 0
 local latest_open = 0
+local navigation = 0
 local handed = {}
 local opening_token = nil
 local system_suspended = false
@@ -168,6 +169,14 @@ end
 
 -- A user navigation (a jump inside the open file, a new operation), suspend: pending/handed requests
 -- are void and no longer protected.
+-- Every request to go somewhere, from the reader or from a page over it, takes the next number. Work that
+-- waited for an answer goes on only while its number is still the latest.
+function ReaderPort.navigate()
+    navigation = navigation + 1
+    return navigation
+end
+function ReaderPort.navigation() return navigation end
+
 function ReaderPort.voidOpens()
     latest_open = -1
     pending_open, handed = {}, {}
@@ -360,6 +369,8 @@ function ReaderPort:attach(ui, pub)
         end
     end
     self._claimed_pending = pending
+    -- Whether Kovelia asked for this document, or the host opened it by itself.
+    self.requested = pending ~= nil
     if pending and pending.context then self.context = pending.context
     elseif not (self.context and self.context_book == pub.book_key) then self.context = nil end
     self.context_book = pub.book_key

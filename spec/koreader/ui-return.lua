@@ -28,10 +28,10 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             if w.text and not screens.windows[w] then h.manager:close(w) end
         end
     end
-    local function closed(expected, label)
+    local function closed(expected, label, dir)
         h.wait(function() return not ReaderUI.instance and FileManager.instance and titles() == expected end, label .. ": " .. expected)
         h.wait(function() return not h.top().loading end, label)
-        assert(FileManager.instance.file_chooser.path == books .. "/sub", FileManager.instance.file_chooser.path)
+        assert(FileManager.instance.file_chooser.path == (dir or books .. "/sub"), FileManager.instance.file_chooser.path)
         assert(not h.plugin.ownsFile(G_reader_settings:readSetting("lastdir") .. "/x"))
         quiet()
         h.plugin = FileManager.instance.kovelia
@@ -41,6 +41,16 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         h.tap(button)
         return h.reader()
     end
+
+    -- Opened by the host before anything was read: still the shelf.
+    local function file_of(id)
+        local work = h.call(function(cb) app.catalog:freshDetail(require("kovelia.domain.identity").book("web", "hameln", id), cb) end)
+        return h.call(function(cb) app.reading:openChapter(work, "1", {}, cb) end).path
+    end
+    ReaderUI:showReader(file_of("1040")); h.reader():onHome()
+    -- The host remembers the folder it last opened a book from, not the one on screen.
+    closed("书架", "no history", books); screens:exit()
+    FileManager.instance.file_chooser:changeToPath(books .. "/sub")
 
     -- Third page of a website list, then the work: both come back, the list without a request.
     quiet()
@@ -98,11 +108,19 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local path = assert(store:listPublications(ref.key)[1]).path
     ReaderUI:showReader(path); h.reader():onHome()
     closed("书架", "host history")
-    -- A sign-out while reading leaves nothing of the previous page.
+    -- Another book chosen in the host's own history does not lead back to where the first came from.
+    screens:exit(); screens:openDiscover("web"); h.page("发现"); screens:openDetail(ref)
+    read(h.page("作品详情").primary)
+    path = file_of("1041"); ReaderUI.instance:switchDocument(path)
+    h.wait(function() return ReaderUI.instance and ReaderUI.instance.document.file == path and h.plugin.port().ready end, "host switch")
+    ReaderUI.instance:onHome(); closed("书架", "host switched books")
+    -- Signing in while reading leaves nothing of the previous page.
     screens:exit()
     h.plugin:onKoveliaOpen(); view = screens:openDetail(ref); h.page("作品详情")
     read(view.primary)
-    screens.back.account = "someone else"
+    local source = screens.back; assert(source)
+    screens:openSettings(); h.page("我的"); h.pick("未登录"); h.login(); screens:exit()
+    assert(screens.back == source and source.account ~= app.session:accountKey())
     ReaderUI.instance:onHome()
     closed("书架", "account changed")
     print("PASS return: search results, host history and a changed account")

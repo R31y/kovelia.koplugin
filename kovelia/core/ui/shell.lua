@@ -347,37 +347,50 @@ function Shell:_chips(width)
     local group = VerticalGroup:new{align="left"}
     for _, row in ipairs(self.chip_rows or {}) do
         local line, used, focus = HorizontalGroup:new{}, 0, {}
+        local inner, extra = width - 2 * margin, self.chip_action
+        local chips, total, limit = {}, 0, inner
+        for i, item in ipairs(row) do
+            chips[i] = K.chip(item.text, item.active, item.callback and function()
+                if not self.closed then item.callback() end end, 14)
+            total = total + chips[i]:getSize().w + (i > 1 and gap or 0)
+        end
+        -- One line only: what does not fit is behind the last chip.
+        local single = self.single_chip_line and total > inner
+        if single then extra = self.more_chips end
+        local action = extra and #group == 0 and K.chip(extra.text, false, function()
+            if not self.closed then extra.callback() end end, 14)
+        if single and action then limit = inner - action:getSize().w - gap end
         local function flush()
             if #line > 0 then
-                if self.chip_action and #group == 0 then
-                    local action = K.chip(self.chip_action.text, false, function()
-                        if not self.closed then self.chip_action.callback() end end, 14)
+                if action then
                     focus[#focus+1] = action
-                    local inner = width - 2 * margin
                     local h = math.max(line:getSize().h, action:getSize().h)
                     line = OverlapGroup:new{dimen=Geom:new{w=inner, h=h}, allow_mirroring=false,
                         LeftContainer:new{dimen=Geom:new{w=inner, h=h}, line},
                         RightContainer:new{dimen=Geom:new{w=inner, h=h}, action}}
+                    self.chip_action_button, action = action, nil
                 end
                 group[#group+1] = line; group[#group+1] = K.vspace(gap)
                 self.layout[#self.layout+1] = focus
             end
             line, used, focus = HorizontalGroup:new{}, 0, {}
         end
-        for _, item in ipairs(row) do
-            local chip = K.chip(item.text, item.active, item.callback and function()
-                if not self.closed then item.callback() end end, 14)
+        local full = false
+        for i, item in ipairs(row) do
+            local chip = chips[i]
+            local w = chip:getSize().w
+            if used > 0 and used + gap + w > limit then
+                if single then full = true else flush() end
+            end
             if item.key then
                 self.chip_buttons = self.chip_buttons or {}
-                self.chip_buttons[item.key] = chip
+                self.chip_buttons[item.key] = not full and chip or nil
             end
-            local w = chip:getSize().w
-            if used > 0 and used + w > width - 2 * margin then
-                if self.single_chip_line then chip:free(); break end
-                flush()
+            if full then chip:free()
+            else
+                if used > 0 then line[#line+1] = K.hspace(gap); used = used + gap end
+                line[#line+1] = chip; focus[#focus+1] = chip; used = used + w
             end
-            if used > 0 then line[#line+1] = K.hspace(gap); used = used + gap end
-            line[#line+1] = chip; focus[#focus+1] = chip; used = used + w
         end
         flush()
     end

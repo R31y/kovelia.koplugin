@@ -30,7 +30,7 @@ end
 
 -- opts: app (Application), port (shared ReaderPort), ui (ReaderUI)
 function Controller.new(opts)
-    return setmetatable({app = opts.app, port = opts.port, ui = opts.ui, open_screens = opts.open_screens, busy = false, op = nil, op_seq = 0}, Controller)
+    return setmetatable({app = opts.app, port = opts.port, ui = opts.ui, open_screens = opts.open_screens, op = nil, op_seq = 0}, Controller)
 end
 
 function Controller:attached()
@@ -41,20 +41,25 @@ end
 function Controller:_begin()
     self.op_seq = self.op_seq + 1
     ReaderPort.voidOpens()
-    local op = {id = self.op_seq, pub = self.port.publication, gen = self.port.generation}
-    self.op, self.busy = op, true
+    local op = {id = self.op_seq, nav = ReaderPort.navigate(), pub = self.port.publication, gen = self.port.generation}
+    self.op = op
     return op
 end
 
 -- The operation still owns the reader: nothing newer started, its publication is still open here, and
 -- the reader was not suspended, resumed or closed meanwhile.
 function Controller:_live(op)
-    return self.op == op and self:attached() and self.port.publication == op.pub and self.port.generation == op.gen
+    return self.op == op and op.nav == ReaderPort.navigation() and self:attached() and self.port.publication == op.pub and self.port.generation == op.gen
         and not self.port.suspended
 end
 
 function Controller:_end(op)
-    if self.op == op then self.op, self.busy = nil, false end
+    if self.op == op then self.op = nil end
+end
+
+-- Waiting for the target of an earlier command that nothing has replaced.
+function Controller:_busy()
+    return self.op ~= nil and self.op.nav == ReaderPort.navigation()
 end
 
 function Controller:onReaderReady()
@@ -172,7 +177,7 @@ end
 -- missing) is not trusted for the order. turned: by a page turn, which goes back to the last page; a
 -- command for the previous chapter means its beginning.
 function Controller:step(step, turned)
-    if not self:attached() or self.busy then return true end
+    if not self:attached() or self:_busy() then return true end
     local position = self.port:position()
     local from = position and position.chapter_id
     local inside = self.port:neighbor(step)
@@ -221,6 +226,7 @@ function Controller:_open(op, book, chapter_id, target, opts, on_opened)
         self:_end(op)
         if not pub then return self:_failed(book, chapter_id, target, err, opts and opts.candidate) end
         if on_opened and on_opened() == false then return end
+        if target and target.opened then target.opened() end
         ReaderPort.open(pub, {chapter_id = chapter_id, at_end = target and target.at_end, user = true,
             context = context_for(book, pub, opts and opts.profile)})
     end)
@@ -329,7 +335,7 @@ function Controller:switchLanguage(settings, patch)
     end
     if not candidate then return notice(ve and ve.message or "设置无效") end
     if not self:attached() then return self.app:setLanguageSettings(candidate) end
-    if self.busy then return end
+    if self:_busy() then return end
     local pub = self.port.publication
     local position = self.port:position()
     local chapter = position and position.chapter_id
@@ -366,8 +372,7 @@ function Controller:openPage(method)
     if method == "openToc" and pub.kind == "wenku" then return notice("文库作品没有分话目录。") end
     local ref = Identity.fromKey(pub.book_key)
     if not ref then return end
-    local screens, position = self.open_screens(), self.port:position()
-    screens.reader_at = {book_key = pub.book_key, chapter_id = position and position.chapter_id}
+    local screens = self.open_screens()
     if method == "openToc" then return screens:openToc(ref, self.app.catalog:cachedDetail(ref) or self.port.context) end
     screens[method](screens, ref)
 end
@@ -404,9 +409,9 @@ function Controller:openPanel()
         local left = ordinal and self.app:leftAt(pub.book_key)
         local back = left and Toc.ordinalOf(toc, left)
         if back and math.abs(back - ordinal) > 1 then
-            items[1] = {text = "回到第 " .. back .. " 话", value = "刚才读到的地方", callback = function()
-                self.app:leftAt(pub.book_key, from)
-                self:openChapter(book, left)
+            items[1] = {text = "回到第 " .. back .. " 话", value = "跳转前在读", callback = function()
+                -- Exchanged once the chapter is there: a failed or cancelled return can be tried again.
+                self:openChapter(book, left, {opened = function() self.app:leftAt(pub.book_key, from) end})
             end}
         end
         if pub.kind == "wenku" and ui.toc then
@@ -501,7 +506,7 @@ function Controller:onSuspend() if self:attached() then self.port:suspend() end 
 function Controller:onResume() if self:attached() then self.port:resume() end end
 function Controller:onCloseDocument()
     if self:attached() then self.port:close() end
-    self.op, self.busy = nil, false
+    self.op = nil
 end
 function Controller:onPendingTarget() if self:attached() then self.port:onPendingTarget() end end
 

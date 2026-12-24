@@ -114,9 +114,37 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local rank = screens:openDiscover("rank"); h.page("发现")
     h.choose(rank, "genre", "其他：散文"); rank = h.page("发现")
     h.tap(rank.filter_buttons.genre); sheet = h.top()
-    assert(#sheet.rows == 19 and #sheet.pages > 1 and sheet.page == sheet._page_of[18] and sheet.rows[18].value == "✓" and sheet.area.h < rank.height * 0.8)
+    assert(#sheet.rows == 19 and #sheet.pages > 1 and sheet.page == sheet._page_of[18] and sheet.rows[18].value == "✓" and sheet.area.h <= math.floor(rank.height * 0.72), sheet.area.h)
     for _, entry in ipairs(sheet.pages[sheet.page]) do assert(entry.widget.dimen.h >= K.px(44)) end
     h.tap(sheet.prev_button); assert(sheet.page < sheet._page_of[18] and h.top() == sheet)
     sheet:close(); assert(h.top() == rank)
     print("PASS sheets: sized to content, closed beside, by swipe and button, ranges named, long choices paged")
+
+    -- More tags than one line holds: the rest is behind the last chip. Every space is refused.
+    local many = {}
+    for i = 1, 16 do many[i] = "とても長いタグ" .. i end
+    many[17] = "空\194\160白"
+    h.ctl{op = "serial", key = "hameln/many", count = 2, title = "丁", tags = many}
+    h.ctl{op = "serial", key = "hameln/other", count = 2, title = "戊", tags = {many[1], many[16]}}
+    view = detail(Identity.book("web", "hameln", "many"))
+    h.tap(chip(view, many[1])); list = h.page("标签：" .. many[1])
+    assert(#list.books == 2 and not list.chip_buttons[many[16]] and list.chip_action_button)
+    assert(list.chip_action_button.dimen.x + list.chip_action_button.dimen.w <= list.width)
+    h.tap(list.chip_action_button); sheet = h.top()
+    assert(#sheet.rows == 16 and sheet.rows[1].value == "✓"); h.pick(many[16])
+    list = h.page("标签：" .. many[1] .. "、" .. many[16]); assert(#list.books == 2)
+    h.tap(list.chip_action_button); h.pick(many[1]); list = h.page("标签：" .. many[16]); assert(#list.books == 2)
+    local Search = require("kovelia.ui.screens.search")
+    for tag, ok in pairs({["A&B"] = true, ["C++"] = true, ["#100%"] = true, ["空 白"] = false, ["空　白"] = false, ["空\194\160白"] = false,
+        ["空\226\128\137白"] = false, ["a$"] = false, ["-a"] = false, [""] = false}) do assert(Search.isTag(tag) == ok, tag) end
+    list:close(); h.top():close()
+    print("PASS tags: the ones that do not fit can still be chosen")
+
+    -- A note on a sheet is part of it.
+    sheet = screens:menu("说明", {{text = "一项", callback = function() end}})
+    local height = sheet.area.h
+    sheet:setNotice{text = "目录未能更新"}; h.manager:forceRePaint()
+    assert(sheet.area.h > height and sheet.notice_widget.dimen.y > sheet.area.y and sheet.notice_widget.dimen.y < sheet._entry_of[1].widget.dimen.y)
+    sheet:close()
+    print("PASS sheets: a notice is drawn and counted")
 end)

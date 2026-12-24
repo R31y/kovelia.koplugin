@@ -161,7 +161,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local job = assert(queue:enqueue(book, {kind = "range", chapter_ids = {"1", "3"}, title = "首批"}))
     finished(job, "done")
     view = screens:openToc(web, book); h.page("目录")
-    assert(view.snapshot.readable == 2 and view.snapshot.contiguous_to == 1 and view.rows[2].downloaded)
+    assert(view.snapshot.readable == 2 and view.snapshot.downloaded == 2 and view.snapshot.contiguous_to == 1 and view.rows[2].downloaded)
     h.tap(view.toolbar_buttons.download); h.pick("自己选")
     local manual = h.page("自己选 · " .. screens:downloadTitle(book))
     assert(manual.title == "自己选 · 测试网络小说")
@@ -176,6 +176,10 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(manual._entry_of[1].widget)
     assert(manual.toolbar_buttons.range.text == "选一段" and manual.footer_button.text:find("已选的 3 话") and manual.rows[4].check and not manual.rows[3].check)
     h.tap(manual.toolbar_buttons.clear); assert(not manual.footer_button.enabled and not manual.rows[4].check)
+    -- Giving up after the first chapter leaves that one chosen, and the button knows.
+    h.tap(manual.toolbar_buttons.range); h.tap(manual._entry_of[5].widget); h.tap(manual.toolbar_buttons.range)
+    assert(manual.rows[5].check and manual.footer_button.enabled and manual.footer_button.text:find("已选的 1 话"))
+    h.tap(manual.toolbar_buttons.clear)
     h.tap(manual._entry_of[2].widget)
     h.tap(manual.footer_button)
     local plan = h.top().text

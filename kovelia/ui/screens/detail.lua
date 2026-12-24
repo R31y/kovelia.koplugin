@@ -350,7 +350,10 @@ function Detail:_primary(w)
             and not next(Language.availableFromCounts(self.book.detail.counts)) then
             self.original_only = true
             label, sub = again and "继续读日文原文 · 第 " .. start .. " 话" or "读日文原文", "还没有中文译文"
-        else label = again and "继续读第 " .. start .. " 话" or "从第 " .. start .. " 话开始读" end
+        else
+            label = again and "继续读第 " .. start .. " 话" or "从第 " .. start .. " 话开始读"
+            if again and self.resumes_original then sub = "日文原文" end
+        end
         if not enabled then label, sub = "还没有章节", nil end
     else
         -- The first volume that can be read, by its own name: the list starts with whatever was sorted first.
@@ -360,6 +363,10 @@ function Detail:_primary(w)
         end
         if start then
             label = (start == self.current and "继续读 " or "开始读 ") .. Volume.label(self.book.detail.volumes[start])
+            -- Offline the version read last is opened, whatever the settings say.
+            if not self.profiles[start] and not self.screens.app:isOffline() then
+                enabled, sub = false, self.errors[start] and Messages.text(self.errors[start])
+            end
         else
             local err = self.errors[1]
             enabled, sub = false, nil
@@ -538,6 +545,7 @@ function Detail:update(book)
         self.current, self.total, self.unit = self.snapshot.current, #book.toc.chapters, "话"
         for _ in pairs(self.snapshot.downloaded_set) do self.download_count = self.download_count + 1 end
         self.conflict = not app:isOffline() and app.sync:conflict(ref)
+        self.resumes_original = self.screens:resumesOriginal(store:getProgress(ref.key))
     else
         self.current, self.total, self.unit = nil, #d.volumes, "卷"
         self.profiles, self.errors, self.downloaded = volumeStatus(app, book)

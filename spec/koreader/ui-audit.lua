@@ -108,7 +108,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
                 and px >= 12 and px * 167 / screen:getDPI() >= 12, "title page font " .. tostring(px) .. " < " .. floor_px)
             result.title_page_min_font_px = math.min(result.title_page_min_font_px or px, px)
             result.title_page_min_dpi_floor = stats.min_dpi_floor
-        elseif name == "detail-web" then check(stats.rasters == 0, "web detail draws a title page") end
+        end
+        if name == "detail-web" then check(stats.rasters == 0, "web detail draws a title page") end
         if view.__kovelia_grid then
             check(stats.rasters == 0, "list rasterized a title page")
             for _, row in ipairs(view.layout) do

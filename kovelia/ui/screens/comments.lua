@@ -71,14 +71,15 @@ function Comments.open(screens, ref, _, on_close)
         for i, reply in ipairs(item.replies or {}) do replies[i] = shown(reply, now) end
         local function open()
             local text = {comment.body}
-            if #replies > 0 then text[2] = "\n—— " .. item.reply_count .. " 条回复 ——" end
+            if #replies > 0 then text[2] = "\n—— " .. #replies .. " 条回复 ——" end
             for _, reply in ipairs(replies) do
                 text[#text + 1] = "\n" .. reply.author .. " · " .. reply.when .. "\n" .. reply.body
             end
             screens:fullText(comment.author .. " · " .. comment.when, table.concat(text, "\n"))
         end
         return {text = comment.author, value = comment.when, body = comment.body, body_lines = LINES,
-            replies = replies, reply_count = math.max(item.reply_count, #replies), open = open}
+            -- The list carries every reply; the site's own count may lag behind it.
+            replies = replies, reply_count = #replies, open = open}
     end
     local function next_page() if not view.loading then fetch(last + 1, false, true) end end
     fetch = function(page, refresh, advance)

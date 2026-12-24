@@ -24,6 +24,9 @@ function Catalog.snapshot(app, book)
     snapshot = snapshot or {downloaded_set = {}, translators_by_chapter = {}}
     snapshot.profile, snapshot.error = profile, err
     local progress = store:getProgress(book.ref.key)
+    -- Downloaded is what the rows mark; chapters kept only by reading count for reading without a network.
+    snapshot.downloaded = 0
+    for _, chapter in ipairs(book.toc.chapters) do if snapshot.downloaded_set[chapter.id] then snapshot.downloaded = snapshot.downloaded + 1 end end
     snapshot.current = progress and Toc.ordinalOf(book.toc, progress.chapter_id)
     return snapshot
 end
@@ -83,7 +86,7 @@ local function manualSelection(screens, book, snapshot)
         if from == nil then set(i, not selected[i])
         elseif from == false then
             set(i, true)
-            return ranging(i)
+            ranging(i)
         else
             for n = math.min(from, i), math.max(from, i) do set(n, true) end
             ranging(nil)
@@ -151,7 +154,7 @@ end
 function Catalog:_chips(width)
     if not self.book then return end
     local s = self.snapshot
-    local text = s.error and Messages.text(s.error) or string.format("✓ 已下载 %d / %d 话", s.readable, s.total)
+    local text = s.error and Messages.text(s.error) or string.format("✓ 已下载 %d / %d 话", s.downloaded, s.total)
     if not s.error and s.contiguous_to > 0 then text = text .. " · 断网可连续读到第 " .. s.contiguous_to .. " 话" end
     local w, h, margin = K.px(132), K.px(48), K.px(18)
     self.fill = self:_button("补齐后续 50 话", w, h, function()

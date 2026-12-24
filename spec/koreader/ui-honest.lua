@@ -73,7 +73,11 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.ctl{op = "status", prefix = "/api/novel/hameln/broken/chapter/2", status = 500, times = 9}
     local reader = current()
     controller():step(1)
-    notice("", "failed chapter notice")
+    h.wait(function() return not controller():_busy() end, "failed chapter")
+    local Notification = require("ui/widget/notification")
+    local told
+    for _, w in ipairs(h.manager._window_stack) do if getmetatable(w.widget) == Notification and w.widget.text ~= "" then told = w.widget end end
+    assert(told, "a failed chapter says so"); h.manager:close(told)
     assert(current() == reader and port():position().chapter_id == "1")
     reader:onClose()
 
@@ -91,8 +95,41 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.primary)
     h.reader()
     assert(port().publication.family_key == "第一卷.epub" and port().publication.title:find("第 1 卷", 1, true), port().publication.title)
+    -- Works read within the same second have no order.
+    h.wait(function() return app.clock() > app:account():getProgress(raw.key).updated_at end, "next second")
     current().rolling:onGotoPage(2); current():onClose()
     view = screens:openShelf("reading"); h.page("书架")
     assert(view.lead.subtitle:find("第 1 卷 · 共 2 卷", 1, true), view.lead.subtitle)
     print("PASS honest: wenku opens the first volume by number, names it everywhere, and a slow download can be cancelled")
+
+    -- A volume that the chosen language does not have cannot be continued, and the button says so.
+    local zh = app:languageSettings()
+    assert(app:setLanguageSettings{mode = "ja", translators = zh.translators})
+    view = detail(wenku)
+    assert(view.current == 1 and not view.primary.enabled and view.primary.subtext and view.primary.subtext ~= "日文原文", view.primary.subtext)
+    view:close()
+
+    -- Read in the original although a translation exists: shelf, button and the file opened agree.
+    h.ctl{op = "serial", key = "hameln/both", count = 2, title = "两种"}
+    local both = Identity.book("web", "hameln", "both")
+    view = detail(both); h.tap(view.primary); h.reader(); h.wait(at("1"), "original")
+    current().rolling:onGotoPage(2)
+    h.wait(function() return app.clock() > app:account():getProgress(wenku.key).updated_at end, "next second"); current():onClose()
+    assert(app:setLanguageSettings(zh))
+    view = screens:openShelf("reading"); h.page("书架")
+    assert(view.lead.book.ref.key == both.key and view.lead.subtitle:find("日文原文", 1, true), view.lead.subtitle)
+    view = detail(both); assert(view.primary.subtext == "日文原文", view.primary.subtext)
+    h.tap(view.primary); h.reader(); h.wait(at("1"), "same version")
+    assert(port().publication.profile_key == original, "the button promised the original"); current():onClose()
+
+    -- A detail cached before volumes were ordered.
+    local key = app.catalog.cacheKey("wenku_detail", {novel_id = wenku.novel_id})
+    local cache = assert(app:account():getCache(key)); local volumes = cache.value.volumes
+    cache.value.volumes = {volumes[2], volumes[1]}
+    for _, v in ipairs(volumes) do v.label = nil end
+    assert(app:account():putCache(key, cache.kind, wenku.key, cache.value, app.clock()))
+    h.ctl{op = "clear_log"}
+    view = detail(wenku)
+    assert(#h.log() == 0 and view.book.detail.volumes[1].volume_id == "第一卷.epub" and view.current == 1 and view.primary.text == "继续读 第 1 卷")
+    print("PASS honest: language, button and file agree; an older cache is ordered too")
 end)
