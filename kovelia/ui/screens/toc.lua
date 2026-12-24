@@ -154,16 +154,12 @@ end
 function Catalog:_chips(width)
     if not self.book then return end
     local s = self.snapshot
-    local text = s.error and Messages.text(s.error) or string.format("✓ 已下载 %d / %d 话", s.downloaded, s.total)
+    local text = s.error and Messages.text(s.error) or string.format("已下载 %d / %d 话", s.downloaded, s.total)
     if not s.error and s.contiguous_to > 0 then text = text .. " · 断网可连续读到第 " .. s.contiguous_to .. " 话" end
-    local w, h, margin = K.px(132), K.px(48), K.px(18)
-    self.fill = self:_button("补齐后续 50 话", w, h, function()
-        selectRange(self.screens, self.book, s, "next_n", 50)
-    end, {size = 14, bold = true})
-    self.layout[#self.layout + 1] = {self.fill}
-    local room = width - w - 2 * margin
+    local h, margin = K.px(34), K.px(18)
+    local room = width - 2 * margin
     return VerticalGroup:new{align = "left", HorizontalGroup:new{align = "center", K.hspace(margin),
-        LeftContainer:new{dimen = Geom:new{w = room, h = h}, K.text(text, {size = 14, width = room})}, self.fill},
+        LeftContainer:new{dimen = Geom:new{w = room, h = h}, K.text(text, {size = 14, width = room})}},
         self:_toolbar(width)}
 end
 

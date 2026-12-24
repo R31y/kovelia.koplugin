@@ -137,7 +137,7 @@ function Grid:_grid(height)
     self.top_gap = K.px(self.cover_grid and 16 or 10)
     self.row_gap = K.px(self.cover_grid and 12 or 8)
     local available = height-self.top_gap-K.px(1)
-    local minimum = K.px(self.cover_grid and 130 or 44+self.title_lines*17)
+    local minimum = K.px(self.cover_grid and 130 or 47+self.title_lines*17)
     while rows > 1 and available < rows*minimum+(rows-1)*self.row_gap do rows = rows-1 end
     self.page_size = self.cols*rows
     self.cell_height = math.floor((available-(rows-1)*self.row_gap)/rows)

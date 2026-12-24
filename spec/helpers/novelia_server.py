@@ -397,7 +397,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 items = catalog["wenku" if path == "/api/wenku" else "web"]
                 return 200, {"items": items[:state["limit"]], "pageNumber": 1}, None
             if path.startswith("/api/novel/rank/"):
-                return 200, {"items": [dict(b, total=0) for b in catalog["web"][:10]], "pageNumber": 1}, None
+                states = {"已完结": "完結済(全%d", "短篇": "短編"}
+                items = []
+                for i, b in enumerate(catalog["web"][:10]):
+                    kind = states.get(b.get("type"), "連載中(全%d")
+                    kind = kind % b["total"] + "エピソード)" if "%d" in kind else kind
+                    # The ranking has no type of its own; the text of its site says it.
+                    items.append(dict(b, type=None, extra="{:,}pt / {} / 50,840文字".format(1054222 - i * 90001, kind)))
+                return 200, {"items": items, "pageNumber": 1}, None
             if user and path.startswith("/api/user/favored-web/"):
                 items = catalog["web"][:9] if parts[3] != "fb" else []
                 items.extend(outline(k, user) for k, folder in user["fav_web"].items() if parts[3] in ("all", folder))
@@ -465,7 +472,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return 200, {"items": [dict(outline("kakuyomu/300", None), total=0)], "pageNumber": 1}, None
             page = int(q.get("page", "1"))
             if state.get("ui_catalog"):
-                items = [dict(outline("syosetu/n200", None), total=0, novelId="n%d" % i)
+                items = [dict(outline("syosetu/n200", None), total=0, novelId="n%d" % i,
+                              extra="10,000pt / %s / 50,840文字" % ("連載中(全18エピソード)", "短編", "完結済(全9エピソード)")[i % 3])
                          for i in range((page - 1) * 10, page * 10)]
                 return 200, {"items": items, "pageNumber": 2}, None
             return 200, {"items": [dict(outline("syosetu/n200", None), total=0, extra="page %d" % page)],

@@ -15,7 +15,8 @@ return function(t)
         local book = {provider_id="syosetu", keywords={"オリジナル", "転生", "勘違い", "独自設定"}, total=8, type="已完结"}
         local card = Browse.catalog(book)
         t.eq(table.concat(card.tags, ","), "转生,误会,独自設定")
-        t.eq(card.left, "成为小说家吧"); t.eq(card.right, "8 话"); t.eq(card.badge, "完结")
+        t.eq(card.left, "成为小说家吧"); t.eq(card.right, nil); t.eq(card.badge, "完结")
+        book.type = "连载中"
         book.counts = {sakura=8, gpt=1, youdao=2, baidu=8}
         t.eq(Browse.catalog(book).right, "8 话")
         book.counts.sakura = 0
@@ -24,7 +25,22 @@ return function(t)
         t.eq(Browse.catalog(book).right, "未译 · 8 话")
         book.rank_index, book.total, book.keywords = 11, 0, nil
         card = Browse.catalog(book)
-        t.eq(card.rank, 11); t.eq(card.right, nil); t.eq(card.badge, nil); t.eq(#card.tags, 0)
+        t.eq(card.rank, 11); t.eq(card.right, nil); t.eq(card.badge, nil); t.eq(#card.tags, 0); t.eq(card.left, "")
+    end)
+    t.test("Browse.catalog names points and state of a ranked work, and a finished one without its length", function()
+        local none, all = {sakura=0, gpt=0, youdao=0}, {sakura=18, gpt=0, youdao=0}
+        local function line(extra, total, counts, kind)
+            local card = Browse.catalog{provider_id="syosetu", rank_index=kind == nil and 1 or nil, extra=extra, total=total, counts=counts, type=kind}
+            return table.concat({card.left, card.right or "-", card.badge or "-"}, "|")
+        end
+        t.eq(line("54,222pt / 連載中(全18エピソード) / 50,840文字", 18, all), "54,222 分|18 话|-")
+        t.eq(line("1,049,888pt / 連載中(全1,662エピソード) / 2,209,879文字", 0, none), "1,049,888 分|1662 话|-")
+        t.eq(line("48,708pt / 完結済(全9エピソード) / 25,479文字", 9, {sakura=0, gpt=0, youdao=9}), "48,708 分|-|完结")
+        t.eq(line("48,708pt / 完結済(全9エピソード) / 25,479文字", 9, none), "48,708 分|未译|完结")
+        t.eq(line("42,068pt / 短編 / 7,021文字", 1, all), "42,068 分|短篇|-")
+        t.eq(line("page 2", 0, none), "|-|-")
+        t.eq(line(nil, 1, none, "短篇"), "成为小说家吧|未译 · 短篇|-")
+        t.eq(line(nil, 18, all, "已完结"), "成为小说家吧|-|完结")
     end)
     t.test("Browse.shelf projects the bottom line for each tab", function()
         local web = {ordinal=3, total=10, new_k=2, storage="受保护归档 1"}

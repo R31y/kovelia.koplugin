@@ -21,6 +21,7 @@ end
 function Cell:paintTo(bb, x, y)
     local w, h = self.dimen.w, self.dimen.h
     if self.border then bb:paintBorder(x, y, w, h, self.border, self.ink, 0) end
+    if self.rank_box then bb:paintRect(x, y, self.rank_box.w, self.rank_box.h, self.rank_box.color) end
     for _, widget in ipairs(self) do
         local xx, yy = x + widget.cell_x, y + widget.cell_y
         if widget == self.badge then
@@ -104,6 +105,64 @@ function Cell:titles(value, x, y, width, size, step, limit)
     return y + #self.lines*step
 end
 
+-- The line above the title: the rank in the corner, then points or source and the state at the right.
+function Cell:head(card, x, edge, h, width)
+    local gap, pad = px(9), px(4)
+    local function middle(widget) return math.floor((h - widget:getSize().h) / 2) end
+    if card.rank then
+        local first = card.rank <= 3
+        self.rank = text(tostring(card.rank), 14, true, first and K.WHITE or K.BLACK)
+        local w = math.max(px(28), self.rank:getWidth() + 2*px(7))
+        self.rank_box = {w=w, h=h, color=first and K.BLACK or BB.COLOR_GRAY_D}
+        self:place(self.rank, (w-self.rank:getWidth())/2, middle(self.rank))
+        width = width - math.max(0, w + gap - x)
+    end
+    if card.badge then self.badge = text(card.badge, 12, true, K.WHITE) end
+    local room = width - (self.badge and self.badge:getWidth()+2*pad+gap or 0) - (card.right and gap or 0)
+    self.left = text(card.left, 12, false, BB.COLOR_GRAY_5)
+    if card.right then
+        self.right = text(card.right, 12, false, BB.COLOR_GRAY_5)
+        for _, value in ipairs(card.short_right or {}) do
+            if self.left:getWidth() + self.right:getWidth() <= room then break end
+            self.right:setText(value)
+        end
+    end
+    if self.badge then
+        edge = edge - self.badge:getWidth() - pad
+        self:place(self.badge, edge, middle(self.badge))
+        edge = edge - pad - gap
+    end
+    if self.right then
+        edge = edge - self.right:getWidth()
+        self:place(self.right, edge, middle(self.right))
+        edge = edge - gap
+        room = room - self.right:getWidth()
+    end
+    if self.left:getWidth() > room then
+        local value = self.left.text
+        self.left:free()
+        self.left = text(value, 12, false, BB.COLOR_GRAY_5, math.max(1, room))
+    end
+    self:place(self.left, edge - self.left:getWidth(), middle(self.left))
+end
+
+-- Whole tags on one line that ends at y; returns its top.
+function Cell:tagLine(tags, x, y, width)
+    self.tags = {}
+    local cursor, top = x, y
+    for _, name in ipairs(tags) do
+        local tag = text(name, 12, false, BB.COLOR_GRAY_5)
+        if cursor + tag:getWidth() <= x + width then
+            top = y - tag:getSize().h
+            self:place(tag, cursor, top)
+            self.tags[#self.tags+1] = tag
+            cursor = cursor + tag:getWidth() + px(9)
+            if #self.tags == 4 then break end
+        else tag:free() end
+    end
+    return top
+end
+
 function Cell:bottom(card, x, edge, y, width)
     local gap = px(5)
     if card.badge then self.badge = text(card.badge, 12, true, K.WHITE) end
@@ -139,20 +198,6 @@ function Cell:bottom(card, x, edge, y, width)
         self.left = text(value, 12, false, K.BLACK, math.max(1, edge-x))
     end
     self:place(self.left, x, y - self.left:getSize().h)
-    if card.tags then
-        self.tags = {}
-        local cursor = x
-        for _, name in ipairs(card.tags) do
-            local tag = text(name, 12, false, BB.COLOR_GRAY_5)
-            if cursor + tag:getWidth() <= x + width then
-                self:place(tag, cursor, y - px(18) - tag:getSize().h)
-                self.tags[#self.tags+1] = tag
-                cursor = cursor + tag:getWidth() + px(9)
-                if #self.tags == 4 then break end
-            else tag:free() end
-        end
-        y = y - px(18)
-    end
     return y - self.left:getSize().h
 end
 
@@ -166,10 +211,6 @@ function Cell:card(view, book, card, limit)
         self.cover = view:_cover(book, cw, ch)
         self:place(self.cover, self.border, self.border)
         x = x + cw
-    elseif card.rank then
-        self.rank = text(tostring(card.rank), 19, true)
-        x = math.max(px(40), self.rank:getWidth()+px(8))
-        self:place(self.rank, (x-self.rank:getWidth())/2, px(4))
     end
     local width, bottom = edge-x, h-px(5)
     if card.progress then
@@ -177,8 +218,14 @@ function Cell:card(view, book, card, limit)
         self:place(self.progress, x, bottom-px(4))
         bottom = bottom-px(8)
     end
-    local room = self:bottom(card, x, edge, bottom, width)
-    local top = math.min(px(5), math.max(px(1), room - limit*px(20)))
+    local room, top
+    if card.head then
+        self:head(card, x, edge, px(22), width)
+        room, top = self:tagLine(card.tags, x, bottom, width), px(25)
+    else
+        room = self:bottom(card, x, edge, bottom, width)
+        top = math.min(px(5), math.max(px(1), room - limit*px(20)))
+    end
     local step = math.min(px(20), math.floor((room-top)/limit))
     local size = step < px(19) and 15 or T.FONT.book_title
     self:titles(card.title, x, top, width, size, step, limit)

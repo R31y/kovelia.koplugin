@@ -53,8 +53,17 @@ local function chapter_count(book)
     return chapters
 end
 
+-- What a ranking says about a work, in the words of its site: 54,222pt / 連載中(全18エピソード) / ...
+local function ranking(extra)
+    if type(extra) ~= "string" then return {} end
+    local points = extra:match("^([%d,]+)pt")
+    return {points = points and points .. " 分", chapters = tonumber((extra:match("全([%d,]+)エピソード") or ""):gsub(",", ""), 10),
+        finished = extra:find("完結済", 1, true) ~= nil, short = extra:find("短編", 1, true) ~= nil}
+end
+
+-- One line above the title: rank, points or source, and the state. A finished work says so instead of its length.
 function Browse.catalog(book)
-    local card = {title=Browse.title(book), tags={}, rank=book.rank_index}
+    local card = {title=Browse.title(book), tags={}, rank=book.rank_index, head=true}
     if book.kind == "wenku" then
         card.caption = (book.volumes_count and (book.volumes_count .. " 卷 · ") or "") .. (book.title_jp or "")
         return card
@@ -63,12 +72,20 @@ function Browse.catalog(book)
         if tag ~= "オリジナル" and tag ~= "" then card.tags[#card.tags+1] = zh[tag] or tag end
     end
     local source = Meta.sources[book.provider_id]
+    local kind, said = book.type or "", card.rank and ranking(book.extra) or {}
     -- A ranking is of one source, named above the list.
-    card.left = card.rank and "" or source and source.label or book.provider_id or ""
-    if not card.rank then
-        card.right, card.short_right = chapter_count(book)
-        if book.type and book.type:find("完结", 1, true) then card.badge = "完结" end
-    end
+    card.left = card.rank and (said.points or "") or source and source.label or book.provider_id or ""
+    -- The site has not fetched every ranked work: without a count there is nothing to say about translations.
+    local total = (book.total or 0) > 0 and book.total or not card.rank and book.total or nil
+    local counts = book.counts or {}
+    local untranslated = total and counts.sakura and counts.gpt and counts.youdao
+        and math.max(counts.sakura, counts.gpt, counts.youdao) == 0
+    if said.finished or kind:find("完结", 1, true) then
+        card.badge, card.right = "完结", untranslated and "未译" or nil
+    elseif said.short or kind:find("短篇", 1, true) then
+        card.right = (untranslated and "未译 · " or "") .. "短篇"
+    elseif total then card.right, card.short_right = chapter_count(book)
+    elseif said.chapters then card.right = said.chapters .. " 话" end
     return card
 end
 

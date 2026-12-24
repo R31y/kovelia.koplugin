@@ -103,10 +103,13 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     view = h.page("发现")
     assert(view.__kovelia_grid and not view.dithered)
     assert(view.books[1].rank_index == 1 and view.cells[1].child.rank.text == "1" and view.filter_buttons.provider_id.label.text:find("成为小说家吧", 1, true)
-        and view.cells[1].child.left.text == "", "the source is named once")
+        and view.cells[1].child.left.text == "10,000 分", "points, not the source")
     assert(not (TitlePage.footer(view.books[1]) or ""):find("0 话", 1, true))
-    for _, tap in ipairs(view.cells) do
-        assert(not tap.child.right and not tap.child.badge, "rank must not show a status or 0 话")
+    for i, tap in ipairs(view.cells) do
+        local c, kind = tap.child, i % 3
+        assert((c.right and c.right.text) == (kind == 1 and "18 话" or kind == 2 and "短篇" or nil), "state of rank " .. i)
+        assert((c.badge and c.badge.text) == (kind == 0 and "完结" or nil), "finished rank " .. i)
+        assert(c.rank.text == tostring(i) and c.rank_box.color == (i <= 3 and K.BLACK or require("ffi/blitbuffer").COLOR_GRAY_D))
     end
     local function rankDownload(path, id)
         local record = view.books[1]
@@ -149,7 +152,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(not view.filter_buttons.type and view.filters[2].text == "综合" and not view.on_next)
     rankDownload("/api/novel/kakuyomu/300", "k1")
     view:onNextPage()
-    assert(view.page == 1 and #view.books == 1 and view.cells[1].child.left.text == "" and not view.cells[1].child.right)
+    assert(view.page == 1 and #view.books == 1 and view.cells[1].child.left.text == "" and view.cells[1].child.rank and not view.cells[1].child.right)
     local count = 0
     for _, request in ipairs(h.log()) do if request.path == "/api/novel/rank/kakuyomu" then count = count + 1 end end
     assert(count == 1)

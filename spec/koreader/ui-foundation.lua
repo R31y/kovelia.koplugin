@@ -197,7 +197,7 @@ local function within(cell)
         assert(widget.cell_x >= 0 and widget.cell_x + d.w <= cell.dimen.w, "card width: " .. (widget.text or ""))
         assert(widget.cell_y >= 0 and widget.cell_y + d.h <= cell.dimen.h, "card height: " .. widget.cell_y .. " " .. d.h .. " " .. cell.dimen.h)
     end
-    local right = cell.badge or cell.right
+    local right = cell.right or cell.badge
     if right then assert(cell.left.cell_x + cell.left:getWidth() <= right.cell_x, "bottom line overlap") end
 end
 
@@ -251,8 +251,9 @@ do
         local cell = grid.cells[1].child
         assert(#cell.lines == 3-extra and select(2, cell.lines[#cell.lines]:getFittedText()) == true, "title ellipsis")
         assert(#cell.tags == 2 and cell.tags[1].text == "转生" and cell.tags[2].text == "未知" and #grid.cells[2].child.tags == 0)
-        assert(cell.badge.text == "完结" and cell.left.text == "成为小说家吧" and not cell.left:isTruncated())
-        assert(cell.right.text:find("已译 12345") and not cell.right:isTruncated())
+        assert(cell.badge.text == "完结" and cell.left.text == "成为小说家吧" and not cell.left:isTruncated() and not cell.right)
+        assert(cell.lines[1].cell_y >= cell.left.cell_y + cell.left:getSize().h, "title under the head line")
+        assert(cell.tags[1].cell_y >= cell.lines[#cell.lines].cell_y + K.px(14), "tags under the title")
         within(cell)
         if extra == 0 then
             local BB = require("ffi/blitbuffer")
@@ -302,7 +303,7 @@ do
         local w = a:getWidth() + b:getWidth() + K.px(5)
         a:free(); b:free()
         local cell = Cell:new{}
-        cell:bottom(card, 0, w, K.px(90), w)
+        if card.head then cell:head(card, 0, w + K.px(4), K.px(20), w + K.px(4)) else cell:bottom(card, 0, w, K.px(90), w) end
         assert(cell.left.text == left and cell.right.text == right, cell.left.text .. " | " .. cell.right.text)
         assert(not cell.left:isTruncated() and not cell.right:isTruncated())
         cell:free()

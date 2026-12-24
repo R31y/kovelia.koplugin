@@ -487,7 +487,7 @@ function Screens:bookMenu(book, remove)
     if download then items[#items+1] = {text = "下载", callback = download} end
     if remove then items[#items+1] = {text = "移出", callback = remove} end
     local card = book.progress and Browse.shelf(book, "reading") or Browse.catalog(book)
-    return self:menu(Meta.workTitle(book), items, book.progress and card.left or card.right or card.caption)
+    return self:menu(Meta.workTitle(book), items, book.progress and card.left or card.right or card.badge or card.caption)
 end
 
 -- Shelf rendering needs only the logical target. Check the file on activation.

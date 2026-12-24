@@ -260,7 +260,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(detail_page.conflict_button and #detail_page.preview > 0 and detail_page.buttons.favorite)
     inspect("detail-web", detail_page)
     local toc = tap(detail_page.buttons.toc, "目录")
-    h.tap(toc._entry_of[1].widget); assert(toc.rows[1].collapsed and toc.fill)
+    h.tap(toc._entry_of[1].widget); assert(toc.rows[1].collapsed)
     inspect("toc", toc); toc:close(); h.manager:forceRePaint()
     local comments = tap(detail_page.buttons.comments, "评论")
     assert(#comments.rows == 10 and comments.pager_jump); inspect("comments", comments)

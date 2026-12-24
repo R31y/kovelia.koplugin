@@ -223,7 +223,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             h.tap(view.cells[8]); local detail = h.page("作品详情")
             if action == "toc" then
                 h.tap(detail.buttons.toc); local toc = h.page("目录")
-                h.tap(toc.fill); assert(h.top().text:find("并发8")); h.confirm(false); toc:close()
+                h.tap(toc.toolbar_buttons.download); h.pick("全部未读"); assert(h.top().text:find("并发8")); h.confirm(false); toc:close()
             else
                 h.tap(detail.buttons.download); h.page("下载范围 · 并发8")
                 if action == "confirm" then h.pick("本卷"); h.confirm(true) else h.top():close() end
