@@ -311,7 +311,9 @@ function Covers:_submit(key, url)
         if committed then self:_repaint(self._target, key) end
         self:_pump()
     end
-    local job, e = self.bus:submit("cover", {url = url, max_w = CoverCodec.MAX_W, max_h = CoverCodec.MAX_H}, nil, finish)
+    -- Only covers of the page on screen are asked for: they are waited for, so their results are collected
+    -- at the foreground pace. The worker still fetches them in the cover lane.
+    local job, e = self.bus:submit("cover", {url = url, max_w = CoverCodec.MAX_W, max_h = CoverCodec.MAX_H}, {foreground = true}, finish)
     if not job then finish(nil, e) end
 end
 
