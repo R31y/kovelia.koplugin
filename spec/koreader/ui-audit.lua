@@ -228,7 +228,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
         assert(store:putTocState(books[i].ref.key, Toc.normalize(toc).state))
         assert(app.sync:recordReading(books[i].ref, tostring(books[i].total-i), {}, K.bookTitle(books[i]), {intent = false}))
     end
-    assert(app.sync:recordReading(wenku, nil, {volume_id = id}, volume.detail.title_zh))
+    assert(app.sync:recordReading(wenku, nil, {volume_id = id, percent = 0.4}, volume.detail.title_zh))
     local novel = detail(web)
     local tick = os.time()
     h.wait(function() return os.time() > tick end, "distinct checkpoint timestamp")
