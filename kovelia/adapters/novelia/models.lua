@@ -93,6 +93,11 @@ local function authors(raw)
     return out
 end
 
+function Models.web_points(dto)
+    if type(dto) ~= "table" then bad("网络小说数据格式有误") end
+    return {points = num(dto.points)}
+end
+
 function Models.web_detail(dto, ctx)
     if type(dto) ~= "table" or type(dto.toc) ~= "table" then bad("网络小说目录格式有误") end
     local last = dto.lastReadChapterId

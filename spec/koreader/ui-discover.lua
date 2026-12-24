@@ -6,7 +6,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(view.tab == "web" and view.__kovelia_grid and #view.filters == 5 and not view.dithered)
     assert(view.cols == 2 and view.rows == 5 and #view.cells >= 1 and #view.cover_widgets == 0)
     local card = view.cells[1].child
-    assert(card.left.text == "Hameln" and card.right.text == "8 话" and not card.progress)
+    h.wait(function() return card.left.text == "9,636 分" end, "points of the first card")
+    assert(card.right.text == "8 话" and not card.progress)
     assert(view.filters[1].text == "全部来源" and not view.filters[1].non_default)
     assert(view.filters[2].text == "全部类型" and view.filters[4].text == "全部译文")
     h.choose(view, "level", "R18")

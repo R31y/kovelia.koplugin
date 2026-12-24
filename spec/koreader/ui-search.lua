@@ -32,7 +32,8 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.submit("测试")
     view = h.page("测试")
     assert(view.__kovelia_grid and not view.dithered and #view.cells == 1 and view.filters[6].text == "相关")
-    assert(view.cells[1].child.left.text == "Hameln" and view.cells[1].child.right.text == "8 话")
+    h.wait(function() return view.cells[1].child.left.text == "9,636 分" end, "points")
+    assert(view.cells[1].child.right.text == "8 话")
     assert(not view.nav and view.back and not view.chip_rows and #view.filters == 6 and view.filters[1].emphasis)
     assert(view.filters[3].text == "全部类型" and view.filters[5].text == "全部译文")
     h.ctl{op = "clear_log"}
@@ -120,7 +121,11 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.plugin:onNetworkConnected()
     local function search(term)
         h.tap(view.title_button); h.submit(term)
-        return h.page(term)
+        local page = h.page(term)
+        -- The scenarios below count requests: let the cards get their points first.
+        local t = require("socket").gettime() + 0.3
+        h.wait(function() return require("socket").gettime() > t and app.points:inFlight() == 0 end, "points of the list")
+        return page
     end
     local function menuRefresh(initial, latest)
         local id = "menu" .. latest

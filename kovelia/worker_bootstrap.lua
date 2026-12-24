@@ -15,6 +15,7 @@ local RUN = {
     chapter = Chapter.run,
     pack = Pack.run,
     cover = Cover.run,
+    points = function(ctx, payload) return Api.run(ctx, payload, Trust.API) end,
 }
 
 return function(registry, options)

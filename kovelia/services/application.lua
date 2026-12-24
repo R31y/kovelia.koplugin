@@ -18,6 +18,7 @@ local Library = require("kovelia.services.library")
 local Reading = require("kovelia.services.reading")
 local Download = require("kovelia.services.download")
 local Covers = require("kovelia.services.covers")
+local Points = require("kovelia.services.points")
 local Identity = require("kovelia.domain.identity")
 local Errors = require("kovelia.core.domain.errors")
 local Language = require("kovelia.domain.language")
@@ -86,6 +87,8 @@ function Application.new(opts)
     self.covers = Covers.new{store = function() return self.global end, bus = self.bus, schedule = scheduler.schedule,
         unschedule = scheduler.cancel, memory_budget = opts.cover_memory, max_in_flight = opts.cover_slots,
         key_of = opts.cover_key}
+    self.points = Points.new{store = function() return (self:account()) end, bus = self.bus, schedule = scheduler.schedule,
+        unschedule = scheduler.cancel, clock = self.clock, max_in_flight = opts.cover_slots}
     -- Read once: the reader menu and every chapter open consult it without a query (P10). The mirror
     -- in KOReader's settings answers a cold start (or defaults if there is no mirror); GlobalDB is the
     -- authority and is read after the start-up delay (_checkLanguage) or when the user changes a
@@ -324,7 +327,7 @@ function Application:clearStorage(kind)
     if not store then return nil, e end
     if kind == "page_cache" then
         local ok, err = store:clearCache()
-        if ok then self.catalog:resetTotals() end
+        if ok then self.catalog:resetTotals(); self.points:reset() end
         return ok, err
     end
     if kind == "prefetch" then return self.library:clearPrefetch(store) end
@@ -443,17 +446,20 @@ function Application:onNetworkConnected()
     self.sync:flush()
     self.download:wake()
     self.covers:resume()
+    self.points:resume()
 end
 
 function Application:onResume()
     self.sync:flush()
     self.download:wake()
     self.covers:resume()
+    self.points:resume()
 end
 
 -- Suspend: the bus drops cover and prefetch jobs; the cover and download queues wait for resume().
 function Application:onSuspend()
     self.covers:pause()
+    self.points:pause()
     self.download:suspend()
 end
 function Application:onOpened() self.sync:flush() end

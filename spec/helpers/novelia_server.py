@@ -393,6 +393,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return 200, catalog["detail"], None
             if path == "/api/wenku/" + catalog["wenku"][0]["id"]:
                 return 200, catalog["volume"], None
+            for i, b in enumerate(catalog["web"]):
+                if path == "/api/novel/%s/%s" % (b["providerId"], b["novelId"]):
+                    return 200, dict(b, authors=[], toc=[], introductionJp="", points=104222 // (i + 1)), None
             if path in ("/api/novel", "/api/wenku"):
                 items = catalog["wenku" if path == "/api/wenku" else "web"]
                 return 200, {"items": items[:state["limit"]], "pageNumber": 1}, None
@@ -496,6 +499,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                        "visited": 1, "syncAt": 1700000000, "jp": 5, "baidu": 0, "youdao": 1, "gpt": 2, "sakura": 5}
                 if w.get("untranslated"):
                     dto.update(youdao=0, gpt=0, sakura=0)
+                if parts[2] != "pixiv":
+                    dto["points"] = 9636
                 if state.get("ui_catalog"):
                     dto.update(type="连载", totalCharacters=12345, keywords=w.get("tags") or ["冒险", "魔法"])
                     if w.get("intro"):

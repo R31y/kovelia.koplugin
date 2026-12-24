@@ -109,6 +109,12 @@ function R.web_detail(p)
         {decode = "json", map = "web_detail", provider_id = provider, novel_id = novel})
 end
 
+-- The same record without an account: not counted as a visit.
+function R.web_points(p)
+    local provider, novel = web_ids(p); if not provider then return nil, novel end
+    return get("/api/novel/" .. seg(provider) .. "/" .. seg(novel), nil, {anonymous = true, decode = "json", map = "web_points"})
+end
+
 function R.web_chapter(p)
     local provider, novel = web_ids(p); if not provider then return nil, novel end
     if not Identity.validId(p.chapter_id) then return invalid("目录标题不能作为章节读取") end

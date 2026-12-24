@@ -20,6 +20,12 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
             end
         end
     end
+    -- The list behind looks up the points of its cards; these scenarios count requests.
+    local function quiet()
+        local t = require("socket").gettime() + 0.3
+        h.wait(function() return require("socket").gettime() > t and app.points:inFlight() == 0 end, "points of the list")
+    end
+    h.page("发现"); quiet()
     local function changedCount(count)
         local id = "changed" .. count
         local ref = Identity.book("web", "hameln", id)

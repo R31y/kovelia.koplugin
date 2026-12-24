@@ -97,6 +97,7 @@ function Screens:showWindow(view)
             if self.root == view then self.root, self.host = nil, nil end
             if close then close() end
             self.app.covers:wake()
+            self.app.points:drop(view)
         end
     end
     UIManager:show(view)
@@ -187,20 +188,32 @@ function Screens:offlineNotice(stale, fetched_at)
     if self.app:isOffline() or stale then return {text = Messages.offline(fetched_at, self.app.clock())} end
 end
 
+-- Position in the window stack; 0 when a full-screen window covers the view.
+local function depth_of(view)
+    for i = #UIManager._window_stack, 1, -1 do
+        local widget = UIManager._window_stack[i].widget
+        if widget == view then return i end
+        if widget.covers_fullscreen then return 0 end
+    end
+    return 0
+end
+
+function Screens:schedulePoints(view, books, shown)
+    local page, list, account, refs = view.page, view.books, self.app:account(), {}
+    for i, book in ipairs(books) do refs[i] = book.ref end
+    if self.app:isOffline() then return end
+    self.app.points:show{id = view, refs = refs, shown = shown,
+        alive = function() return not view.closed and page == view.page and list == view.books and account == self.app:account() end,
+        on_update = function() view:refreshHeads(depth_of(view) > 0) end}
+end
+
 function Screens:scheduleCovers(view, books, priorities)
     local page, list, account = view.page, view.books, self.app:account()
     local function alive() return not view.closed and page == view.page and list == view.books and account == self.app:account() end
     local covers = self.app.covers
     view.after_paint = #books > 0 and function() covers:onPaint(view) end or nil
     covers:schedule{id = view, books = books, priorities = priorities, alive = alive,
-        depth = function()
-            for i = #UIManager._window_stack, 1, -1 do
-                local widget = UIManager._window_stack[i].widget
-                if widget == view then return i end
-                if widget.covers_fullscreen then return 0 end
-            end
-            return 0
-        end,
+        depth = function() return depth_of(view) end,
         on_update = function(changed) if alive() then view:refreshCovers(changed) end end}
 end
 
@@ -366,6 +379,13 @@ end
 function Screens:bookView(options)
     options.on_select = function(book) self:openDetail(book.ref) end
     options.on_hold = options.on_hold or function(book) self:bookMenu(book) end
+    if not options.card and not options.cover_grid and options.tab ~= "rank" then
+        options.card = function(book)
+            book.points = self.app.points:get(book.ref)
+            return Browse.catalog(book)
+        end
+        options.schedule_points = function(...) self:schedulePoints(...) end
+    end
     options.card = options.card or Browse.catalog
     options.covers, options.density = self.app.covers, self.app:uiPref("grid_density")
     options.schedule_covers = function(...) self:scheduleCovers(...) end

@@ -105,8 +105,9 @@ function Cell:titles(value, x, y, width, size, step, limit)
     return y + #self.lines*step
 end
 
--- The line above the title: the rank in the corner, then points or source and the state at the right.
+-- The line above the title: the rank in the corner, then points and the state at the right.
 function Cell:head(card, x, edge, h, width)
+    self.head_card, self.head_box = card, {x, edge, h, width}
     local gap, pad = px(9), px(4)
     local function middle(widget) return math.floor((h - widget:getSize().h) / 2) end
     if card.rank then
@@ -144,6 +145,19 @@ function Cell:head(card, x, edge, h, width)
         self.left = text(value, 12, false, BB.COLOR_GRAY_5, math.max(1, room))
     end
     self:place(self.left, edge - self.left:getWidth(), middle(self.left))
+end
+
+-- Draw the head line anew when its text changed (points arrive after the list).
+function Cell:updateHead(card)
+    if not self.head_box or card.left == self.head_card.left then return false end
+    for _, name in ipairs({"rank", "left", "right", "badge"}) do
+        local widget = self[name]
+        for i = #self, 1, -1 do if widget and self[i] == widget then table.remove(self, i) end end
+        if widget then widget:free() end
+        self[name] = nil
+    end
+    self:head(card, unpack(self.head_box))
+    return true
 end
 
 -- Whole tags on one line that ends at y; returns its top.

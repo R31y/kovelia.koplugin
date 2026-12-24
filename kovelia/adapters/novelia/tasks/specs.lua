@@ -20,6 +20,8 @@ Specs.tasks = {
     chapter = {lane = "background", slot = "background", credentials = false},
     pack = {lane = "background", slot = "background", credentials = false},
     cover = {lane = "cover", slot = "cover", credentials = false},
+    -- Decoration of a list on screen, like its covers: behind user requests, public data.
+    points = {lane = "cover", slot = "cover", credentials = false},
 }
 
 function Specs.lanes(extra)

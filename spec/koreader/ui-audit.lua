@@ -178,6 +178,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     local store = app:account()
     local view = tap(h.page("我的").nav_buttons[2], "发现", "web")
     assert(view.__kovelia_grid and not view.dithered and #view.filters == 5 and #view.cells == 10 and view.rows == 5 and view.cols == 2)
+    h.wait(function() return view.cells[1].child.left.text ~= "" and h.app.points:inFlight() == 0 end, "points")
     inspect("discover-web", view)
     local books = view.books
     for i = 1, 9 do assert(app.history:markSeen(books[i].ref.key, math.max(0, books[i].total - i))) end
@@ -201,6 +202,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     h.tap(view.action_buttons.search); h.submit("转生")
     local search = h.page("转生")
     assert(search.__kovelia_grid and not search.dithered and search.filter_buttons.scope and #search.cells == 10 and #search.filters == 6)
+    h.wait(function() return view.cells[1].child.left.text ~= "" and h.app.points:inFlight() == 0 end, "points")
     inspect("search-results", search)
     search:close(); h.manager:forceRePaint()
     begin_page()

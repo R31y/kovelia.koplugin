@@ -272,6 +272,11 @@ function Grid:queueCovers()
         local first, last = self:_range(page)
         local _, next_last = self:_range(page+1)
         for i = first, next_last do add(books[i], i <= last and 1 or 2) end
+        if self.schedule_points then
+            local shown = {}
+            for i = first, next_last do shown[#shown+1] = books[i] end
+            self.schedule_points(self, shown, last-first+1)
+        end
         -- A previous page's prefetch can finish between mounting the slots and this delayed call.
         self:refreshCovers(tiers)
         if self.schedule_covers then return self.schedule_covers(self, images, tiers) end
@@ -280,6 +285,17 @@ function Grid:queueCovers()
             on_update=function(ids) self:refreshCovers(ids) end}
     end
     UIManager:scheduleIn(0.1, self._queued)
+end
+-- Only the head lines change; one refresh covers all of them.
+function Grid:refreshHeads(visible)
+    if self.closed then return end
+    local area
+    for _, cell in ipairs(self.cells or {}) do
+        if cell.child:updateHead(self.card(cell.book, self.tab)) and cell.dimen then
+            area = area and area:combine(cell.dimen) or cell.dimen:copy()
+        end
+    end
+    if area and visible then UIManager:setDirty(self, "ui", area) end
 end
 function Grid:onCloseWidget()
     if self._queued then UIManager:unschedule(self._queued); self._queued = nil end

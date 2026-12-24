@@ -61,7 +61,12 @@ local function ranking(extra)
         finished = extra:find("完結済", 1, true) ~= nil, short = extra:find("短編", 1, true) ~= nil}
 end
 
--- One line above the title: rank, points or source, and the state. A finished work says so instead of its length.
+local function grouped(n)
+    local s = string.format("%d", n):reverse():gsub("(%d%d%d)", "%1,"):reverse()
+    return (s:gsub("^,", ""))
+end
+
+-- One line above the title: rank, points and the state. A finished work says so instead of its length.
 function Browse.catalog(book)
     local card = {title=Browse.title(book), tags={}, rank=book.rank_index, head=true}
     if book.kind == "wenku" then
@@ -71,10 +76,9 @@ function Browse.catalog(book)
     for _, tag in ipairs(book.keywords or {}) do
         if tag ~= "オリジナル" and tag ~= "" then card.tags[#card.tags+1] = zh[tag] or tag end
     end
-    local source = Meta.sources[book.provider_id]
     local kind, said = book.type or "", card.rank and ranking(book.extra) or {}
-    -- A ranking is of one source, named above the list.
-    card.left = card.rank and (said.points or "") or source and source.label or book.provider_id or ""
+    -- A ranking counts the points of its period, other lists show all of them (looked up afterwards).
+    card.left = card.rank and (said.points or "") or book.points and grouped(book.points) .. " 分" or ""
     -- The site has not fetched every ranked work: without a count there is nothing to say about translations.
     local total = (book.total or 0) > 0 and book.total or not card.rank and book.total or nil
     local counts = book.counts or {}
