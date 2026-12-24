@@ -418,9 +418,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if replies:
                         item.update(rootId=int(parts[-2]), content="回复%d" % item["id"])
                     else:
-                        count = {1: 12, 4: 1}.get(item["id"], 0)
+                        count = {1: 12, 4: 1, 6: 1}.get(item["id"], 0)
                         item.update(replyCount=count, createdAt="2026-01-01T12:00:%02dZ" % item["id"], replies={"total": count, "items": [
-                            {"id": 100 + n, "rootId": item["id"], "content": "回复%d" % n, "authorUsername": "回复者%d" % n, "status": 0,
+                            {"id": 100 + n, "rootId": item["id"], "content": "很长的回复" * 40 if item["id"] == 6 else "回复%d" % n, "authorUsername": "回复者%d" % n, "status": 0,
                              "createdAt": "2026-01-02T12:00:00Z", "replyCount": 0} for n in range(1, count + 1)]})
                         if item["id"] == 1:
                             item["content"] = "长评论𠀀😀" * 100 + "末尾"

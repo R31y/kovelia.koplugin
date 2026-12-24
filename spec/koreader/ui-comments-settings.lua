@@ -14,6 +14,7 @@ dofile(os.getenv("KOVELIA_SOURCE_DIR") .. "/spec/helpers/ui_native.lua").run(fun
     assert(view.rows[1].callback and not view.rows[2].callback and not view.rows[4].callback)
     assert(view._entry_of[1].h > view._entry_of[4].h and view._entry_of[4].h > view._entry_of[2].h)
     assert(#view.rows[4].replies == 1 and view.rows[4].replies[1].body == "回复1")
+    assert(view.rows[6].callback, "a shortened reply can be opened")
     h.tap(cell(1))
     local text = h.top().text
     assert(text:find("末尾") and text:find("𠀀") and not text:find("😀") and text:find("12 条回复") and text:find("回复者12 · 2026-01-02\n回复12", 1, true))

@@ -21,8 +21,8 @@ end
 
 local function replyLine(reply, width)
     local name = K.text(reply.author, {size = 13, bold = true, width = math.floor(width * 0.35)})
-    return HorizontalGroup:new{align = "center", name, K.hspace(px(10)),
-        K.text(reply.body:gsub("%s+", " "), {size = 13, width = width - name:getSize().w - px(10)})}
+    local body = K.text(reply.body:gsub("%s+", " "), {size = 13, width = width - name:getSize().w - px(10)})
+    return HorizontalGroup:new{align = "center", name, K.hspace(px(10)), body}, body:isTruncated()
 end
 
 function Comments:_bodyRow(item, inner, lines)
@@ -30,15 +30,18 @@ function Comments:_bodyRow(item, inner, lines)
     local box = K.box(item.body, {width = inner, size = 15, lines = lines or item.body_lines})
     local cell = VerticalGroup:new{align = "left", K.vspace(px(8)),
         spread(inner, px(20), K.text(item.text, {size = 13, bold = true, width = inner - when:getSize().w - px(12)}), when), box}
+    local cut = #box.vertical_string_list > box.lines_per_page
     if #item.replies > 0 then
         local replies = VerticalGroup:new{align = "left"}
-        for i = 1, math.min(REPLIES, #item.replies) do replies[i] = replyLine(item.replies[i], inner - px(13)) end
+        for i = 1, math.min(REPLIES, #item.replies) do
+            local line, shortened = replyLine(item.replies[i], inner - px(13))
+            replies[i], cut = line, cut or shortened
+        end
         cell[#cell + 1] = K.vspace(px(4))
         cell[#cell + 1] = HorizontalGroup:new{align = "center",
             K.rule(px(2), {h = replies:getSize().h}), K.hspace(px(11)), replies}
     end
     -- Only a comment with something left to show can be tapped; measuring the text is what tells.
-    local cut = #box.vertical_string_list > box.lines_per_page
     local more = {}
     if cut then more[1] = "展开全文" end
     if item.reply_count > REPLIES then more[#more + 1] = "全部 " .. item.reply_count .. " 条回复" end
