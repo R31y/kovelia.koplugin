@@ -28,19 +28,11 @@
   </tr>
   <tr>
     <td width="50%"><img src="docs/images/detail.png" alt="作品详情页：从网站记录的第 514 话继续读，附近的目录与简介"></td>
-    <td width="50%"><img src="docs/images/reader.png" alt="阅读页：中文与日文逐段对照，下方是阅读面板"></td>
+    <td width="50%"><img src="docs/images/wenku.png" alt="文库页：每屏八张封面"></td>
   </tr>
   <tr>
     <td align="center"><b>作品详情</b><br>从网站记录的那一话接着读</td>
-    <td align="center"><b>阅读</b><br>中日逐段对照 · 点屏幕下方打开面板</td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="docs/images/wenku.png" alt="文库页：每屏八张封面"></td>
-    <td width="50%"><img src="docs/images/ranking.png" alt="排行页：名次、积分、话数与完结标记"></td>
-  </tr>
-  <tr>
     <td align="center"><b>文库</b><br>封面网格 · 按卷下载</td>
-    <td align="center"><b>排行</b><br>成为小说家吧与 Kakuyomu 的榜单</td>
   </tr>
 </table>
 
@@ -91,21 +83,12 @@
 
 需要已安装 KOReader 的 Kindle。支持的版本是 KOReader `v2026.07.1`，其他版本和设备没有测试过。
 
-1. 下载 `kovelia-2.0.0-rc.2.zip` 并解压，得到 `kovelia.koplugin` 文件夹。
+1. 从 [Releases](https://github.com/R31y/kovelia.koplugin/releases) 下载 `kovelia-2.0.0-rc.2.zip` 并解压，得到 `kovelia.koplugin` 文件夹。
 2. 退出 KOReader，用 USB 连接 Kindle。
 3. 把整个文件夹复制到 `koreader/plugins/`，确认存在 `koreader/plugins/kovelia.koplugin/main.lua`，中间没有多套一层目录。
 4. 弹出设备，启动 KOReader，打开「工具 → 更多工具 → Kovelia」。
 
 想同步进度和收藏，在「我的」里登录轻小说机翻网账号。
-
-<details>
-<summary><b>从 NoveliaReader v0.1.0 过来</b></summary>
-
-两个插件可以同时安装，各有自己的菜单和数据。Kovelia 不会迁移旧插件的登录信息、进度、下载或标注，需要重新登录和下载。旧书和标注仍可用 NoveliaReader 打开；不再需要时，退出 KOReader 后删除 `plugins/novelia.koplugin/`。
-
-用过早期 Kovelia 开发版的，请先备份并移走旧的 `kovelia/` 数据目录，本版不能读取开发版的数据。
-
-</details>
 
 <details>
 <summary><b>卸载</b></summary>
