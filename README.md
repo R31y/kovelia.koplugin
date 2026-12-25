@@ -83,7 +83,7 @@
 
 需要已安装 KOReader 的 Kindle。支持的版本是 KOReader `v2026.07.1`，其他版本和设备没有测试过。
 
-1. 从 [Releases](https://github.com/R31y/kovelia.koplugin/releases) 下载 `kovelia-2.0.0-rc.2.zip` 并解压，得到 `kovelia.koplugin` 文件夹。
+1. 从 [Releases](https://github.com/R31y/kovelia.koplugin/releases) 下载 `kovelia-2.0.0-rc.3.zip` 并解压，得到 `kovelia.koplugin` 文件夹。
 2. 退出 KOReader，用 USB 连接 Kindle。
 3. 把整个文件夹复制到 `koreader/plugins/`，确认存在 `koreader/plugins/kovelia.koplugin/main.lua`，中间没有多套一层目录。
 4. 弹出设备，启动 KOReader，打开「工具 → 更多工具 → Kovelia」。
