@@ -494,10 +494,18 @@ local hrows = {}
 for i = 1, 40 do hrows[i] = {text = "历史 " .. i, callback = function() end, remove_callback = function() end} end
 local hview = Rows:new{title = "搜索历史", back = true, rows = hrows}
 UIManager:show(hview); paint()
-local screen = Device.screen
-local previous_dpi = screen.dpi_override and screen:getDPI() or nil
+-- Lays the pages out as on a screen of another density.
+local Scale = require("kovelia.core.ui.scale")
+local native_px, native_dpi = Scale.px, Scale.dpi
+local function simulateDensity(dpi)
+    Scale.px, Scale.dpi = native_px, native_dpi
+    if not dpi then return end
+    local factor = (math.min(Device.screen:getWidth(), Device.screen:getHeight()) / 600 + dpi / 160) / 2
+    Scale.px = function(n) return math.ceil(n * factor) end
+    Scale.dpi = function() return dpi end
+end
 local before = hview.pages[1][1].h
-screen:setDPI(220)
+simulateDensity(220)
 hview:refresh(); paint()
 assert(hview.pages[1][1].h ~= before)
 local used = 0
@@ -506,7 +514,7 @@ for _, entry in ipairs(hview.pages[hview.page]) do
     used = used + entry.h
 end
 assert(used <= hview._body_h, "rows overflow into the pager")
-screen:setDPI(previous_dpi)
+simulateDensity(nil)
 hview:rebuild()
 hview:close(); paint()
 print("PASS row height caches follow the effective screen scale")
@@ -577,6 +585,33 @@ assert(picked == 1, "an unpainted body took a gesture")
 paint()
 tfeed:close(); paint()
 print("PASS gestures outside the viewport go to the pager, not to oversized content")
+
+-- KOReader's DPI setting resizes its menus, not these pages.
+do
+    local display, display_dpi = Device.screen, Device.display_dpi
+    Device.display_dpi = display:getDPI()
+    local function sizes()
+        local out = {}
+        for n = 1, 60 do out[#out + 1] = K.px(n) end
+        for n = 12, 30 do out[#out + 1] = K.face(n).size end
+        out[#out + 1] = K.text("国", {size = 16}):getSize().h
+        local button = K.primaryButton and K.primaryButton{text = "继续阅读", width = K.px(200)}
+        if button then out[#out + 1] = (button.label_widget or button[1].label_widget).face.size end
+        out[#out + 1] = Scale.dpi(display)
+        return table.concat(out, " ")
+    end
+    local native = sizes()
+    for _, dpi in ipairs({120, 240, 400}) do
+        display:setDPI(dpi)
+        assert(sizes() == native, "the DPI setting changed the plugin's pages: " .. dpi)
+    end
+    Device.display_dpi = nil
+    display:setDPI(240)
+    assert(Scale.dpi(display) == 160, "an unknown density took the DPI setting")
+    display:setDPI(nil)
+    Device.display_dpi = display_dpi
+    print("PASS sizes do not follow the DPI setting")
+end
 
 TextWidget.new = orig_text
 UIManager.setDirty = orig_dirty

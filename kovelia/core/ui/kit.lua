@@ -2,7 +2,6 @@
 local Blitbuffer = require("ffi/blitbuffer")
 local CenterContainer = require("ui/widget/container/centercontainer")
 local Device = require("device")
-local Font = require("ui/font")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local GestureRange = require("ui/gesturerange")
@@ -11,6 +10,7 @@ local ImageWidget = require("ui/widget/imagewidget")
 local InputContainer = require("ui/widget/container/inputcontainer")
 local LineWidget = require("ui/widget/linewidget")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
+local Scale = require("kovelia.core.ui.scale")
 local T = require("kovelia.core.ui.tokens")
 local TitlePage = require("kovelia.core.ui.title_page")
 local TextBoxWidget = require("ui/widget/textboxwidget")
@@ -23,8 +23,8 @@ local K = {
     BLACK=Blitbuffer.COLOR_BLACK, WHITE=Blitbuffer.COLOR_WHITE, MUTED=Blitbuffer.COLOR_DARK_GRAY,
     RULE=Blitbuffer.COLOR_LIGHT_GRAY, PAPER=Blitbuffer.COLOR_GRAY_E, SHADOW=Blitbuffer.COLOR_GRAY_9,
 }
-function K.px(n) return Screen:scaleBySize(n) end
-function K.face(size, title) return Font:getFace(title and "tfont" or "cfont", math.max(T.FONT.min, size)) end
+function K.px(n) return Scale.px(n) end
+function K.face(size, title) return Scale.face(title and "tfont" or "cfont", math.max(T.FONT.min, size)) end
 
 function K.bookTitle(book)
     return (book.title_zh ~= "" and book.title_zh) or (book.title_jp ~= "" and book.title_jp)
@@ -33,7 +33,7 @@ end
 
 function K.text(value, o)
     o = o or {}
-    return TextWidget:new{text=value or "", face=K.face(o.size or 16, o.title), bold=o.bold,
+    return TextWidget:new{text=value or "", face=K.face(o.size or 16, o.title), bold=o.bold, padding=K.px(2),
         max_width=o.width, fgcolor=o.color or K.BLACK}
 end
 -- Wrapped text bounded to a number of lines; truncation ends with an ellipsis.
@@ -106,13 +106,17 @@ end
 function K.primaryButton(o)
     Button = Button or require("ui/widget/button")
     local button = Button:new{text=o.text, width=o.width, height=math.max(o.height or 0, K.px(T.HIT_PRIMARY)), radius=o.radius or K.px(6),
-        bordersize=K.px(2), margin=0, padding=0, background=K.BLACK, text_font_size=o.size or 18,
+        bordersize=K.px(2), margin=0, padding=0, background=K.BLACK, text_font_size=Scale.font(o.size or 18),
         text_font_bold=true, enabled=o.enabled ~= false, show_parent=o.show_parent, callback=o.callback, hold_callback=o.hold_callback}
     button.init = function(self) Button.init(self); style_primary(self) end
     button.enable = function(self) Button.enable(self); style_primary(self) end
     button.disable = function(self) Button.disable(self); style_primary(self) end
     style_primary(button)
     if o.subtext then
+        if not button.did_truncation_tweaks then
+            button.label_widget.padding = K.px(2)
+            button.label_widget:free()
+        end
         -- Views rebuild this button instead of enabling it in place, so the second line survives.
         button.subtext = o.subtext
         button.label_container[1] = VerticalGroup:new{align="center", button.label_widget,

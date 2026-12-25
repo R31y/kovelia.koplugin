@@ -7,6 +7,7 @@ local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local Button = require("ui/widget/button")
 local K = require("kovelia.core.ui.kit")
+local Scale = require("kovelia.core.ui.scale")
 local T = require("kovelia.core.ui.tokens")
 local Shell = require("kovelia.core.ui.shell")
 local Cell = require("kovelia.core.ui.book_cell")
@@ -123,7 +124,7 @@ function Grid:_empty(width, height)
     }
     if self.empty_action then
         local action = Button:new{text=self.empty_action.text, width=K.px(210), height=K.px(T.HIT_PRIMARY), radius=K.px(23),
-            bordersize=K.px(2), text_font_size=17, show_parent=self,
+            bordersize=K.px(2), padding=K.px(2), text_font_size=Scale.font(17), show_parent=self,
             callback=function() if not self.closed then self.empty_action.callback() end end}
         group[#group+1] = action; self.layout[#self.layout+1] = {action}
     end

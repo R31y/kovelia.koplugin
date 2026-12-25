@@ -24,6 +24,7 @@ local VerticalGroup = require("ui/widget/verticalgroup")
 local Config = require("kovelia.core.config")
 local Messages = require("kovelia.core.ui.messages")
 local K = require("kovelia.core.ui.kit")
+local Scale = require("kovelia.core.ui.scale")
 local BB = require("ffi/blitbuffer")
 local T = require("kovelia.core.ui.tokens")
 
@@ -71,7 +72,7 @@ function Shell:_button(label, width, height, callback, o)
         icon_width=icon_size, icon_height=icon_size,
         -- The host counts the border into the width but adds it to the height.
         width=width, height=height - 2 * border, bordersize=border, radius=o.radius or 0, margin=0, padding=0,
-        text_font_size=o.size or 16, text_font_bold=o.bold or false, enabled=o.enabled ~= false,
+        text_font_size=Scale.font(o.size or 16), text_font_bold=o.bold or false, enabled=o.enabled ~= false,
         show_parent=self, callback=function() if not self.closed and callback then callback() end end}
     if plugin_icon then
         -- Button only resolves icon names in KOReader's directories: swap in the plugin's file.

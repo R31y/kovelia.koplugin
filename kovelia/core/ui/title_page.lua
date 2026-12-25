@@ -5,7 +5,7 @@
 -- stats.layouts / stats.rasters count real drawing; a cache hit leaves both unchanged.
 local Blitbuffer = require("ffi/blitbuffer")
 local Device = require("device")
-local Font = require("ui/font")
+local Scale = require("kovelia.core.ui.scale")
 local TextBoxWidget = require("ui/widget/textboxwidget")
 local TextWidget = require("ui/widget/textwidget")
 local Hash = require("kovelia.core.infra.hash")
@@ -77,14 +77,14 @@ local function serif_font()
 end
 
 local function face(px, which)
-    local scale = Device.screen:scaleBySize(1000) / 1000
+    local scale = Scale.px(1000) / 1000
     local size = math.max(1, px / scale)
     local s = which == "title" and serif_font()
     if s then
-        local f = Font:getFace(s.path, size, s.index)
+        local f = Scale.face(s.path, size, s.index)
         if f then return f, s.bold end
     end
-    return Font:getFace("cfont", size), false
+    return Scale.face("cfont", size), false
 end
 
 local function clean(v)
@@ -125,12 +125,12 @@ function TitlePage.key(book, w, h, opts)
     local s = serif_font()
     local style = style_of(book, opts)
     local ref = book.ref or book
-    local dpi = Device.screen:getDPI() or 167
+    local dpi = Scale.dpi(Device.screen)
     local min_px = font_floor(dpi)
     local parts = {style.name, style.label or "", style.bg, style.band, style.band_ink, style.ink, tostring(style.rule),
         "r" .. TitlePage.RENDERER, is_compact(w, min_px, opts) and "c" or "f", tostring(w), tostring(h), tostring(dpi),
         ref.kind or "", ref.provider_id or "", TitlePage.displayTitle(book), TitlePage.footer(book) or "",
-        s and s.digest or "cfont", tostring(Device.screen:scaleBySize(1000))}
+        s and s.digest or "cfont", tostring(Scale.px(1000))}
     return "tp:" .. Hash.sha256(table.concat(parts, "\0")):sub(1, 32)
 end
 
@@ -165,7 +165,7 @@ end
 -- Never let TextWidget abbreviate the source or the chapter count mid-word.
 local function fitting_label(text, short, font, ink, width)
     for _, value in ipairs({text, short}) do
-        local widget = TextWidget:new{text=value, face=font, fgcolor=ink}
+        local widget = TextWidget:new{text=value, face=font, padding=Scale.px(2), fgcolor=ink}
         if widget:getWidth() <= width then return widget end
         widget:free()
     end
@@ -179,11 +179,11 @@ function TitlePage.draw(book, w, h, opts)
     local bb = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
     TitlePage.stats.rasters = TitlePage.stats.rasters + 1
     bb:fill(style.bg)
-    local dpi = Device.screen:getDPI() or 167
+    local dpi = Scale.dpi(Device.screen)
     local min_px = font_floor(dpi)
     local pad = math.max(4, math.floor(w * 0.08))
     local function framed()
-        bb:paintBorder(0, 0, w, h, Device.screen:scaleBySize(1), Blitbuffer.COLOR_BLACK, 0)
+        bb:paintBorder(0, 0, w, h, Scale.px(1), Blitbuffer.COLOR_BLACK, 0)
         return bb
     end
     if is_compact(w, min_px, opts) then

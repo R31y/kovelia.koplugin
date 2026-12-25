@@ -13,6 +13,7 @@ local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local K = require("kovelia.core.ui.kit")
+local Scale = require("kovelia.core.ui.scale")
 local T = require("kovelia.core.ui.tokens")
 local Shell = require("kovelia.core.ui.shell")
 
@@ -89,7 +90,7 @@ function Rows:_row(item, inner, body_lines)
     end
     if item.button then
         return Button:new{text=item.text,width=inner,height=K.px(46),bordersize=K.px(1),radius=0,
-            margin=0,padding=0,text_font_size=16,text_font_bold=true,show_parent=self,callback=function()
+            margin=0,padding=0,text_font_size=Scale.font(16),text_font_bold=true,show_parent=self,callback=function()
             if not self.closed and item.callback then item.callback() end
         end}
     end
