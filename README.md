@@ -6,7 +6,7 @@
 
 网络小说 · 文库 · 中日对照 · 离线下载 · 进度同步
 
-[![Version](https://img.shields.io/badge/Version-2.0.0--rc.2-orange)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-2.0.0-brightgreen)](CHANGELOG.md)
 [![KOReader](https://img.shields.io/badge/KOReader-v2026.07.1-black)](https://github.com/koreader/koreader/releases/tag/v2026.07.1)
 [![Kindle](https://img.shields.io/badge/Kindle-Paperwhite%20%7C%20Scribe-555)](#快速开始)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-blue)](LICENSE)
@@ -83,7 +83,7 @@
 
 需要已安装 KOReader 的 Kindle。支持的版本是 KOReader `v2026.07.1`，其他版本和设备没有测试过。
 
-1. 从 [Releases](https://github.com/R31y/kovelia.koplugin/releases) 下载 `kovelia-2.0.0-rc.3.zip` 并解压，得到 `kovelia.koplugin` 文件夹。
+1. 从 [Releases](https://github.com/R31y/kovelia.koplugin/releases) 下载 `kovelia-2.0.0.zip` 并解压，得到 `kovelia.koplugin` 文件夹。
 2. 退出 KOReader，用 USB 连接 Kindle。
 3. 把整个文件夹复制到 `koreader/plugins/`，确认存在 `koreader/plugins/kovelia.koplugin/main.lua`，中间没有多套一层目录。
 4. 弹出设备，启动 KOReader，打开「工具 → 更多工具 → Kovelia」。
